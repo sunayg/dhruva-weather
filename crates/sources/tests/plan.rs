@@ -469,3 +469,56 @@ fn bad_requests_are_named() {
         Err(PlanError::TooLong { .. })
     ));
 }
+
+/// A real `/models` reply from grib.bosun.io (2026-12-22): `lastrun` is YYYYMMDDHH.
+const REAL_MODELS: &str = include_str!("bosun_models_2026-12-22.json");
+
+#[test]
+fn real_models_reply_lastrun_is_yyyymmddhh() {
+    let r = latest_run(REAL_MODELS, "ecmwf0p25").unwrap();
+    // 2026-12-22 00:00 UTC
+    assert_eq!(r.run_ms, 1_797_897_600_000);
+    assert_eq!(r.max_hours, Some(360));
+}
+
+#[test]
+fn no_run_at_all_is_outdated() {
+    let j = r#"[{"name":"x","lastrun":"0000000000","status":"outdated","maxlength":1}]"#;
+    assert!(latest_run(j, "x").is_err());
+    let j = r#"[{"name":"x","lastrun":"0000000000","status":"ok","maxlength":1}]"#;
+    assert!(latest_run(j, "x").is_err());
+}
+
+#[test]
+fn every_bosun_model_in_catalogue_is_on_the_server_with_same_max_hours() {
+    let cat = Catalogue::builtin();
+    for m in cat.models().iter().filter(|m| m.server == Server::Bosun) {
+        let r = latest_run(REAL_MODELS, &m.id).unwrap();
+        assert_eq!(r.max_hours, Some(m.max_hours), "{}", m.id);
+    }
+}
+
+#[test]
+fn ecmwf_0p1_area_times_hours_limit() {
+    // 440 sq deg is allowed for 360 h; 1,000 is not (W4).
+    let cat = Catalogue::builtin();
+    let run = latest_run(REAL_MODELS, "ecmwf0p1").unwrap();
+    let mut req = Request {
+        model: "ecmwf0p1".into(),
+        area: Area {
+            south: 0.0,
+            north: 20.0,
+            west: 0.0,
+            east: 22.0,
+        },
+        hours: 360,
+        step_h: 3,
+        params: ParamSet::default(),
+    };
+    assert!(plan(&req, &cat, run, None).is_ok());
+    req.area.east = 50.0;
+    assert!(matches!(
+        plan(&req, &cat, run, None),
+        Err(PlanError::AreaTooLarge { .. })
+    ));
+}

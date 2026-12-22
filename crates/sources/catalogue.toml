@@ -94,10 +94,10 @@ id = "ecmwf0p1"
 server = "bosun"
 title = "ECMWF IFS 0.1°"
 resolution_deg = 0.1
-max_hours = 144
+max_hours = 360
 steps_h = [3, 6]
 fields = 5
-area_limits = { max_sq_deg_72h = 20000.0 }
+area_limits = { max_sq_deg_72h = 20000.0, max_sq_deg_hours = 160000.0 }
 licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
 community = true
@@ -122,10 +122,10 @@ id = "smoc0p083"
 server = "bosun"
 title = "Copernicus SMOC 1/12° (with tides)"
 resolution_deg = 0.083
-max_hours = 240
+max_hours = 239
 steps_h = [1, 3, 6]
 fields = 2
-area_limits = { max_sq_deg_72h = 20000.0 }
+area_limits = { max_sq_deg_72h = 20000.0, max_sq_deg_hours = 250000.0 }
 licence_text = "Generated using E.U. Copernicus Marine Service Information, via grib.bosun.io, community server, best effort"
 group = "currents"
 community = true

@@ -37,6 +37,8 @@ pub enum Group {
 pub struct AreaLimits {
     /// Largest area in square degrees for a request of 72 hours or more.
     pub max_sq_deg_72h: Option<f64>,
+    /// Largest area × (hours + 1), in square degrees × hours (ECMWF 0.1° and SMOC).
+    pub max_sq_deg_hours: Option<f64>,
 }
 
 /// One model.

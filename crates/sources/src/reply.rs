@@ -104,8 +104,12 @@ pub fn latest_run(models_json: &str, model: &str) -> Result<RunInfo, ReplyError>
     if entry.get("status").and_then(Value::as_str) == Some("outdated") {
         return Err(ReplyError::ModelOutdated(model.into()));
     }
-    let run_ms = entry
-        .get("lastrun")
+    let lastrun = entry.get("lastrun");
+    // "0000000000" means the server has no run of this model at all.
+    if lastrun.and_then(Value::as_str) == Some("0000000000") {
+        return Err(ReplyError::ModelOutdated(model.into()));
+    }
+    let run_ms = lastrun
         .and_then(parse_time_ms)
         .ok_or_else(|| bad("no readable lastrun"))?;
     let max_hours = entry.get("maxlength").and_then(|v| match v {
@@ -133,6 +137,16 @@ fn parse_time_ms(v: &Value) -> Option<i64> {
         }
         Value::String(s) => {
             let s = s.trim();
+            // grib.bosun.io writes the run as YYYYMMDDHH (UTC).
+            if s.len() == 10 && s.bytes().all(|c| c.is_ascii_digit()) {
+                return parse_iso(&format!(
+                    "{}-{}-{}T{}:00:00Z",
+                    &s[0..4],
+                    &s[4..6],
+                    &s[6..8],
+                    &s[8..10]
+                ));
+            }
             if let Ok(x) = s.parse::<i64>() {
                 return Some(if x.abs() < 100_000_000_000 {
                     x * 1000

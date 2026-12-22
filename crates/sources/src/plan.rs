@@ -265,6 +265,14 @@ pub fn plan(
             limit_sq_deg: limit,
         });
     }
+    if let Some(limit) = model.area_limits.max_sq_deg_hours
+        && req.area.sq_deg() * f64::from(req.hours + 1) > limit
+    {
+        return Err(PlanError::AreaTooLarge {
+            sq_deg: req.area.sq_deg(),
+            limit_sq_deg: limit / f64::from(req.hours + 1),
+        });
+    }
     match model.server {
         Server::Nomads => Ok(plan_nomads(req, model, run, &steps)),
         Server::Bosun => Ok(plan_bosun(req, model, run, steps.len(), link_bps)),
