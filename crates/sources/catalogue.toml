@@ -46,7 +46,7 @@ title = "DWD ICON 0.25°"
 resolution_deg = 0.25
 max_hours = 180
 steps_h = [3, 6]
-fields = 5
+fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
@@ -59,7 +59,7 @@ title = "ECMWF AIFS 0.25°"
 resolution_deg = 0.25
 max_hours = 360
 steps_h = [6]
-fields = 5
+fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "ECMWF AIFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
@@ -72,7 +72,7 @@ title = "Météo-France ARPEGE 0.25°"
 resolution_deg = 0.25
 max_hours = 102
 steps_h = [3, 6]
-fields = 5
+fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "Météo-France, Licence Ouverte 2.0, via grib.bosun.io, community server, best effort"
 group = "wind"
@@ -85,7 +85,7 @@ title = "ECCC GDPS 0.15°"
 resolution_deg = 0.15
 max_hours = 240
 steps_h = [3, 6]
-fields = 5
+fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "Contains information licensed under the Data Server End-use Licence of Environment and Climate Change Canada, via grib.bosun.io, community server, best effort"
 group = "wind"
@@ -111,7 +111,7 @@ title = "DWD ICON 0.125°"
 resolution_deg = 0.125
 max_hours = 180
 steps_h = [3, 6]
-fields = 5
+fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
