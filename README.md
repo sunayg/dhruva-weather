@@ -1,0 +1,12 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# Dhruva weather plugin
+
+GRIB weather for [Dhruva](https://github.com/sunayg/dhruva-nav): download
+forecasts from NOAA and grib.bosun.io, or open any GRIB file, and see wind,
+gusts, pressure, waves, rain and currents on the chart.
+
+Design: `docs/superpowers/specs/2026-12-22-weather-plugin-design.md` in
+dhruva-nav. Licence: GPL-3.0-or-later.
+
+- `crates/grib`: the GRIB1/GRIB2 reader.
+- `crates/sources`: forecast sources, request plans, size estimates.
