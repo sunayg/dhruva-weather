@@ -9,6 +9,12 @@ use crate::plan::{ParamSet, Request, forecast_hours};
 /// gave 2.6 KB per field and step.
 const CAL_BYTES: f64 = 2600.0;
 const CAL_POINTS: f64 = 41.0 * 41.0;
+/// Bosun (ECMWF, CCSDS-packed) calibration. A real 10° × 10° request, 5 days, 3-hourly
+/// (41 steps × 12 messages) was 580 KB; the small test file (8 × 8 points, 3 steps,
+/// 36 messages) was 8,518 bytes, so each message also has a fixed cost of about 200
+/// bytes (headers) and then about 0.58 bytes per grid point.
+const BOSUN_MESSAGE_BYTES: f64 = 200.0;
+const BOSUN_POINT_BYTES: f64 = 0.58;
 /// Margin on the total shown to the user.
 pub(crate) const MARGIN: f64 = 1.25;
 
@@ -31,15 +37,21 @@ pub(crate) fn fields_per_step(model: &Model, params: &ParamSet) -> u32 {
 }
 
 /// Bytes without the margin.
-pub(crate) fn raw_bytes(points: f64, fields: u32, steps: usize) -> f64 {
-    points * f64::from(fields) * steps as f64 * (CAL_BYTES / CAL_POINTS)
+pub(crate) fn raw_bytes(server: Server, points: f64, fields: u32, steps: usize) -> f64 {
+    let messages = f64::from(fields) * steps as f64;
+    match server {
+        Server::Nomads => points * messages * (CAL_BYTES / CAL_POINTS),
+        Server::Bosun => messages * (BOSUN_MESSAGE_BYTES + points * BOSUN_POINT_BYTES),
+    }
 }
 
 /// The number of steps in a request, also for a request `plan` would refuse.
 pub(crate) fn step_count(model: &Model, hours: u32, step_h: u32) -> usize {
     match forecast_hours(model, hours, step_h) {
         Ok(h) => h.len(),
-        Err(_) => (hours / step_h.max(1)) as usize + 1,
+        // Refused by `plan`: count with the hours cut to the model's longest forecast,
+        // so no input makes this slow or overflow.
+        Err(_) => (hours.min(model.max_hours) / step_h.max(1)) as usize + 1,
     }
 }
 
@@ -57,7 +69,7 @@ pub fn estimate_bytes(req: &Request, cat: &Catalogue) -> u64 {
     );
     let fields = fields_per_step(model, &req.params);
     let steps = step_count(model, req.hours, req.step_h);
-    let bytes = raw_bytes(points, fields, steps) * MARGIN;
+    let bytes = raw_bytes(model.server, points, fields, steps) * MARGIN;
     if bytes.is_finite() && bytes > 0.0 {
         bytes.ceil() as u64
     } else {
