@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Request plans, size estimates and reply checks. No test touches the network.
+
+use sources::{
+    Area, Catalogue, Group, ParamSet, PlanError, ReplyError, Request, RunInfo, Server, check_reply,
+    estimate_bytes, latest_run, nomads_cycle, plan,
+};
+
+const DAY_MS: i64 = 86_400_000;
+// 2026-12-22 00:00 UTC
+const T_2026_12_22: i64 = 1_797_897_600_000;
+
+fn run() -> RunInfo {
+    RunInfo {
+        run_ms: T_2026_12_22,
+        max_hours: None,
+    }
+}
+
+fn box10() -> Area {
+    Area {
+        south: 40.0,
+        north: 50.0,
+        west: -10.0,
+        east: 0.0,
+    }
+}
+
+fn no_waves() -> ParamSet {
+    ParamSet {
+        waves: false,
+        ..ParamSet::default()
+    }
+}
+
+fn req(model: &str, area: Area, hours: u32, step_h: u32) -> Request {
+    Request {
+        model: model.into(),
+        area,
+        hours,
+        step_h,
+        params: no_waves(),
+    }
+}
+
+#[test]
+fn nomads_plan_one_fetch_per_step_with_area() {
+    let cat = Catalogue::builtin();
+    let fetches = plan(&req("gfs", box10(), 120, 3), &cat, run(), None).unwrap();
+    assert_eq!(fetches.len(), 41);
+    let f = &fetches[1];
+    assert!(
+        f.url
+            .starts_with("https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?")
+    );
+    assert!(f.url.contains("dir=%2Fgfs.20261222%2F00%2Fatmos"));
+    assert!(f.url.contains("file=gfs.t00z.pgrb2.0p25.f003"));
+    assert!(f.url.contains("var_UGRD=on") && f.url.contains("var_VGRD=on"));
+    assert!(f.url.contains("var_PRMSL=on") && f.url.contains("var_GUST=on"));
+    assert!(f.url.contains("leftlon=-10") && f.url.contains("rightlon=0"));
+    assert!(f.url.contains("toplat=50") && f.url.contains("bottomlat=40"));
+    assert!(
+        f.expect_bytes > 5_000 && f.expect_bytes < 30_000,
+        "{}",
+        f.expect_bytes
+    );
+    // File names are distinct and safe for a folder.
+    let mut names: Vec<_> = fetches.iter().map(|f| f.file.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 41);
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains('/') && n.ends_with(".grib2"))
+    );
+}
+
+#[test]
+fn nomads_waves_use_the_wave_filter() {
+    let cat = Catalogue::builtin();
+    let r = Request {
+        params: ParamSet::default(),
+        ..req("gfs", box10(), 24, 6)
+    };
+    let fetches = plan(&r, &cat, run(), None).unwrap();
+    // 5 steps, atmos and wave each.
+    assert_eq!(fetches.len(), 10);
+    let wave: Vec<_> = fetches
+        .iter()
+        .filter(|f| f.url.contains("filter_gfswave.pl"))
+        .collect();
+    assert_eq!(wave.len(), 5);
+    assert!(
+        wave[0]
+            .url
+            .contains("dir=%2Fgfs.20261222%2F00%2Fwave%2Fgridded")
+    );
+    assert!(
+        wave[0]
+            .url
+            .contains("file=gfswave.t00z.global.0p25.f000.grib2")
+    );
+    assert!(wave[0].url.contains("var_HTSGW=on"));
+}
+
+#[test]
+fn bosun_plan_single_url_with_ccsds() {
+    let cat = Catalogue::builtin();
+    let fetches = plan(&req("ecmwf0p25", box10(), 120, 3), &cat, run(), None).unwrap();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(
+        fetches[0].url,
+        "https://grib.bosun.io/grib?model=ecmwf0p25&latmin=40&latmax=50&lonmin=-10&lonmax=0&length=120&encoding=ccsds"
+    );
+    assert!(fetches[0].expect_bytes > 100_000);
+}
+
+#[test]
+fn area_over_20000_sq_deg_for_72h_refused() {
+    let cat = Catalogue::builtin();
+    let big = Area {
+        south: -50.0,
+        north: 50.0,
+        west: -100.0,
+        east: 100.0,
+    }; // 20,000+
+    let big = Area {
+        south: big.south - 1.0,
+        ..big
+    };
+    let err = plan(&req("ecmwf0p25", big, 72, 3), &cat, run(), None).unwrap_err();
+    assert!(matches!(err, PlanError::AreaTooLarge { .. }), "{err:?}");
+    // The same area for 48 h is allowed, and NOMADS has no such limit.
+    assert!(plan(&req("ecmwf0p25", big, 48, 3), &cat, run(), None).is_ok());
+    assert!(plan(&req("gfs", big, 72, 3), &cat, run(), None).is_ok());
+}
+
+#[test]
+fn slow_link_splits_into_tiles() {
+    let cat = Catalogue::builtin();
+    let r = req("ecmwf0p25", box10(), 120, 3);
+    let fast = plan(&r, &cat, run(), Some(10_000_000.0)).unwrap();
+    assert_eq!(fast.len(), 1);
+    let tiles = plan(&r, &cat, run(), Some(300.0)).unwrap();
+    assert!(tiles.len() >= 6, "{}", tiles.len());
+    // Tiles cover the area exactly once and have distinct files.
+    let mut names: Vec<_> = tiles.iter().map(|t| t.file.clone()).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), tiles.len());
+    let total: u64 = tiles.iter().map(|t| t.expect_bytes).sum();
+    let one = fast[0].expect_bytes;
+    // Each tile repeats its edge points, so the sum is a little more than one file.
+    assert!(
+        total >= one * 9 / 10 && total <= one * 2,
+        "{total} vs {one}"
+    );
+    assert!(tiles.iter().all(|t| t.url.contains("model=ecmwf0p25")));
+    // No unknown link speed: no splitting.
+    assert_eq!(plan(&r, &cat, run(), None).unwrap().len(), 1);
+}
+
+#[test]
+fn area_crossing_180_gives_lonmin_gt_lonmax_for_bosun_and_two_requests_for_nomads() {
+    let cat = Catalogue::builtin();
+    let area = Area {
+        south: -20.0,
+        north: -10.0,
+        west: 175.0,
+        east: -175.0,
+    };
+    let b = plan(&req("ecmwf0p25", area, 48, 3), &cat, run(), None).unwrap();
+    assert_eq!(b.len(), 1);
+    assert!(b[0].url.contains("lonmin=175&lonmax=-175"), "{}", b[0].url);
+
+    let n = plan(&req("gfs", area, 6, 3), &cat, run(), None).unwrap();
+    assert_eq!(n.len(), 3 * 2); // 0, 3, 6 h, two pieces each
+    assert!(
+        n[0].url.contains("leftlon=175") && n[0].url.contains("rightlon=180"),
+        "{}",
+        n[0].url
+    );
+    assert!(
+        n[1].url.contains("leftlon=-180") && n[1].url.contains("rightlon=-175"),
+        "{}",
+        n[1].url
+    );
+    assert_ne!(n[0].file, n[1].file);
+}
+
+#[test]
+fn tiles_across_180_stay_valid() {
+    let cat = Catalogue::builtin();
+    let area = Area {
+        south: -20.0,
+        north: -10.0,
+        west: 170.0,
+        east: -170.0,
+    };
+    let tiles = plan(&req("ecmwf0p25", area, 120, 3), &cat, run(), Some(300.0)).unwrap();
+    assert!(tiles.len() > 1);
+    for t in &tiles {
+        let lonmin = param(&t.url, "lonmin");
+        let lonmax = param(&t.url, "lonmax");
+        assert!(
+            (-180.0..=180.0).contains(&lonmin) && (-180.0..=180.0).contains(&lonmax),
+            "{}",
+            t.url
+        );
+    }
+}
+
+fn param(url: &str, key: &str) -> f64 {
+    let q = url.split('?').nth(1).unwrap();
+    q.split('&')
+        .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn estimate_10x10_5days_about_half_mb() {
+    let cat = Catalogue::builtin();
+    let n = estimate_bytes(&req("gfs", box10(), 120, 3), &cat);
+    assert!((400_000..=700_000).contains(&n), "{n}");
+    // ECMWF over the same box measured 580 KB on the real server.
+    let e = estimate_bytes(&req("ecmwf0p25", box10(), 120, 3), &cat);
+    assert!((500_000..=800_000).contains(&e), "{e}");
+    // Bigger area, bigger estimate; more steps, bigger estimate.
+    let bigger = Area {
+        south: 30.0,
+        north: 50.0,
+        west: -20.0,
+        east: 0.0,
+    };
+    assert!(estimate_bytes(&req("gfs", bigger, 120, 3), &cat) > 3 * n);
+    assert!(estimate_bytes(&req("gfs", box10(), 120, 1), &cat) > n);
+}
+
+#[test]
+fn html_200_is_not_grib() {
+    let html = b"<html><head><title>Data File Not Found</title></head><body>x</body></html>";
+    match check_reply(Server::Nomads, 200, html) {
+        Err(ReplyError::NotGrib { title }) => {
+            assert_eq!(title.as_deref(), Some("Data File Not Found"))
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        check_reply(Server::Nomads, 200, b"plain"),
+        Err(ReplyError::NotGrib { title: None })
+    ));
+    assert!(matches!(
+        check_reply(Server::Nomads, 200, b""),
+        Err(ReplyError::NotGrib { .. })
+    ));
+    assert!(check_reply(Server::Bosun, 200, b"GRIB\0\0\x02").is_ok());
+}
+
+#[test]
+fn bosun_400_text_shown() {
+    let e = check_reply(Server::Bosun, 400, b"  requested area is too large\n").unwrap_err();
+    assert_eq!(
+        e,
+        ReplyError::ServerSaid("requested area is too large".into())
+    );
+    let long = vec![b'x'; 1000];
+    match check_reply(Server::Bosun, 400, &long).unwrap_err() {
+        ReplyError::ServerSaid(t) => assert_eq!(t.chars().count(), 300),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn refused_names_the_source() {
+    assert_eq!(
+        check_reply(Server::Nomads, 429, b"").unwrap_err(),
+        ReplyError::Refused(Server::Nomads)
+    );
+    assert_eq!(
+        check_reply(Server::Bosun, 403, b"").unwrap_err(),
+        ReplyError::Refused(Server::Bosun)
+    );
+    assert!(
+        check_reply(Server::Bosun, 429, b"")
+            .unwrap_err()
+            .to_string()
+            .contains("grib.bosun.io")
+    );
+    assert_eq!(
+        check_reply(Server::Bosun, 503, b"").unwrap_err(),
+        ReplyError::Http(503)
+    );
+}
+
+const MODELS: &str = r#"[
+ {"name":"ecmwf0p25","title":"ECMWF IFS 0.25","resolution":0.25,"maxlength":360,
+  "lastrun":"2026-12-22T00:00:00Z","processed":"2026-12-22T06:10:00Z","status":"ok"},
+ {"name":"dwdicon0p25","title":"ICON","resolution":0.25,"maxlength":180,
+  "lastrun":"2026-12-21T12:00:00Z","processed":"2026-12-21T15:10:00Z","status":"outdated"}
+]"#;
+
+#[test]
+fn latest_run_reads_models() {
+    let r = latest_run(MODELS, "ecmwf0p25").unwrap();
+    assert_eq!(r.run_ms, T_2026_12_22);
+    assert_eq!(r.max_hours, Some(360));
+    let wrapped = format!("{{\"models\":{MODELS}}}");
+    assert_eq!(latest_run(&wrapped, "ecmwf0p25").unwrap(), r);
+    assert!(matches!(
+        latest_run(MODELS, "nope"),
+        Err(ReplyError::ModelMissing(_))
+    ));
+    assert!(matches!(
+        latest_run("<html>", "ecmwf0p25"),
+        Err(ReplyError::BadModelsReply(_))
+    ));
+}
+
+#[test]
+fn outdated_model_refused() {
+    assert_eq!(
+        latest_run(MODELS, "dwdicon0p25").unwrap_err(),
+        ReplyError::ModelOutdated("dwdicon0p25".into())
+    );
+}
+
+#[test]
+fn gfs_never_from_bosun() {
+    let cat = Catalogue::builtin();
+    assert_eq!(cat.get("gfs").unwrap().server, Server::Nomads);
+    assert!(!cat.get("gfs").unwrap().community);
+    for m in cat.models() {
+        if m.id != "gfs" {
+            assert_eq!(m.server, Server::Bosun, "{}", m.id);
+            assert!(m.community, "{}", m.id);
+        }
+        assert!(!m.id.starts_with("gfs") || m.server == Server::Nomads);
+    }
+    // A request cannot reach GFS on bosun: no such model, and plans for gfs use NOMADS.
+    assert!(cat.get("gfs0p25").is_none());
+    let f = plan(&req("gfs", box10(), 6, 3), &cat, run(), None).unwrap();
+    assert!(
+        f.iter()
+            .all(|f| f.url.starts_with("https://nomads.ncep.noaa.gov/"))
+    );
+}
+
+#[test]
+fn catalogue_order_groups_and_licences() {
+    let cat = Catalogue::builtin();
+    let ids: Vec<_> = cat.models().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "ecmwf0p25",
+            "gfs",
+            "dwdicon0p25",
+            "ecmwfaifs0p25",
+            "arpege0p25",
+            "gdps0p15",
+            "ecmwf0p1",
+            "dwdicon0p125",
+            "smoc0p083",
+            "rtofs0p25",
+            "rtofs0p1"
+        ]
+    );
+    for m in cat.models() {
+        let currents = matches!(m.id.as_str(), "smoc0p083" | "rtofs0p25" | "rtofs0p1");
+        assert_eq!(
+            m.group,
+            if currents {
+                Group::Currents
+            } else {
+                Group::Wind
+            },
+            "{}",
+            m.id
+        );
+        assert!(!m.licence_text.is_empty() && !m.title.is_empty() && !m.steps_h.is_empty());
+        if m.community {
+            assert!(m.licence_text.contains("via grib.bosun.io"), "{}", m.id);
+        }
+    }
+    assert!(
+        cat.get("dwdicon0p25")
+            .unwrap()
+            .licence_text
+            .contains("CC BY 4.0")
+    );
+    assert!(
+        cat.get("gdps0p15")
+            .unwrap()
+            .licence_text
+            .contains("Environment and Climate Change Canada")
+    );
+    assert!(
+        cat.get("smoc0p083")
+            .unwrap()
+            .licence_text
+            .contains("Copernicus Marine Service")
+    );
+    assert!(
+        cat.get("arpege0p25")
+            .unwrap()
+            .licence_text
+            .contains("Licence Ouverte 2.0")
+    );
+}
+
+#[test]
+fn nomads_cycle_is_newest_then_previous() {
+    let [a, b] = nomads_cycle(T_2026_12_22 + 7 * 3_600_000 + 1234);
+    assert_eq!(a.run_ms, T_2026_12_22 + 6 * 3_600_000);
+    assert_eq!(b.run_ms, T_2026_12_22);
+    let [a, b] = nomads_cycle(T_2026_12_22 + 2 * 3_600_000);
+    assert_eq!(a.run_ms, T_2026_12_22);
+    assert_eq!(b.run_ms, T_2026_12_22 - 6 * 3_600_000);
+    // Before 1970 does not panic.
+    let _ = nomads_cycle(-DAY_MS);
+}
+
+#[test]
+fn bad_requests_are_named() {
+    let cat = Catalogue::builtin();
+    assert!(matches!(
+        plan(&req("nope", box10(), 24, 3), &cat, run(), None),
+        Err(PlanError::UnknownModel(_))
+    ));
+    assert!(matches!(
+        plan(&req("gfs", box10(), 24, 5), &cat, run(), None),
+        Err(PlanError::BadStep(5))
+    ));
+    assert!(matches!(
+        plan(&req("gfs", box10(), 9999, 3), &cat, run(), None),
+        Err(PlanError::TooLong { .. })
+    ));
+    let flat = Area {
+        south: 50.0,
+        north: 40.0,
+        west: 0.0,
+        east: 10.0,
+    };
+    assert!(matches!(
+        plan(&req("gfs", flat, 24, 3), &cat, run(), None),
+        Err(PlanError::BadArea(_))
+    ));
+    let nan = Area {
+        south: f64::NAN,
+        north: 40.0,
+        west: 0.0,
+        east: 10.0,
+    };
+    assert!(matches!(
+        plan(&req("gfs", nan, 24, 3), &cat, run(), None),
+        Err(PlanError::BadArea(_))
+    ));
+    // The server's own maximum length wins when it is lower.
+    let short = RunInfo {
+        run_ms: T_2026_12_22,
+        max_hours: Some(48),
+    };
+    assert!(matches!(
+        plan(&req("ecmwf0p25", box10(), 120, 3), &cat, short, None),
+        Err(PlanError::TooLong { .. })
+    ));
+}
+
+/// A real `/models` reply from grib.bosun.io (2026-12-22): `lastrun` is YYYYMMDDHH.
+const REAL_MODELS: &str = include_str!("bosun_models_2026-12-22.json");
+
+#[test]
+fn real_models_reply_lastrun_is_yyyymmddhh() {
+    let r = latest_run(REAL_MODELS, "ecmwf0p25").unwrap();
+    // 2026-12-22 00:00 UTC
+    assert_eq!(r.run_ms, 1_797_897_600_000);
+    assert_eq!(r.max_hours, Some(360));
+}
+
+#[test]
+fn no_run_at_all_is_outdated() {
+    let j = r#"[{"name":"x","lastrun":"0000000000","status":"outdated","maxlength":1}]"#;
+    assert!(latest_run(j, "x").is_err());
+    let j = r#"[{"name":"x","lastrun":"0000000000","status":"ok","maxlength":1}]"#;
+    assert!(latest_run(j, "x").is_err());
+}
+
+#[test]
+fn every_bosun_model_in_catalogue_is_on_the_server_with_same_max_hours() {
+    let cat = Catalogue::builtin();
+    for m in cat.models().iter().filter(|m| m.server == Server::Bosun) {
+        let r = latest_run(REAL_MODELS, &m.id).unwrap();
+        assert_eq!(r.max_hours, Some(m.max_hours), "{}", m.id);
+    }
+}
+
+#[test]
+fn ecmwf_0p1_area_times_hours_limit() {
+    // 440 sq deg is allowed for 360 h; 1,000 is not (W4).
+    let cat = Catalogue::builtin();
+    let run = latest_run(REAL_MODELS, "ecmwf0p1").unwrap();
+    let mut req = Request {
+        model: "ecmwf0p1".into(),
+        area: Area {
+            south: 0.0,
+            north: 20.0,
+            west: 0.0,
+            east: 22.0,
+        },
+        hours: 360,
+        step_h: 3,
+        params: ParamSet::default(),
+    };
+    assert!(plan(&req, &cat, run, None).is_ok());
+    req.area.east = 50.0;
+    assert!(matches!(
+        plan(&req, &cat, run, None),
+        Err(PlanError::AreaTooLarge { .. })
+    ));
+}
