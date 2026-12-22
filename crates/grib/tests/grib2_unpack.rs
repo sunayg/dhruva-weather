@@ -165,8 +165,7 @@ fn unsupported_packings_are_named() {
     let at = meta.drs.section.start + 9;
     for (t, text) in [
         (41u16, "PNG packing (5.41), not supported"),
-        (40, "5.40"),
-        (42, "5.42"),
+        (50, "spectral data packing (5.50)"),
         (61, "5.61"),
     ] {
         bytes[at..at + 2].copy_from_slice(&t.to_be_bytes());
@@ -177,10 +176,6 @@ fn unsupported_packings_are_named() {
         assert!(e.reason.contains(text), "{}", e.reason);
         assert_eq!(e.index, m.index);
     }
-    let mut meta_t = meta.clone();
-    meta_t.drs.template = 40;
-    let e = unpack(&m, &meta_t).unwrap_err();
-    assert!(e.reason.contains("not supported yet"), "{}", e.reason);
 }
 
 // ---- synthetic messages --------------------------------------------------
