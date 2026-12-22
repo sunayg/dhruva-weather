@@ -12,5 +12,6 @@ mod scan;
 
 pub use error::MsgError;
 pub use grib2::sections::{DrsDef, Grib2Meta, GridDef, Level, ProductDef, decode_grib2_meta};
+pub use grib2::unpack::unpack;
 pub use params::{Quantity, quantity};
 pub use scan::{RawMessage, scan};

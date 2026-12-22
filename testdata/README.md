@@ -6,6 +6,8 @@ Each fixture, where it came from, and its licence.
 | File | Source | Licence |
 |---|---|---|
 | `nomads_gfs_f024_10x10.grb2` | NOAA NOMADS GFS 0.25° filter, run 2026-12-21 00z, forecast hour 24, 10°×10° box (40–50°N, 10°W–0°). Five GRIB2 messages with simple packing (template 5.0): PRMSL, UGRD and VGRD at 10 m, and APCP for 18–24 h and 0–24 h. 12 KB. | NOAA, US government data (public domain) |
+| `nomads_gfs_f024_prmsl_global_complex.grb2` | NOAA NOMADS GFS 0.25° raw file `gfs.t00z.pgrb2.0p25.f024`, run 2026-12-21 00z, forecast hour 24: just the PRMSL message (bytes 0–883239, found with the `.idx` file). Global 1440×721 grid, complex packing with spatial differencing of order 2 (template 5.3). 883,240 bytes. Same run and step as the 10°×10° fixture. | NOAA, US government data (public domain) |
+| `nomads_gfswave_f024_htsgw_biscay.grb2` | NOAA NOMADS GFS-Wave 0.25° filter (`filter_gfswave.pl`), run 2026-12-21 00z, forecast hour 24, HTSGW (significant wave height), box 40–50°N, 10°W–0°. One message, simple packing (template 5.0) **with a bitmap**: 936 of 1681 points at sea, the rest land. 1,560 bytes. | NOAA, US government data (public domain) |
 
 ## How `nomads_gfs_f024_10x10.grb2` was fetched
 
@@ -20,3 +22,24 @@ https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl
 ```
 
 with `YYYYMMDD` = 20261221. The reply starts with `GRIB`.
+
+## How the other two were fetched
+
+The complex-packing file is a byte range of the raw GFS file, because the
+NOMADS filter always writes simple packing. The `.idx` file gives each
+message's start byte; PRMSL is message 1, bytes 0 to 883239:
+
+```
+https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.20261221/00/atmos/gfs.t00z.pgrb2.0p25.f024.idx
+curl -r 0-883239 https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.20261221/00/atmos/gfs.t00z.pgrb2.0p25.f024
+```
+
+The wave file is one filter request:
+
+```
+https://nomads.ncep.noaa.gov/cgi-bin/filter_gfswave.pl
+  ?dir=%2Fgfs.20261221%2F00%2Fwave%2Fgridded&file=gfswave.t00z.global.0p25.f024.grib2
+  &var_HTSGW=on&subregion=&leftlon=-10&rightlon=0&toplat=50&bottomlat=40
+```
+
+Both replies start with `GRIB`.
