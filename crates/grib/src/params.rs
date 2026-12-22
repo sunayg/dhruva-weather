@@ -55,6 +55,9 @@ pub fn quantity(meta: &Grib2Meta) -> Quantity {
         (10, 0, 11) => Quantity::WavePeriod,
         (10, 1, 2) => Quantity::CurrentU,
         (10, 1, 3) => Quantity::CurrentV,
+        // A GRIB1 parameter with no GRIB2 code here: category holds the
+        // parameter table version.
+        (255, t, n) => Quantity::Other(format!("GRIB1 parameter {n} (table {t})")),
         (d, c, n) => Quantity::Other(other_name(d, c, n)),
     }
 }

@@ -5,13 +5,36 @@
 //! The reader never panics on any input: every offset and length is checked,
 //! and a bad message is reported as a [`MsgError`] while the others still load.
 
+mod compress;
 mod error;
+mod gaussian;
+pub mod grib1;
 pub mod grib2;
 mod params;
 mod scan;
 
+pub use compress::{MAX_OPEN_BYTES, OpenError, open, open_with_limit};
 pub use error::MsgError;
+pub use gaussian::{gaussian_latitudes, gaussian_to_latlon};
+pub use grib1::{decode_grib1_meta, unpack_grib1};
 pub use grib2::sections::{DrsDef, Grib2Meta, GridDef, Level, ProductDef, decode_grib2_meta};
 pub use grib2::unpack::unpack;
 pub use params::{Quantity, quantity};
 pub use scan::{RawMessage, scan};
+
+/// Read the metadata of a message of either edition.
+pub fn decode_meta(m: &RawMessage) -> Result<Grib2Meta, MsgError> {
+    match m.edition {
+        1 => decode_grib1_meta(m),
+        _ => decode_grib2_meta(m),
+    }
+}
+
+/// Unpack the values of a message of either edition, with the metadata that
+/// [`decode_meta`] gave for it.
+pub fn unpack_message(m: &RawMessage, meta: &Grib2Meta) -> Result<Vec<f32>, MsgError> {
+    match m.edition {
+        1 => unpack_grib1(m, meta),
+        _ => unpack(m, meta),
+    }
+}
