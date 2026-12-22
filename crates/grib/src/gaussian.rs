@@ -10,16 +10,41 @@
 
 use crate::grib2::sections::GridDef;
 
-/// Largest N accepted (ECMWF's finest grid today is N1280).
-const MAX_N: u32 = 4096;
-/// Most points one output grid may hold (as for unpacking).
-const MAX_OUT_POINTS: u64 = 50_000_000;
+/// Largest N accepted. The finest operational Gaussian grids (ECMWF's N1280
+/// and the like) are far below it; the latitudes of one grid this size take
+/// about a second to compute.
+pub const MAX_GAUSSIAN_N: u32 = 8000;
+use crate::MAX_POINTS as MAX_OUT_POINTS;
+
+/// Gaussian latitudes by N, so a file of many messages on one grid computes
+/// them once.
+#[derive(Default)]
+pub(crate) struct LatCache {
+    by_n: std::collections::HashMap<u32, Vec<f64>>,
+    /// How many latitude sets were computed (for tests).
+    #[cfg(test)]
+    pub(crate) computed: usize,
+}
+
+impl LatCache {
+    pub(crate) fn get(&mut self, n: u32) -> &[f64] {
+        #[cfg(test)]
+        if !self.by_n.contains_key(&n) {
+            self.computed += 1;
+        }
+        self.by_n.entry(n).or_insert_with(|| gaussian_latitudes(n))
+    }
+}
 
 /// The `2n` latitudes of a Gaussian grid with `n` parallels between a pole
 /// and the equator, in degrees, north to south.
 ///
-/// Newton's method on the Legendre polynomial of degree 2n. Empty for `n == 0`.
+/// Newton's method on the Legendre polynomial of degree 2n. Empty for `n == 0`
+/// and for `n` above [`MAX_GAUSSIAN_N`].
 pub fn gaussian_latitudes(n: u32) -> Vec<f64> {
+    if n > MAX_GAUSSIAN_N {
+        return Vec::new();
+    }
     let m = 2 * n as usize;
     let mut lats = vec![0.0; m];
     for i in 0..n as usize {
@@ -71,6 +96,17 @@ struct Row<'a> {
 /// kept as the source writes them (0..360 stays 0..360). The output scan is
 /// west to east, north to south.
 pub fn gaussian_to_latlon(grid: &GridDef, values: &[f32]) -> Result<(GridDef, Vec<f32>), String> {
+    regrid(grid, values, MAX_OUT_POINTS, &mut LatCache::default())
+}
+
+/// [`gaussian_to_latlon`] with the output limited to `max_out` points and the
+/// Gaussian latitudes taken from (and kept in) `cache`.
+pub(crate) fn regrid(
+    grid: &GridDef,
+    values: &[f32],
+    max_out: u64,
+    cache: &mut LatCache,
+) -> Result<(GridDef, Vec<f32>), String> {
     let GridDef::Gaussian {
         ni,
         nj,
@@ -87,8 +123,10 @@ pub fn gaussian_to_latlon(grid: &GridDef, values: &[f32]) -> Result<(GridDef, Ve
         return Err("not a Gaussian grid".into());
     };
     let (ni, nj, n, scan) = (*ni, *nj, *n, *scan);
-    if n == 0 || n > MAX_N {
-        return Err(format!("Gaussian number N = {n} is not supported"));
+    if n == 0 || n > MAX_GAUSSIAN_N {
+        return Err(format!(
+            "Gaussian number N = {n} is not supported (the limit is {MAX_GAUSSIAN_N})"
+        ));
     }
     if nj == 0 || nj > 2 * n {
         return Err(format!("{nj} rows do not fit a Gaussian grid with N = {n}"));
@@ -125,7 +163,7 @@ pub fn gaussian_to_latlon(grid: &GridDef, values: &[f32]) -> Result<(GridDef, Ve
     let max_pl = *counts.iter().max().unwrap_or(&1);
 
     // Which Gaussian latitudes the rows have.
-    let full = gaussian_latitudes(n);
+    let full = cache.get(n);
     let i0 = (0..full.len())
         .min_by(|&a, &b| {
             (full[a] - lat1)
@@ -213,7 +251,7 @@ pub fn gaussian_to_latlon(grid: &GridDef, values: &[f32]) -> Result<(GridDef, Ve
     let lat_s = rows[rows.len() - 1].lat;
     let out_nj = ((lat_n - lat_s) / step + 1e-9).floor() as u64 + 1;
     let out_ni = max_pl as u64;
-    if out_ni * out_nj > MAX_OUT_POINTS {
+    if out_ni * out_nj > max_out.min(MAX_OUT_POINTS) {
         return Err(format!("output grid would have {} points", out_ni * out_nj));
     }
     let (out_ni, out_nj) = (out_ni as usize, out_nj as usize);
@@ -299,4 +337,24 @@ fn sample(row: &[f32], dlon: f64, row_step: f64, global: bool) -> f32 {
         return f32::NAN;
     }
     (f64::from(v0) * (1.0 - frac) + f64::from(v1) * frac) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latitudes_of_one_n_are_computed_once() {
+        let mut c = LatCache::default();
+        let a = c.get(48).to_vec();
+        assert_eq!(c.get(48), a.as_slice());
+        assert_eq!(c.computed, 1);
+        c.get(64);
+        assert_eq!(c.computed, 2);
+    }
+
+    #[test]
+    fn n_above_the_limit_gives_no_latitudes() {
+        assert!(gaussian_latitudes(MAX_GAUSSIAN_N + 1).is_empty());
+    }
 }

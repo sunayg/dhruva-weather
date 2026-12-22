@@ -24,8 +24,7 @@ use crate::scan::RawMessage;
 
 type R<T> = Result<T, String>;
 
-/// Most grid points one message may hold (as for GRIB2).
-const MAX_POINTS: u64 = 50_000_000;
+use crate::MAX_POINTS;
 
 fn bytes_at(b: &[u8], i: usize, n: usize) -> R<&[u8]> {
     let end = i.checked_add(n).ok_or("offset overflow")?;
@@ -248,6 +247,15 @@ fn product_def(pds: &[u8]) -> R<(i64, ProductDef)> {
     };
 
     let (d, c, n) = map_param(center, table, param);
+    let mut level = map_level(level_type, level_raw);
+    // ECMWF writes 10u, 10v and the 10 m gust (table 128, 165, 166 and 49) on
+    // level type 1 (surface), level 0. By definition they are 10 m values.
+    if center == 98 && table == 128 && level_type == 1 && matches!(param, 49 | 165 | 166) {
+        level = Level {
+            kind: 103,
+            value: 10.0,
+        };
+    }
     // Accumulated rain with no interval runs from the start of the forecast.
     if interval.is_none() && (d, c, n) == (0, 1, 8) && forecast_end_ms > ref_ms {
         interval = Some((ref_ms, forecast_end_ms));
@@ -258,10 +266,11 @@ fn product_def(pds: &[u8]) -> R<(i64, ProductDef)> {
             discipline: d,
             category: c,
             number: n,
-            level: map_level(level_type, level_raw),
+            level,
             forecast_end_ms,
             interval,
             ensemble: None,
+            stat_process: None,
         },
     ))
 }
@@ -296,7 +305,7 @@ fn map_level(kind: u8, raw: u16) -> Level {
 /// parameters map to discipline 255 (see [`decode_grib1_meta`]).
 fn map_param(center: u8, table: u8, param: u8) -> (u8, u8, u8) {
     let known = if center == 98 && table != 2 {
-        ecmwf_param(param)
+        ecmwf_param(table, param)
     } else {
         wmo_param(center, param)
     };
@@ -339,21 +348,22 @@ fn wmo_param(center: u8, param: u8) -> Option<(u8, u8, u8)> {
     })
 }
 
-/// ECMWF table 128 (and the wave tables with the same numbers).
-fn ecmwf_param(param: u8) -> Option<(u8, u8, u8)> {
-    Some(match param {
-        49 => (0, 2, 22),   // 10FG
-        59 => (0, 7, 6),    // CAPE
-        151 => (0, 3, 1),   // MSL
-        164 => (0, 6, 1),   // TCC
-        165 => (0, 2, 2),   // 10U
-        166 => (0, 2, 3),   // 10V
-        167 => (0, 0, 0),   // 2T
-        168 => (0, 0, 6),   // 2D
-        228 => (0, 1, 8),   // TP, metres of water
-        229 => (10, 0, 3),  // SWH
-        230 => (10, 0, 10), // MWD
-        232 => (10, 0, 11), // MWP
+/// ECMWF table 128 (atmosphere) and table 140 (waves). The same numbers mean
+/// other things in other tables, so the table decides.
+fn ecmwf_param(table: u8, param: u8) -> Option<(u8, u8, u8)> {
+    Some(match (table, param) {
+        (128, 49) => (0, 2, 22),   // 10FG
+        (128, 59) => (0, 7, 6),    // CAPE
+        (128, 151) => (0, 3, 1),   // MSL
+        (128, 164) => (0, 6, 1),   // TCC
+        (128, 165) => (0, 2, 2),   // 10U
+        (128, 166) => (0, 2, 3),   // 10V
+        (128, 167) => (0, 0, 0),   // 2T
+        (128, 168) => (0, 0, 6),   // 2D
+        (128, 228) => (0, 1, 8),   // TP, metres of water
+        (140, 229) => (10, 0, 3),  // SWH
+        (140, 230) => (10, 0, 10), // MWD
+        (140, 232) => (10, 0, 11), // MWP
         _ => return None,
     })
 }
@@ -361,7 +371,10 @@ fn ecmwf_param(param: u8) -> Option<(u8, u8, u8)> {
 /// True for ECMWF's total precipitation, which is in metres of water; the
 /// unpacker turns it into kg m-2.
 fn is_ecmwf_precip(pds: &[u8]) -> bool {
-    matches!((u8_at(pds, 4), u8_at(pds, 3), u8_at(pds, 8)), (Ok(98), Ok(t), Ok(228)) if t != 2)
+    matches!(
+        (u8_at(pds, 4), u8_at(pds, 3), u8_at(pds, 8)),
+        (Ok(98), Ok(128), Ok(228))
+    )
 }
 
 fn grid_def(g: &[u8]) -> R<GridDef> {

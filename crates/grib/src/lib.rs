@@ -14,10 +14,15 @@ pub mod grib2;
 mod params;
 mod scan;
 
+/// The most grid points one message may hold, for every reader in this crate
+/// (0.05 degree global is 26 million). Checked before anything is allocated
+/// for the grid.
+pub(crate) const MAX_POINTS: u64 = 50_000_000;
+
 pub use compress::{MAX_OPEN_BYTES, OpenError, open, open_with_limit};
 pub use error::MsgError;
 pub use fields::{Field, FieldQuantity, FileResult, read_file};
-pub use gaussian::{gaussian_latitudes, gaussian_to_latlon};
+pub use gaussian::{MAX_GAUSSIAN_N, gaussian_latitudes, gaussian_to_latlon};
 pub use grib1::{decode_grib1_meta, unpack_grib1};
 pub use grib2::sections::{DrsDef, Grib2Meta, GridDef, Level, ProductDef, decode_grib2_meta};
 pub use grib2::unpack::unpack;

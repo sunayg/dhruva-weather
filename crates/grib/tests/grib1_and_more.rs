@@ -10,8 +10,8 @@
 use std::io::Write;
 
 use grib::{
-    GridDef, MsgError, OpenError, Quantity, decode_meta, gaussian_latitudes, gaussian_to_latlon,
-    open, open_with_limit, quantity, scan, unpack_message,
+    FieldQuantity, GridDef, MsgError, OpenError, Quantity, decode_meta, gaussian_latitudes,
+    gaussian_to_latlon, open, open_with_limit, quantity, read_file, scan, unpack_message,
 };
 use proptest::prelude::*;
 
@@ -365,9 +365,15 @@ fn grib1_parameter_mapping() {
     assert_eq!(q(98, 128, 166), Quantity::WindV);
     assert_eq!(q(98, 128, 151), Quantity::PressureMsl);
     assert_eq!(q(98, 128, 49), Quantity::Gust);
-    assert_eq!(q(98, 128, 229), Quantity::WaveHeight);
-    assert_eq!(q(98, 128, 230), Quantity::WaveDirFrom);
-    assert_eq!(q(98, 128, 232), Quantity::WavePeriod);
+    // Waves are in ECMWF's wave table 140; in table 128 the same numbers are
+    // other fields.
+    assert_eq!(q(98, 140, 229), Quantity::WaveHeight);
+    assert_eq!(q(98, 140, 230), Quantity::WaveDirFrom);
+    assert_eq!(q(98, 140, 232), Quantity::WavePeriod);
+    assert!(matches!(q(98, 128, 229), Quantity::Other(_)));
+    assert!(matches!(q(98, 128, 230), Quantity::Other(_)));
+    assert!(matches!(q(98, 128, 232), Quantity::Other(_)));
+    assert!(matches!(q(98, 140, 165), Quantity::Other(_)));
     assert_eq!(q(98, 128, 228), Quantity::RainAccum);
     // NCEP's 180 is local: the same number at another centre is not gust.
     assert!(matches!(q(98, 2, 180), Quantity::Other(_)));
@@ -709,4 +715,63 @@ fn gaussian_missing_values_stay_missing_and_bad_input_is_an_error() {
     // N = 0 and a point list that does not match.
     assert!(gaussian_to_latlon(&gauss(8, 4, 0, 10.0, -10.0, 315.0, None), &values).is_err());
     let _ = MsgError::new(0, "x");
+}
+
+// ---- review fixes ---------------------------------------------------------------
+
+/// ECMWF GRIB1 writes 10u and 10v on level type 1 (surface), level 0. They are
+/// 10 m wind by definition.
+#[test]
+fn ecmwf_grib1_10m_wind_on_surface_level_is_wind_at_10_m() {
+    let spec = |param: u8, level_type: u8| Spec {
+        center: 98,
+        table: 128,
+        param,
+        level_type,
+        level: if level_type == 1 { 0 } else { 10 },
+        ..Spec::default()
+    };
+    for level_type in [1u8, 105] {
+        let bytes = [
+            build(&spec(165, level_type)),
+            build(&spec(166, level_type)),
+            build(&spec(49, level_type)),
+        ]
+        .concat();
+        let r = read_file(&bytes);
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        let wind: Vec<_> = r
+            .fields
+            .iter()
+            .filter(|f| f.quantity == FieldQuantity::Wind)
+            .collect();
+        assert_eq!(wind.len(), 1, "level type {level_type}: {r:?}");
+        assert_eq!(wind[0].height_m, Some(10.0));
+        let gust: Vec<_> = r
+            .fields
+            .iter()
+            .filter(|f| f.quantity == FieldQuantity::Gust)
+            .collect();
+        assert_eq!(gust.len(), 1, "level type {level_type}: {:?}", r.not_shown);
+        assert_eq!(gust[0].height_m, Some(10.0));
+    }
+    // Pressure-level wind of an ECMWF file is still not 10 m wind.
+    let upper = Spec {
+        center: 98,
+        table: 128,
+        param: 131,
+        level_type: 100,
+        level: 500,
+        ..Spec::default()
+    };
+    let r = read_file(&build(&upper));
+    assert!(r.fields.is_empty());
+}
+
+/// N above the limit is an error that names the limit.
+#[test]
+fn gaussian_n_above_the_limit_is_a_named_error() {
+    let grid = gauss(8, 4, 8001, 10.0, -10.0, 315.0, None);
+    let e = gaussian_to_latlon(&grid, &[0.0; 32]).unwrap_err();
+    assert!(e.contains("8001") && e.contains("8000"), "{e}");
 }

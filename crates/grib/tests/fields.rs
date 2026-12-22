@@ -614,3 +614,166 @@ proptest! {
         check_invariants(&read_file(&with_magic));
     }
 }
+
+// ---- review fixes ---------------------------------------------------------------
+
+#[test]
+fn a_grid_ending_exactly_at_180_keeps_plus_180() {
+    // 170..180 east, 11 columns, one degree apart.
+    let g = |m: Msg| m.grid(11, 2, 10.0, 170.0, 11.0, 180.0);
+    let vals: Vec<f32> = (0..22).map(|i| i as f32).collect();
+    let r = read_file(&file(&[g(Msg::u(0, vals.clone())), g(Msg::v(0, vals))]));
+    check_invariants(&r);
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let w = one(&r, FieldQuantity::Wind);
+    assert_eq!((w.lon_west, w.lon_east, w.columns), (170.0, 180.0, 11));
+}
+
+#[test]
+fn a_grid_ending_at_180_in_reverse_scan_keeps_plus_180() {
+    // Same area, columns written east to west (scan flag 0x80).
+    let g = |m: Msg| m.grid(11, 2, 10.0, 180.0, 11.0, 170.0).scan(0x40 | 0x80);
+    let vals: Vec<f32> = (0..22).map(|i| i as f32).collect();
+    let r = read_file(&file(&[g(Msg::u(0, vals.clone())), g(Msg::v(0, vals))]));
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let w = one(&r, FieldQuantity::Wind);
+    assert_eq!((w.lon_west, w.lon_east, w.columns), (170.0, 180.0, 11));
+}
+
+#[test]
+fn a_grid_from_170_to_190_still_splits_with_no_gap_or_overlap() {
+    // 170..190 in one-degree steps: 21 columns; 180 is the eleventh.
+    let g = |m: Msg| m.grid(21, 2, 10.0, 170.0, 11.0, 190.0);
+    let vals: Vec<f32> = (0..42).map(|i| i as f32).collect();
+    let r = read_file(&file(&[g(Msg::u(0, vals.clone())), g(Msg::v(0, vals))]));
+    check_invariants(&r);
+    let winds = find(&r, FieldQuantity::Wind);
+    assert_eq!(winds.len(), 2);
+    let cols: u32 = winds.iter().map(|f| f.columns).sum();
+    assert_eq!(cols, 21);
+    let (east, west) = (winds[0], winds[1]);
+    assert_eq!((east.lon_west, east.lon_east), (170.0, 179.0));
+    assert_eq!((west.lon_west, west.lon_east), (-180.0, -170.0));
+    assert_eq!(east.lon_east + 1.0, west.lon_west + 360.0);
+}
+
+#[test]
+fn huge_constant_grids_in_a_tiny_file_are_skipped_quickly() {
+    // Each message is a few hundred bytes and claims 20 million points.
+    let big = |h| {
+        Msg::new(0, 3, 1, h, vec![])
+            .at_level(101, 0)
+            .grid(20_000, 1_000, 10.0, 0.0, 11.0, 19.999)
+            .constant(101_325.0)
+    };
+    let bytes = file(&[big(0), big(3), big(6), big(9)]);
+    assert!(bytes.len() < 4000);
+    let start = std::time::Instant::now();
+    let r = read_file(&bytes);
+    assert!(start.elapsed().as_secs() < 20);
+    let kept: usize = r.fields.iter().flat_map(|f| &f.grids).map(Vec::len).sum();
+    assert!(kept <= 24_000_000, "kept {kept} values");
+    // 20 M fits once; the others are over the budget.
+    assert_eq!(r.fields.len(), 1, "{:?}", r.skipped);
+    assert_eq!(r.fields[0].grids.len(), 1);
+    assert_eq!(r.skipped.len(), 3, "{:?}", r.skipped);
+    assert!(
+        r.skipped.iter().all(|e| e.reason.contains("too large")),
+        "{:?}",
+        r.skipped
+    );
+}
+
+#[test]
+fn a_message_with_millions_of_columns_is_refused_before_any_allocation() {
+    // ni = 60 million, one row, 2.9 KB: more than the point limit.
+    let m = Msg::new(0, 3, 1, 0, vec![])
+        .at_level(101, 0)
+        .grid(60_000_000, 1, 10.0, 0.0, 10.0, 59.999)
+        .constant(1.0);
+    let r = read_file(&m.build());
+    assert!(r.fields.is_empty());
+    assert_eq!(r.skipped.len(), 1);
+    // A single row of 40 million columns is under the point limit but over
+    // the budget.
+    let m = Msg::new(0, 3, 1, 0, vec![])
+        .at_level(101, 0)
+        .grid(40_000_000, 1, 10.0, 0.0, 10.0, 39.999)
+        .constant(1.0);
+    let r = read_file(&m.build());
+    assert!(r.fields.is_empty());
+    assert_eq!(r.skipped.len(), 1);
+}
+
+/// (0,1,52) is a rate unless the message is an accumulation (4.8 or 4.11 with
+/// statistical process 1).
+#[test]
+fn total_precipitation_0_1_52_is_a_rate_or_an_accumulation_by_its_process() {
+    let tp = |h: u32, vals: Vec<f32>, stat: u8| {
+        Msg::new(0, 1, 52, h, vals)
+            .at_level(1, 0)
+            .interval(0, h)
+            .stat(stat)
+    };
+    let acc_values = |h: f32| vec![h * 3.6; 6];
+    // Accumulation in kg m-2: 3.6 kg m-2 per hour is 0.001 kg m-2 s-1.
+    let bytes = file(&[tp(1, acc_values(1.0), 1), tp(2, acc_values(2.0), 1)]);
+    let r = read_file(&bytes);
+    assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+    let rain = one(&r, FieldQuantity::Rain);
+    assert_eq!(rain.valid_ms.len(), 2);
+    assert!(
+        rain.grids[0].iter().all(|v| (v - 0.001).abs() < 1e-5),
+        "{:?}",
+        rain.grids
+    );
+    assert!(
+        rain.grids[1].iter().all(|v| (v - 0.001).abs() < 1e-5),
+        "{:?}",
+        rain.grids
+    );
+    // The same code with statistical process 0 (average) is a rate already.
+    let bytes = file(&[tp(1, vec![0.001; 6], 0), tp(2, vec![0.002; 6], 0)]);
+    let r = read_file(&bytes);
+    let rain = one(&r, FieldQuantity::Rain);
+    assert!(
+        rain.grids[0].iter().all(|v| (v - 0.001).abs() < 1e-5),
+        "{:?}",
+        rain.grids
+    );
+    assert!(
+        rain.grids[1].iter().all(|v| (v - 0.002).abs() < 1e-5),
+        "{:?}",
+        rain.grids
+    );
+    // An instantaneous message (template 4.0) is a rate.
+    let inst = Msg::new(0, 1, 52, 3, vec![0.005; 6]).at_level(1, 0);
+    let r = read_file(&inst.build());
+    let rain = one(&r, FieldQuantity::Rain);
+    assert!(rain.grids[0].iter().all(|v| (v - 0.005).abs() < 1e-5));
+}
+
+#[test]
+fn u_and_v_of_different_ensemble_members_or_runs_are_never_paired() {
+    // GRIB1 has no members; use two runs: the second file is a day later.
+    let u = Msg::u(0, vec![1.0; 6]);
+    let v = Msg::v(0, vec![2.0; 6]);
+    let mut later = Msg::v(0, vec![9.0; 6]).build();
+    // Move the reference time of the second V a day on (section 1, octet 15:
+    // day). Section 1 starts at byte 16; its body byte 10 (the day) is at
+    // section byte 15.
+    later[16 + 15] = 22;
+    let mut bytes = file(&[u, v]);
+    bytes.extend(later);
+    let r = read_file(&bytes);
+    let w = one(&r, FieldQuantity::Wind);
+    // The first run is kept, with its own V.
+    assert_eq!(w.grids[0][6], 2.0);
+    assert!(
+        r.not_shown
+            .iter()
+            .any(|t| t.contains("Wind") && t.contains("run")),
+        "{:?}",
+        r.not_shown
+    );
+}

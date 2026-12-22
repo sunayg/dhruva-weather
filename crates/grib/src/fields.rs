@@ -28,14 +28,34 @@
 //! * A rate is never below zero.
 //! * A file with totals and also a rain rate message (`PRATE`) uses the
 //!   totals only.
+//!
+//! # Memory
+//!
+//! A tiny file can claim a huge grid (a constant field takes no data), so the
+//! reader bounds what it builds. No message may have more than
+//! [`crate::MAX_POINTS`] points, and one `read_file` call keeps at most
+//! [`MAX_TOTAL_VALUES`] values in all (rain counts twice, because its rates
+//! are built beside the totals). Messages past the budget are skipped with
+//! the reason "file too large to show at once". Every check comes before the
+//! allocation it guards. Of several runs or ensemble members of one
+//! quantity, the first in the file is kept and the others are named in
+//! `not_shown`.
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::MAX_POINTS;
 use crate::error::MsgError;
+use crate::gaussian::{LatCache, regrid};
 use crate::grib2::sections::{Grib2Meta, GridDef, Level};
 use crate::params::{Quantity, quantity};
 use crate::scan::RawMessage;
-use crate::{decode_meta, gaussian_to_latlon, open, scan, unpack_message};
+use crate::{decode_meta, open, scan, unpack_message};
+
+/// The most values (grid points, all steps and both components of vectors)
+/// one `read_file` call keeps: 24 million, about 96 MB as `f32`. The plugin
+/// runs with a 256 MiB memory limit, and the values are held more than once
+/// while a message is cut into pieces and while fields are joined.
+pub const MAX_TOTAL_VALUES: u64 = 24_000_000;
 
 /// What a [`Field`] measures. The names match the plugin interface's
 /// `field-quantity`.
@@ -113,6 +133,13 @@ pub fn read_file(bytes: &[u8]) -> FileResult {
     let mut groups: Vec<(Key, Vec<Rec>)> = Vec::new();
     let mut at: HashMap<Key, usize> = HashMap::new();
     let mut run: Option<i64> = None;
+    let mut budget = Budget {
+        left: MAX_TOTAL_VALUES,
+    };
+    let mut lat_cache = LatCache::default();
+    // The run and ensemble member kept for each quantity and level: the first
+    // in the file, so u and v of different members are never joined.
+    let mut chosen: HashMap<(FieldQuantity, (u8, i64)), RunId> = HashMap::new();
 
     for item in scan(&data) {
         let m = match item {
@@ -144,7 +171,23 @@ pub fn read_file(bytes: &[u8]) -> FileResult {
                 continue;
             }
         };
-        match pieces(&m, &meta, class.scale) {
+        let id = (meta.ref_time_ms, meta.product.ensemble);
+        let first = *chosen
+            .entry((class.quantity, class.level_key))
+            .or_insert(id);
+        if first != id {
+            let name = format!(
+                "{} from {}",
+                short_name(class.quantity),
+                other_run(first, id)
+            );
+            if !out.not_shown.contains(&name) {
+                out.not_shown.push(name);
+            }
+            continue;
+        }
+        let weight = if class.rain == RainKind::None { 1 } else { 2 };
+        match pieces(&m, &meta, class.scale, weight, &mut budget, &mut lat_cache) {
             Ok(list) => {
                 for (geom, values) in list {
                     let key = Key {
@@ -243,6 +286,34 @@ fn level_text(l: (u8, i64)) -> String {
         101 => "mean sea level".to_string(),
         k => format!("level type {k}"),
     }
+}
+
+fn short_name(q: FieldQuantity) -> &'static str {
+    match q {
+        FieldQuantity::Wind => "Wind",
+        FieldQuantity::Gust => "Wind gust",
+        FieldQuantity::PressureMsl => "Pressure",
+        FieldQuantity::WaveHeight => "Wave height",
+        FieldQuantity::WaveDirFrom => "Wave direction",
+        FieldQuantity::WavePeriod => "Wave period",
+        FieldQuantity::Rain => "Rain",
+        FieldQuantity::Current => "Ocean current",
+    }
+}
+
+/// What sets a later message apart from the one that was kept.
+fn other_run(kept: RunId, other: RunId) -> String {
+    let mut parts = Vec::new();
+    if other.0 != kept.0 {
+        parts.push(format!("another run (reference time {})", utc(other.0)));
+    }
+    if other.1 != kept.1 {
+        parts.push(match other.1 {
+            Some(m) => format!("ensemble member {m} (not the first member in the file)"),
+            None => "a forecast that is not an ensemble member".to_string(),
+        });
+    }
+    format!("{} (the first in the file is shown)", parts.join(" and "))
 }
 
 fn level_pair(l: &Level) -> (u8, i64) {
@@ -390,12 +461,29 @@ fn norm_lon(x: f64) -> f64 {
     round6((round6(x) + 180.0).rem_euclid(360.0) - 180.0)
 }
 
-/// The most grid points a message may have.
-const MAX_POINTS: u64 = 64 << 20;
+/// Reference time and ensemble member of a message.
+type RunId = (i64, Option<u16>);
+
+/// What is left of the per-call value budget.
+struct Budget {
+    left: u64,
+}
+
+fn over_budget() -> String {
+    format!(
+        "is part of a file too large to show at once (more than {} million values in all); \
+         ask for a smaller area or fewer steps",
+        MAX_TOTAL_VALUES / 1_000_000
+    )
+}
+
+/// A run of output columns: `first..end` indexes the west-to-east longitudes.
+type ColRange = std::ops::Range<usize>;
 
 struct Piece {
-    /// File column of each output column, west to east.
-    cols: Vec<usize>,
+    /// Column ranges, in output order (a rolled global grid has two).
+    ranges: Vec<ColRange>,
+    columns: usize,
     west: f64,
     east: f64,
 }
@@ -405,11 +493,49 @@ struct Layout {
     nj: usize,
     south: f64,
     north: f64,
-    /// File row of each output row, south to north.
-    row_map: Vec<usize>,
+    /// Rows run north to south in the file.
+    north_first: bool,
+    /// Columns run east to west in the file.
+    reversed: bool,
     pieces: Vec<Piece>,
 }
 
+impl Layout {
+    /// File row of output row `i` (south to north).
+    fn file_row(&self, i: usize) -> usize {
+        if self.north_first { self.nj - 1 - i } else { i }
+    }
+    /// File column of west-to-east column `j`.
+    fn file_col(&self, j: usize) -> usize {
+        if self.reversed { self.ni - 1 - j } else { j }
+    }
+}
+
+fn unsupported(grid: &GridDef) -> String {
+    let t = match grid {
+        GridDef::Unsupported(t) => format!("grid template {t}"),
+        _ => "this grid".to_string(),
+    };
+    format!(
+        "uses {t}, which is not supported (only regular and Gaussian latitude/longitude grids are read)"
+    )
+}
+
+/// Number of grid points, from the grid description alone. `None` if the
+/// grid is not one this reader knows.
+fn grid_points(grid: &GridDef) -> Option<u64> {
+    match grid {
+        GridDef::LatLon { ni, nj, .. } => Some(u64::from(*ni) * u64::from(*nj)),
+        GridDef::Gaussian { ni, nj, pl, .. } => Some(match pl {
+            Some(pl) => pl.iter().map(|&c| u64::from(c)).sum(),
+            None => u64::from(*ni) * u64::from(*nj),
+        }),
+        GridDef::Unsupported(_) => None,
+    }
+}
+
+/// Plan the cut of a lat/lon grid. Allocates nothing per column or row: the
+/// caller has kept `ni * nj` under the point limit, and this only counts.
 fn layout(grid: &GridDef) -> Result<Layout, String> {
     let GridDef::LatLon {
         ni,
@@ -423,13 +549,7 @@ fn layout(grid: &GridDef) -> Result<Layout, String> {
         ..
     } = grid
     else {
-        let t = match grid {
-            GridDef::Unsupported(t) => format!("grid template {t}"),
-            _ => "this grid".to_string(),
-        };
-        return Err(format!(
-            "uses {t}, which is not supported (only regular and Gaussian latitude/longitude grids are read)"
-        ));
+        return Err(unsupported(grid));
     };
     let (ni, nj, scan) = (*ni as usize, *nj as usize, *scan);
     if ni == 0 || nj == 0 {
@@ -466,9 +586,6 @@ fn layout(grid: &GridDef) -> Result<Layout, String> {
             return Err("has scan flags that disagree with its first and last latitude".into());
         }
     }
-    let row_map: Vec<usize> = (0..nj)
-        .map(|i| if north_first { nj - 1 - i } else { i })
-        .collect();
 
     // Columns, west to east.
     let reversed = scan & 0x80 != 0;
@@ -496,22 +613,44 @@ fn layout(grid: &GridDef) -> Result<Layout, String> {
     };
     let global = n_eff > 1 && n_eff as f64 * step >= 360.0 - tol;
 
-    let lons: Vec<f64> = (0..n_eff)
-        .map(|j| norm_lon(west_in + j as f64 * step))
-        .collect();
-    let file_col = |j: usize| if reversed { ni - 1 - j } else { j };
-    let wraps: Vec<usize> = (1..n_eff).filter(|&j| lons[j] < lons[j - 1]).collect();
-    let make = |range: Vec<usize>| -> Piece {
+    // Longitude of west-to-east column j, in -180..180. The east edge of a
+    // regional grid that ends exactly on the antimeridian stays +180: it is
+    // not the start of a second piece.
+    let lon = |j: usize| -> f64 {
+        let raw = round6(west_in + j as f64 * step);
+        if !global && n_eff > 1 && j == n_eff - 1 && raw.rem_euclid(360.0) == 180.0 {
+            180.0
+        } else {
+            norm_lon(raw)
+        }
+    };
+    let mut wraps = Vec::new();
+    let mut before = lon(0);
+    for j in 1..n_eff {
+        let x = lon(j);
+        if x < before {
+            wraps.push(j);
+            if wraps.len() > 1 {
+                break;
+            }
+        }
+        before = x;
+    }
+    let make = |first: ColRange, second: Option<ColRange>| -> Piece {
+        let ranges: Vec<ColRange> = std::iter::once(first).chain(second).collect();
+        let first = ranges[0].start;
+        let last = ranges[ranges.len() - 1].end - 1;
         Piece {
-            west: lons[range[0]],
-            east: lons[range[range.len() - 1]],
-            cols: range.into_iter().map(file_col).collect(),
+            west: lon(first),
+            east: lon(last),
+            columns: ranges.iter().map(|r| r.len()).sum(),
+            ranges,
         }
     };
     let pieces = match wraps.as_slice() {
-        [] => vec![make((0..n_eff).collect())],
-        [w] if global => vec![make((*w..n_eff).chain(0..*w).collect())],
-        [w] => vec![make((0..*w).collect()), make((*w..n_eff).collect())],
+        [] => vec![make(0..n_eff, None)],
+        [w] if global => vec![make(*w..n_eff, Some(0..*w))],
+        [w] => vec![make(0..*w, None), make(*w..n_eff, None)],
         _ => return Err("has longitudes that wrap round more than once".into()),
     };
     Ok(Layout {
@@ -519,20 +658,39 @@ fn layout(grid: &GridDef) -> Result<Layout, String> {
         nj,
         south: lat1.min(*lat2),
         north: lat1.max(*lat2),
-        row_map,
+        north_first,
+        reversed,
         pieces,
     })
 }
 
 /// Unpack a message and cut it into pieces on the output grid, each with its
-/// geometry and values scaled by `scale`.
-fn pieces(m: &RawMessage, meta: &Grib2Meta, scale: f32) -> Result<Vec<(Geom, Vec<f32>)>, String> {
-    // Check the grid before the (possibly slow) unpacking.
+/// geometry and values scaled by `scale`. `weight` is how many copies of the
+/// values the budget is charged for.
+fn pieces(
+    m: &RawMessage,
+    meta: &Grib2Meta,
+    scale: f32,
+    weight: u64,
+    budget: &mut Budget,
+    lat_cache: &mut LatCache,
+) -> Result<Vec<(Geom, Vec<f32>)>, String> {
+    // All limits come first: they depend on the grid description only, and
+    // nothing is allocated for the grid before they pass.
+    let points = grid_points(&meta.grid).ok_or_else(|| unsupported(&meta.grid))?;
+    if points > MAX_POINTS {
+        return Err(format!("has a grid of {points} points, which is too big"));
+    }
+    if points.saturating_mul(weight) > budget.left {
+        return Err(over_budget());
+    }
     let (lay, values) = match &meta.grid {
         GridDef::Gaussian { .. } => {
-            let values = unpack_message(m, meta).map_err(|e| e.reason)?;
-            let (grid, values) = gaussian_to_latlon(&meta.grid, &values)
-                .map_err(|e| format!("has a Gaussian grid that cannot be regridded: {e}"))?;
+            let (grid, values) = {
+                let raw = unpack_message(m, meta).map_err(|e| e.reason)?;
+                regrid(&meta.grid, &raw, budget.left / weight, lat_cache)
+                    .map_err(|e| format!("has a Gaussian grid that cannot be regridded: {e}"))?
+            };
             (layout(&grid)?, values)
         }
         grid => {
@@ -548,15 +706,23 @@ fn pieces(m: &RawMessage, meta: &Grib2Meta, scale: f32) -> Result<Vec<(Geom, Vec
             lay.nj
         ));
     }
+    let kept: u64 = lay.pieces.iter().map(|p| (p.columns * lay.nj) as u64).sum();
+    if kept.saturating_mul(weight) > budget.left {
+        return Err(over_budget());
+    }
+    budget.left -= kept * weight;
     let mut out = Vec::new();
     for p in &lay.pieces {
-        let mut v = Vec::with_capacity(p.cols.len() * lay.nj);
-        for &r in &lay.row_map {
+        let mut v = Vec::with_capacity(p.columns * lay.nj);
+        for i in 0..lay.nj {
+            let r = lay.file_row(i);
             let row = &values[r * lay.ni..(r + 1) * lay.ni];
-            v.extend(p.cols.iter().map(|&c| row[c] * scale));
+            for range in &p.ranges {
+                v.extend(range.clone().map(|j| row[lay.file_col(j)] * scale));
+            }
         }
         let geom = Geom {
-            columns: p.cols.len() as u32,
+            columns: p.columns as u32,
             rows: lay.nj as u32,
             south: micro(lay.south),
             north: micro(lay.north),
@@ -591,9 +757,9 @@ struct Rec {
 fn build_field(key: Key, recs: Vec<Rec>, out: &mut FileResult) {
     let vector = matches!(key.quantity, FieldQuantity::Wind | FieldQuantity::Current);
     let (valid_ms, grids) = match key.quantity {
-        _ if vector => vector_steps(&recs, &mut out.skipped),
+        _ if vector => vector_steps(recs, &mut out.skipped),
         FieldQuantity::Rain => rain_steps(&recs, &mut out.skipped),
-        _ => scalar_steps(&recs),
+        _ => scalar_steps(recs),
     };
     if valid_ms.is_empty() {
         return;
@@ -614,17 +780,18 @@ fn build_field(key: Key, recs: Vec<Rec>, out: &mut FileResult) {
     });
 }
 
-/// Steps in time order; of two messages for one time the first in the file wins.
-fn scalar_steps(recs: &[Rec]) -> (Vec<i64>, Vec<Vec<f32>>) {
-    let mut steps: BTreeMap<i64, &Vec<f32>> = BTreeMap::new();
+/// Steps in time order; of two messages for one time the first in the file
+/// wins. The values are moved, not copied.
+fn scalar_steps(recs: Vec<Rec>) -> (Vec<i64>, Vec<Vec<f32>>) {
+    let mut steps: BTreeMap<i64, Vec<f32>> = BTreeMap::new();
     for r in recs {
-        steps.entry(r.valid_ms).or_insert(&r.values);
+        steps.entry(r.valid_ms).or_insert(r.values);
     }
-    steps.into_iter().map(|(t, v)| (t, v.clone())).unzip()
+    steps.into_iter().unzip()
 }
 
-fn vector_steps(recs: &[Rec], skipped: &mut Vec<MsgError>) -> (Vec<i64>, Vec<Vec<f32>>) {
-    type Slot<'a> = Option<(usize, &'a Vec<f32>)>;
+fn vector_steps(recs: Vec<Rec>, skipped: &mut Vec<MsgError>) -> (Vec<i64>, Vec<Vec<f32>>) {
+    type Slot = Option<(usize, Vec<f32>)>;
     let mut steps: BTreeMap<i64, (Slot, Slot)> = BTreeMap::new();
     for r in recs {
         let e = steps.entry(r.valid_ms).or_default();
@@ -633,15 +800,16 @@ fn vector_steps(recs: &[Rec], skipped: &mut Vec<MsgError>) -> (Vec<i64>, Vec<Vec
         } else {
             &mut e.0
         };
-        slot.get_or_insert((r.index, &r.values));
+        slot.get_or_insert((r.index, r.values));
     }
     let mut times = Vec::new();
     let mut grids = Vec::new();
     for (t, (u, v)) in steps {
         match (u, v) {
-            (Some((_, u)), Some((_, v))) => {
+            (Some((_, mut u)), Some((_, v))) => {
                 times.push(t);
-                grids.push([u.as_slice(), v.as_slice()].concat());
+                u.extend_from_slice(&v);
+                grids.push(u);
             }
             (Some((i, _)), None) => skipped.push(MsgError::new(
                 i,
