@@ -17,8 +17,7 @@ use crate::scan::RawMessage;
 
 type R<T> = Result<T, String>;
 
-/// Most grid points one message may hold (0.05 degree global is 26 million).
-const MAX_POINTS: u64 = 50_000_000;
+use crate::MAX_POINTS;
 
 /// Data representation templates (5.x) that [`unpack`] reads.
 pub fn supported_packings() -> &'static [u16] {

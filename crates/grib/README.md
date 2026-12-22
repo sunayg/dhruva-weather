@@ -80,10 +80,39 @@ sailing set as `Field`s (`src/fields.rs` has the rules in its module text):
 - Rows run south to north, columns west to east, longitudes in -180..180. A
   whole-world grid is rolled to start at -180; a grid that crosses 180° is
   split into two `Field`s.
+- A grid that ends exactly on 180°E keeps +180 at its east edge (one `Field`,
+  no zero-width piece).
+- Of several runs or ensemble members of one quantity and level, the first
+  in the file is shown and the others are named in `not_shown`, so u of one
+  member is never joined to v of another.
 - Rain totals become a rate in kg m-2 s-1 (see the module text). ECMWF's
   total precipitation (code 0.1.193, metres) is multiplied by 1000.
+- Code 0.1.52 is a rate, except in a message with a time interval and
+  statistical process 1 (accumulation; DWD ICON TOT_PREC), where it is a
+  total in kg m-2.
+- ECMWF GRIB1: 10u, 10v and the 10 m gust (table 128, codes 165, 166, 49) are
+  written on the surface level and are read as 10 m values. Wave codes
+  229, 230 and 232 are waves only in ECMWF's wave table 140.
 - ECMWF's combined wave direction and period (codes 10.0.14 and 10.0.15) are
   read as wave direction and period; GDAL names them `WWSDIR` and `MWSPER`.
+
+### Memory bounds
+
+The plugin runs with a 256 MiB limit, and a tiny file can claim a huge grid
+(a constant field has no data), so every size is checked before the
+allocation it guards:
+
+- `MAX_POINTS` (50 million, `src/lib.rs`) is the one limit on the points of
+  a message, for GRIB1, GRIB2, regridding and field building.
+- `MAX_TOTAL_VALUES` (24 million, `src/fields.rs`) is the most values one
+  `read_file` call keeps, over all messages, steps and vector components. It
+  is about 96 MB as `f32`; while a message is unpacked and cut, it exists
+  twice, which leaves room for the file itself and the rest of the plugin.
+  Rain counts twice (rates are built beside the totals). A message past the
+  budget is in `skipped` with "file too large to show at once".
+- The layout of a grid allocates nothing per column or row.
+- Gaussian latitudes are computed once per N per `read_file` call, and N is
+  limited to `MAX_GAUSSIAN_N` (8000).
 
 ### Fuzzing
 

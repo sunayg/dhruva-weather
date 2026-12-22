@@ -66,6 +66,10 @@ pub struct ProductDef {
     pub interval: Option<(i64, i64)>,
     /// Perturbation number for ensemble templates 4.1 and 4.11.
     pub ensemble: Option<u16>,
+    /// Statistical process of the first time range (code table 4.10: 0
+    /// average, 1 accumulation, 2 maximum ...) for templates 4.8 and 4.11;
+    /// `None` for an instantaneous message or a GRIB1 message.
+    pub stat_process: Option<u8>,
 }
 
 /// Section 5, kept as a range so the unpacker can read its template fields.
@@ -379,6 +383,12 @@ fn product_def(s: &[u8], discipline: u8, ref_ms: i64) -> R<ProductDef> {
         1 | 11 => Some(u16::from(u8_at(s, 35)?)),
         _ => None,
     };
+    // Octet 47 of template 4.8, octet 50 of 4.11.
+    let stat_process = match template {
+        8 => u8_at(s, 46).ok(),
+        11 => u8_at(s, 49).ok(),
+        _ => None,
+    };
     let (forecast_end_ms, interval) = match template {
         8 | 11 => {
             // 4.8 has the end of the overall interval at octet 35, 4.11 at 38.
@@ -396,5 +406,6 @@ fn product_def(s: &[u8], discipline: u8, ref_ms: i64) -> R<ProductDef> {
         forecast_end_ms,
         interval,
         ensemble,
+        stat_process,
     })
 }

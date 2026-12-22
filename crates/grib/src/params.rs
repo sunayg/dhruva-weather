@@ -40,7 +40,11 @@ pub fn quantity(meta: &Grib2Meta) -> Quantity {
         (0, 3, 0) if p.level.kind == MEAN_SEA_LEVEL => Quantity::PressureMsl,
         (0, 1, 7) => Quantity::RainRate,
         (0, 1, 8) => Quantity::RainAccum,
-        // Total precipitation rate (kg m-2 s-1), instantaneous or averaged.
+        // Total precipitation rate (kg m-2 s-1) when instantaneous or
+        // averaged; the same code in a template 4.8 or 4.11 message with
+        // statistical process 1 (DWD ICON TOT_PREC) is an accumulation in
+        // kg m-2.
+        (0, 1, 52) if p.interval.is_some() && p.stat_process == Some(1) => Quantity::RainAccum,
         (0, 1, 52) => Quantity::RainRate,
         // HTSGW, DIRPW, PERPW: combined / primary wave fields.
         (10, 0, 3) => Quantity::WaveHeight,

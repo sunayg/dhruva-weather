@@ -33,6 +33,12 @@ pub struct Msg {
     /// Section 5 template: 0 (simple) or another number (data is junk).
     pub packing: u16,
     pub values: Vec<f32>,
+    /// Statistical process of template 4.8 (code table 4.10): 0 average,
+    /// 1 accumulation.
+    pub stat: u8,
+    /// A constant field (nbits = 0) that claims all `ni * nj` points while
+    /// the file stays a few hundred bytes. `values` is ignored.
+    pub constant: Option<f32>,
 }
 
 impl Msg {
@@ -57,6 +63,8 @@ impl Msg {
             grid_template: 0,
             packing: 0,
             values,
+            stat: 0,
+            constant: None,
         }
     }
     pub fn u(hour: u32, values: Vec<f32>) -> Msg {
@@ -91,6 +99,19 @@ impl Msg {
     pub fn interval(mut self, from: u32, to: u32) -> Msg {
         self.hour = from;
         self.interval_end = Some(to);
+        self
+    }
+    pub fn stat(mut self, stat: u8) -> Msg {
+        self.stat = stat;
+        self
+    }
+    pub fn centre(mut self, centre: u16) -> Msg {
+        self.centre = centre;
+        self
+    }
+    /// A constant field over the whole grid, stored with nbits = 0.
+    pub fn constant(mut self, v: f32) -> Msg {
+        self.constant = Some(v);
         self
     }
     pub fn build(&self) -> Vec<u8> {
@@ -156,12 +177,17 @@ pub fn grib2(m: &Msg) -> Vec<u8> {
         s4[31..35].copy_from_slice(&[mo, d, h, 0]);
         s4[35] = 0;
         s4[36] = 1; // one time range
+        s4[41] = m.stat; // octet 47: statistical process
     }
 
     // Simple packing: Y = (R + X) / 10^2, X in 16 bits.
-    let present: Vec<f32> = m.values.iter().copied().filter(|v| !v.is_nan()).collect();
+    let present: Vec<f32> = if m.constant.is_some() {
+        Vec::new()
+    } else {
+        m.values.iter().copied().filter(|v| !v.is_nan()).collect()
+    };
     let r = present.iter().copied().fold(f32::INFINITY, f32::min);
-    let r = if r.is_finite() { r } else { 0.0 };
+    let r = m.constant.unwrap_or(if r.is_finite() { r } else { 0.0 });
     let mut data = Vec::new();
     for &v in &present {
         let x = ((f64::from(v) - f64::from(r)) * 100.0).round();
@@ -170,15 +196,20 @@ pub fn grib2(m: &Msg) -> Vec<u8> {
     }
     // R is stored scaled by 10^D too: Y = (R + X*2^E) / 10^D.
     let r_stored = r * 100.0;
-    let mut s5 = (present.len() as u32).to_be_bytes().to_vec();
+    let npoints = if m.constant.is_some() {
+        m.ni * m.nj
+    } else {
+        present.len() as u32
+    };
+    let mut s5 = npoints.to_be_bytes().to_vec();
     s5.extend_from_slice(&m.packing.to_be_bytes());
     s5.extend_from_slice(&r_stored.to_be_bytes());
     s5.extend_from_slice(&[0, 0]); // E = 0
     s5.extend_from_slice(&[0, 2]); // D = 2
-    s5.push(16);
+    s5.push(if m.constant.is_some() { 0 } else { 16 });
     s5.push(0);
 
-    let s6 = if present.len() == m.values.len() {
+    let s6 = if m.constant.is_some() || present.len() == m.values.len() {
         sec(6, &[255])
     } else {
         let mut bits = vec![0u8; m.values.len().div_ceil(8)];
