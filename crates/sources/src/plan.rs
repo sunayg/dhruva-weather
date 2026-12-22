@@ -48,8 +48,9 @@ impl Area {
         if self.north <= self.south {
             return Err(PlanError::BadArea("north must be above south".into()));
         }
-        if self.east == self.west {
-            return Err(PlanError::BadArea("west and east are the same".into()));
+        // West 180 and east -180 is as wide as nothing, not the whole world.
+        if self.east == self.west || self.width_deg() <= 0.0 {
+            return Err(PlanError::BadArea("the area has no width".into()));
         }
         Ok(())
     }
@@ -207,14 +208,25 @@ pub(crate) fn forecast_hours(
     if !model.steps_h.contains(&step_h) {
         return Err(PlanError::BadStep(step_h));
     }
+    if hours > model.max_hours {
+        return Err(PlanError::TooLong {
+            hours,
+            max_hours: model.max_hours,
+        });
+    }
     let mut out = Vec::new();
-    let mut h = 0;
+    let mut h = 0u32;
     while h <= hours {
         out.push(h);
-        h += if model.server == Server::Nomads && h >= 120 && step_h < 3 {
+        let inc = if model.server == Server::Nomads && h >= 120 && step_h < 3 {
             3
         } else {
             step_h
+        };
+        // `hours` is at most the model's maximum, so this cannot overflow in practice.
+        h = match h.checked_add(inc) {
+            Some(n) if inc > 0 => n,
+            _ => break,
         };
     }
     Ok(out)
@@ -246,16 +258,20 @@ pub fn plan(
         .get(&req.model)
         .ok_or_else(|| PlanError::UnknownModel(req.model.clone()))?;
     req.area.validate()?;
-    let steps = forecast_hours(model, req.hours, req.step_h)?;
     let max_hours = run
         .max_hours
         .map_or(model.max_hours, |m| m.min(model.max_hours));
+    // Before the step list is built: `hours` can be anything.
+    if !model.steps_h.contains(&req.step_h) {
+        return Err(PlanError::BadStep(req.step_h));
+    }
     if req.hours == 0 || req.hours > max_hours {
         return Err(PlanError::TooLong {
             hours: req.hours,
             max_hours,
         });
     }
+    let steps = forecast_hours(model, req.hours, req.step_h)?;
     if req.hours >= 72
         && let Some(limit) = model.area_limits.max_sq_deg_72h
         && req.area.sq_deg() > limit
@@ -298,13 +314,17 @@ fn plan_nomads(req: &Request, model: &Model, run: RunInfo, steps: &[u32]) -> Vec
     );
     let mut atmos_vars = String::from("&var_UGRD=on&var_VGRD=on&lev_10_m_above_ground=on");
     if req.params.gust {
-        atmos_vars.push_str("&var_GUST=on&lev_surface=on");
+        atmos_vars.push_str("&var_GUST=on");
     }
     if req.params.pressure {
         atmos_vars.push_str("&var_PRMSL=on&lev_mean_sea_level=on");
     }
     if req.params.rain {
-        atmos_vars.push_str("&var_APCP=on&lev_surface=on");
+        atmos_vars.push_str("&var_APCP=on");
+    }
+    // The surface level serves both gust and rain: ask for it once.
+    if req.params.gust || req.params.rain {
+        atmos_vars.push_str("&lev_surface=on");
     }
     let mut out = Vec::new();
     for &h in steps {
@@ -323,7 +343,7 @@ fn plan_nomads(req: &Request, model: &Model, run: RunInfo, steps: &[u32]) -> Vec
                     "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl?dir=%2Fgfs.{date}%2F{hh}%2Fatmos&file={atmos_file}{atmos_vars}{region}"
                 ),
                 file: format!("gfs_{date}_{hh}z_f{h:03}{suffix}.grib2"),
-                expect_bytes: raw_bytes(points, atmos_fields, 1).ceil() as u64,
+                expect_bytes: raw_bytes(model.server, points, atmos_fields, 1).ceil() as u64,
             });
             if req.params.waves {
                 let wave_file = format!("gfswave.t{hh}z.global.0p25.f{h:03}.grib2");
@@ -332,7 +352,7 @@ fn plan_nomads(req: &Request, model: &Model, run: RunInfo, steps: &[u32]) -> Vec
                         "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfswave.pl?dir=%2Fgfs.{date}%2F{hh}%2Fwave%2Fgridded&file={wave_file}&var_HTSGW=on&var_PERPW=on&var_DIRPW=on{region}"
                     ),
                     file: format!("gfswave_{date}_{hh}z_f{h:03}{suffix}.grib2"),
-                    expect_bytes: raw_bytes(points, 3, 1).ceil() as u64,
+                    expect_bytes: raw_bytes(model.server, points, 3, 1).ceil() as u64,
                 });
             }
         }
@@ -354,7 +374,12 @@ fn plan_bosun(
 ) -> Vec<Fetch> {
     let a = &req.area;
     let (w, h) = (a.width_deg(), a.height_deg());
-    let total = raw_bytes(grid_points(w, h, model.resolution_deg), model.fields, steps);
+    let total = raw_bytes(
+        model.server,
+        grid_points(w, h, model.resolution_deg),
+        model.fields,
+        steps,
+    );
     let tiles = match link_bps {
         Some(bps) if bps > 0.0 && bps.is_finite() => {
             let secs = total * 8.0 / bps;
@@ -405,7 +430,7 @@ fn plan_bosun(
             out.push(Fetch {
                 url: url(s, n, wrap_start(u0), wrap_end(u1)),
                 file: format!("{}_{stamp}_t{:02}.grib2", model.id, r * cols + c + 1),
-                expect_bytes: raw_bytes(tile_pts, model.fields, steps).ceil() as u64,
+                expect_bytes: raw_bytes(model.server, tile_pts, model.fields, steps).ceil() as u64,
             });
         }
     }

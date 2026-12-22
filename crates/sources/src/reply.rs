@@ -137,14 +137,15 @@ fn parse_time_ms(v: &Value) -> Option<i64> {
         }
         Value::String(s) => {
             let s = s.trim();
-            // grib.bosun.io writes the run as YYYYMMDDHH (UTC).
-            if s.len() == 10 && s.bytes().all(|c| c.is_ascii_digit()) {
+            // grib.bosun.io writes the run as YYYYMMDDHH (UTC); RTOFS, a daily run,
+            // as YYYYMMDD (00 UTC).
+            if matches!(s.len(), 8 | 10) && s.bytes().all(|c| c.is_ascii_digit()) {
+                let hour = if s.len() == 10 { &s[8..10] } else { "00" };
                 return parse_iso(&format!(
-                    "{}-{}-{}T{}:00:00Z",
+                    "{}-{}-{}T{hour}:00:00Z",
                     &s[0..4],
                     &s[4..6],
                     &s[6..8],
-                    &s[8..10]
                 ));
             }
             if let Ok(x) = s.parse::<i64>() {

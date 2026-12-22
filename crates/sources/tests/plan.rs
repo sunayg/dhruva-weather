@@ -152,9 +152,12 @@ fn slow_link_splits_into_tiles() {
     assert_eq!(names.len(), tiles.len());
     let total: u64 = tiles.iter().map(|t| t.expect_bytes).sum();
     let one = fast[0].expect_bytes;
-    // Each tile repeats its edge points, so the sum is a little more than one file.
+    // Each tile repeats its edge points and every message has about 200 bytes of
+    // header, so the sum is more than one file: allow 12 messages × 41 steps × 200 B
+    // for each extra tile (a 300 bit/s link gives the 100-tile maximum).
+    let extra_headers = (tiles.len() as u64 - 1) * 12 * 41 * 200;
     assert!(
-        total >= one * 9 / 10 && total <= one * 2,
+        total >= one * 9 / 10 && total <= one * 2 + extra_headers,
         "{total} vs {one}"
     );
     assert!(tiles.iter().all(|t| t.url.contains("model=ecmwf0p25")));
@@ -495,5 +498,119 @@ fn every_bosun_model_in_catalogue_is_on_the_server_with_same_max_hours() {
     for m in cat.models().iter().filter(|m| m.server == Server::Bosun) {
         let r = latest_run(REAL_MODELS, &m.id).unwrap();
         assert_eq!(r.max_hours, Some(m.max_hours), "{}", m.id);
+    }
+}
+
+// ---- review fixes ----
+
+#[test]
+fn every_real_model_has_a_recent_run() {
+    // The real reply writes lastrun as YYYYMMDDHH, or YYYYMMDD for RTOFS.
+    let value: serde_json::Value = serde_json::from_str(REAL_MODELS).unwrap();
+    let names: Vec<String> = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(names.contains(&"rtofs0p25".to_string()));
+    for name in names {
+        let r = latest_run(REAL_MODELS, &name).unwrap();
+        let age_days = (T_2026_12_22 - r.run_ms).abs() / DAY_MS;
+        assert!(age_days <= 30, "{name}: run_ms {}", r.run_ms);
+    }
+    let r = latest_run(REAL_MODELS, "rtofs0p25").unwrap();
+    assert_eq!((r.date_ymd().as_str(), r.hour()), ("20261222", 0));
+}
+
+#[test]
+fn huge_hours_are_refused_not_looped() {
+    let cat = Catalogue::builtin();
+    for model in ["gfs", "ecmwf0p25"] {
+        let r = req(model, box10(), u32::MAX, 3);
+        assert!(matches!(
+            plan(&r, &cat, run(), None),
+            Err(PlanError::TooLong { .. })
+        ));
+        // The estimate must come back for any input.
+        let _ = estimate_bytes(&r, &cat);
+        let _ = estimate_bytes(&req(model, box10(), u32::MAX, 1), &cat);
+        let _ = estimate_bytes(&req(model, box10(), u32::MAX - 1, 0), &cat);
+        let _ = estimate_bytes(&req(model, box10(), 100, 0), &cat);
+    }
+    // A zero step is refused, not divided by.
+    assert!(matches!(
+        plan(&req("gfs", box10(), 24, 0), &cat, run(), None),
+        Err(PlanError::BadStep(0))
+    ));
+}
+
+#[test]
+fn estimate_covers_the_real_small_bosun_file() {
+    // testdata/bosun_ecmwf0p25_ccsds_small.grb2: 8 x 8 points, 0-6 h, 3 steps, 36
+    // messages, 8,518 bytes.
+    let cat = Catalogue::builtin();
+    let small = Area {
+        south: 44.0,
+        north: 45.75,
+        west: -6.0,
+        east: -4.25,
+    };
+    let e = estimate_bytes(&req("ecmwf0p25", small, 6, 3), &cat);
+    assert!((8_518..=40_000).contains(&e), "{e}");
+    let f = plan(&req("ecmwf0p25", small, 6, 3), &cat, run(), None).unwrap();
+    assert!(f[0].expect_bytes >= 7_000, "{}", f[0].expect_bytes);
+}
+
+#[test]
+fn gust_and_rain_ask_for_the_surface_level_once() {
+    let cat = Catalogue::builtin();
+    let f = plan(&req("gfs", box10(), 6, 3), &cat, run(), None).unwrap();
+    assert_eq!(
+        f[0].url.matches("lev_surface=on").count(),
+        1,
+        "{}",
+        f[0].url
+    );
+    let rain_only = Request {
+        params: ParamSet {
+            gust: false,
+            rain: true,
+            ..no_waves()
+        },
+        ..req("gfs", box10(), 6, 3)
+    };
+    let f = plan(&rain_only, &cat, run(), None).unwrap();
+    assert_eq!(f[0].url.matches("lev_surface=on").count(), 1);
+}
+
+#[test]
+fn zero_size_areas_are_refused() {
+    let cat = Catalogue::builtin();
+    let areas = [
+        Area {
+            south: 40.0,
+            north: 50.0,
+            west: 180.0,
+            east: -180.0,
+        },
+        Area {
+            south: 40.0,
+            north: 50.0,
+            west: 5.0,
+            east: 5.0,
+        },
+        Area {
+            south: 45.0,
+            north: 45.0,
+            west: 0.0,
+            east: 10.0,
+        },
+    ];
+    for a in areas {
+        for model in ["gfs", "ecmwf0p25"] {
+            let r = plan(&req(model, a, 24, 3), &cat, run(), None);
+            assert!(matches!(r, Err(PlanError::BadArea(_))), "{a:?} {r:?}");
+        }
     }
 }

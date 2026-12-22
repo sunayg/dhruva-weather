@@ -7,8 +7,10 @@
 # max_hours: the longest forecast the planner accepts; the server's own `maxlength`
 #   from /models is applied on top of it at plan time.
 # steps_h: the step lengths in hours the panel offers.
-# fields: GRIB fields the server sends per step, for bosun models (the server sends
+# fields: GRIB messages the server sends per step, for bosun models (the server sends
 #   the model's whole set). NOMADS counts from the parameters asked for.
+#   Measured: ecmwf0p25 sends 12 per step (testdata/bosun_ecmwf0p25_ccsds_small.grb2).
+#   Every other bosun value is an ESTIMATE, not measured; check it against a real reply.
 # area_limits.max_sq_deg_72h: area limit for requests of 72 h or more.
 
 [[model]]
@@ -18,7 +20,7 @@ title = "ECMWF IFS 0.25°"
 resolution_deg = 0.25
 max_hours = 360
 steps_h = [3, 6]
-fields = 5
+fields = 12  # measured
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
@@ -96,7 +98,7 @@ title = "ECMWF IFS 0.1°"
 resolution_deg = 0.1
 max_hours = 360
 steps_h = [3, 6]
-fields = 5
+fields = 12  # estimate: same product family as ecmwf0p25
 area_limits = { max_sq_deg_72h = 20000.0 }  # has its own area x hours limit; numbers unknown, the server's 400 text is shown
 licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
