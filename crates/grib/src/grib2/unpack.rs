@@ -12,12 +12,18 @@ use std::ops::Range;
 
 use crate::error::MsgError;
 use crate::grib2::sections::{Grib2Meta, GridDef};
+use crate::grib2::{ccsds, jpeg2000};
 use crate::scan::RawMessage;
 
 type R<T> = Result<T, String>;
 
 /// Most grid points one message may hold (0.05 degree global is 26 million).
 const MAX_POINTS: u64 = 50_000_000;
+
+/// Data representation templates (5.x) that [`unpack`] reads.
+pub fn supported_packings() -> &'static [u16] {
+    &[0, 2, 3, 4, 40, 42]
+}
 
 /// Unpack the values of one GRIB2 message.
 ///
@@ -33,10 +39,8 @@ pub fn unpack(m: &RawMessage, meta: &Grib2Meta) -> Result<Vec<f32>, MsgError> {
 fn unpack_inner(m: &RawMessage, meta: &Grib2Meta) -> R<Vec<f32>> {
     // Reject what we cannot read before looking at anything else.
     match meta.drs.template {
-        0 | 2 | 3 | 4 => {}
-        40 => return Err("uses JPEG 2000 packing (5.40), not supported yet".into()),
+        0 | 2 | 3 | 4 | 40 | 42 => {}
         41 => return Err("uses PNG packing (5.41), not supported".into()),
-        42 => return Err("uses CCSDS packing (5.42), not supported yet".into()),
         50..=53 => {
             return Err(format!(
                 "uses spectral data packing (5.{}), not supported",
@@ -96,6 +100,8 @@ fn unpack_inner(m: &RawMessage, meta: &Grib2Meta) -> R<Vec<f32>> {
     let packed = match meta.drs.template {
         0 => simple(drs, data, n)?,
         2 | 3 => complex(drs, data, n, meta.drs.template == 3)?,
+        40 => jpeg2000(drs, data, n)?,
+        42 => ccsds(drs, data, n)?,
         _ => ieee(drs, data, n)?,
     };
 
@@ -264,6 +270,61 @@ fn simple(drs: &[u8], data: &[u8], n: usize) -> R<Vec<f32>> {
         out.push(scale.apply(r.read(nbits)? as i64));
     }
     Ok(out)
+}
+
+// ---- 5.40 JPEG 2000 and 5.42 CCSDS ---------------------------------------------
+
+/// Run a decoder from a dependency, turning a panic inside it into an error.
+/// (Where panics abort, as on `wasm32-wasip2`, this cannot help; the
+/// decoders are meant not to panic.)
+fn guarded(what: &str, f: impl FnOnce() -> R<Vec<u32>>) -> R<Vec<u32>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| Err(format!("{what} decoder failed on this data")))
+}
+
+/// Turn the packed integers of 5.40 and 5.42 into values.
+fn scaled(scale: &Scale, xs: Vec<u32>, signed: bool) -> Vec<f32> {
+    xs.into_iter()
+        .map(|x| {
+            scale.apply(if signed {
+                i64::from(x as i32)
+            } else {
+                i64::from(x)
+            })
+        })
+        .collect()
+}
+
+/// 5.40: octets 12-22 are R, E, D, bit count, original type, compression
+/// type and ratio. Section 7 is a JPEG 2000 codestream.
+fn jpeg2000(drs: &[u8], data: &[u8], n: usize) -> R<Vec<f32>> {
+    let scale = Scale::read(drs)?;
+    let nbits = u32::from(u8_at(drs, 19)?);
+    if nbits == 0 {
+        // A constant field: no image is stored.
+        return Ok(vec![scale.apply(0); n]);
+    }
+    let xs = guarded("JPEG 2000", || jpeg2000::decode_samples(data, n, nbits))?;
+    Ok(scaled(&scale, xs, false))
+}
+
+/// 5.42: octets 12-25 are R, E, D, bit count, original type, `ccsdsFlags`,
+/// block size and reference sample interval. Section 7 is the AEC stream.
+fn ccsds(drs: &[u8], data: &[u8], n: usize) -> R<Vec<f32>> {
+    let scale = Scale::read(drs)?;
+    let nbits = u8_at(drs, 19)?;
+    if nbits == 0 {
+        return Ok(vec![scale.apply(0); n]);
+    }
+    let p = ccsds::CcsdsParams {
+        bits_per_sample: nbits,
+        flags: u8_at(drs, 21)?,
+        block_size: u8_at(drs, 22)?,
+        rsi: u16_at(drs, 23)?,
+    };
+    let signed = p.flags & 1 != 0;
+    let xs = guarded("CCSDS", || ccsds::decode_samples(&p, data, n))?;
+    Ok(scaled(&scale, xs, signed))
 }
 
 // ---- 5.4 IEEE floating point ---------------------------------------------------

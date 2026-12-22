@@ -6,6 +6,8 @@ version.workspace = true
 publish = false
 
 [dependencies]
+fieldglass-aec = "0.6.2"
+hayro-jpeg2000 = { version = "0.6.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 proptest = "1"
