@@ -5,9 +5,9 @@ Each fixture, where it came from, and its licence.
 
 | File | Source | Licence |
 |---|---|---|
-| `nomads_gfs_f024_10x10.grb2` | NOAA NOMADS GFS 0.25° filter, run 2026-12-21 00z, forecast hour 24, 10°×10° box (40–50°N, 10°W–0°). Five GRIB2 messages with simple packing (template 5.0): PRMSL, UGRD and VGRD at 10 m, and APCP for 18–24 h and 0–24 h. 12 KB. | NOAA, US government data (public domain) |
-| `nomads_gfs_f024_prmsl_global_complex.grb2` | NOAA NOMADS GFS 0.25° raw file `gfs.t00z.pgrb2.0p25.f024`, run 2026-12-21 00z, forecast hour 24: just the PRMSL message (bytes 0–883239, found with the `.idx` file). Global 1440×721 grid, complex packing with spatial differencing of order 2 (template 5.3). 883,240 bytes. Same run and step as the 10°×10° fixture. | NOAA, US government data (public domain) |
-| `nomads_gfswave_f024_htsgw_biscay.grb2` | NOAA NOMADS GFS-Wave 0.25° filter (`filter_gfswave.pl`), run 2026-12-21 00z, forecast hour 24, HTSGW (significant wave height), box 40–50°N, 10°W–0°. One message, simple packing (template 5.0) **with a bitmap**: 936 of 1681 points at sea, the rest land. 1,560 bytes. | NOAA, US government data (public domain) |
+| `nomads_gfs_f024_10x10.grb2` | NOAA NOMADS GFS 0.25° filter, run 2026-12-21 00z, forecast hour 24, 10°×10° box (40–50°N, 10°W–0°). Five GRIB2 messages with simple packing (template 5.0): PRMSL, UGRD and VGRD at 10 m, and APCP for 18–24 h and 0–24 h. 12 KB. | NOAA, US government work |
+| `nomads_gfs_f024_prmsl_global_complex.grb2` | NOAA NOMADS GFS 0.25° raw file `gfs.t00z.pgrb2.0p25.f024`, run 2026-12-21 00z, forecast hour 24: just the PRMSL message (bytes 0–883239, found with the `.idx` file). Global 1440×721 grid, complex packing with spatial differencing of order 2 (template 5.3). 883,240 bytes. Same run and step as the 10°×10° fixture. | NOAA, US government work |
+| `nomads_gfswave_f024_htsgw_biscay.grb2` | NOAA NOMADS GFS-Wave 0.25° filter (`filter_gfswave.pl`), run 2026-12-21 00z, forecast hour 24, HTSGW (significant wave height), box 40–50°N, 10°W–0°. One message, simple packing (template 5.0) **with a bitmap**: 936 of 1681 points at sea, the rest land. 1,560 bytes. | NOAA, US government work |
 
 ## How `nomads_gfs_f024_10x10.grb2` was fetched
 
