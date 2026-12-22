@@ -68,3 +68,25 @@ No `wgrib2` was available. GDAL 3.12 (g2clib with libaec and OpenJPEG) is an
 independent decoder; its values at five points of all 36 messages of each
 fixture are in `tests/grib2_codecs.rs`. The CCSDS and JPEG fixtures also agree
 with each other at every point, and the values must lie inside physical limits.
+
+## From messages to fields (Task A6)
+
+`read_file(bytes)` opens the file, reads every message and returns the
+sailing set as `Field`s (`src/fields.rs` has the rules in its module text):
+
+- 10 m wind (u and v joined into one vector field), gust, MSL pressure, wave
+  height, direction and period, rain rate, and the surface current. Anything
+  else, and wind or current at other levels, is named in `not_shown`.
+- Rows run south to north, columns west to east, longitudes in -180..180. A
+  whole-world grid is rolled to start at -180; a grid that crosses 180° is
+  split into two `Field`s.
+- Rain totals become a rate in kg m-2 s-1 (see the module text). ECMWF's
+  total precipitation (code 0.1.193, metres) is multiplied by 1000.
+- ECMWF's combined wave direction and period (codes 10.0.14 and 10.0.15) are
+  read as wave direction and period; GDAL names them `WWSDIR` and `MWSPER`.
+
+### Fuzzing
+
+`fuzz/` holds a `cargo-fuzz` target, `read_file`. It needs a nightly compiler,
+so it is not a workspace member; CI runs it for 60 s. The stable stand-in is
+the proptest `damaged_fixtures_never_panic` in `tests/fields.rs`.

@@ -30,7 +30,6 @@ const MEAN_SEA_LEVEL: u8 = 101;
 /// to a [`Quantity`].
 pub fn quantity(meta: &Grib2Meta) -> Quantity {
     let p = &meta.product;
-    let interval = p.interval.is_some();
     match (p.discipline, p.category, p.number) {
         (0, 2, 2) => Quantity::WindU,
         (0, 2, 3) => Quantity::WindV,
@@ -41,18 +40,17 @@ pub fn quantity(meta: &Grib2Meta) -> Quantity {
         (0, 3, 0) if p.level.kind == MEAN_SEA_LEVEL => Quantity::PressureMsl,
         (0, 1, 7) => Quantity::RainRate,
         (0, 1, 8) => Quantity::RainAccum,
-        // Total precipitation (rate): not checked against an ECMWF file yet.
-        (0, 1, 52) => {
-            if interval {
-                Quantity::RainAccum
-            } else {
-                Quantity::RainRate
-            }
-        }
+        // Total precipitation rate (kg m-2 s-1), instantaneous or averaged.
+        (0, 1, 52) => Quantity::RainRate,
         // HTSGW, DIRPW, PERPW: combined / primary wave fields.
         (10, 0, 3) => Quantity::WaveHeight,
         (10, 0, 10) => Quantity::WaveDirFrom,
         (10, 0, 11) => Quantity::WavePeriod,
+        // Combined wind waves and swell: "mean wave direction" (14) and "mean
+        // period" (15). ECMWF writes its wave direction and period this way
+        // (checked with GDAL on the bosun ECMWF files: WWSDIR, MWSPER).
+        (10, 0, 14) => Quantity::WaveDirFrom,
+        (10, 0, 15) => Quantity::WavePeriod,
         (10, 1, 2) => Quantity::CurrentU,
         (10, 1, 3) => Quantity::CurrentV,
         // A GRIB1 parameter with no GRIB2 code here: category holds the

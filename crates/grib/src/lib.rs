@@ -7,6 +7,7 @@
 
 mod compress;
 mod error;
+mod fields;
 mod gaussian;
 pub mod grib1;
 pub mod grib2;
@@ -15,6 +16,7 @@ mod scan;
 
 pub use compress::{MAX_OPEN_BYTES, OpenError, open, open_with_limit};
 pub use error::MsgError;
+pub use fields::{Field, FieldQuantity, FileResult, read_file};
 pub use gaussian::{gaussian_latitudes, gaussian_to_latlon};
 pub use grib1::{decode_grib1_meta, unpack_grib1};
 pub use grib2::sections::{DrsDef, Grib2Meta, GridDef, Level, ProductDef, decode_grib2_meta};

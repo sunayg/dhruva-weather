@@ -11,3 +11,14 @@ jobs:
       - run: cargo clippy --workspace -- -D warnings
       - run: cargo test --workspace
       - run: cargo build -p grib --target wasm32-wasip2
+  fuzz:
+    # cargo-fuzz needs a nightly compiler. 60 s on each push and PR, seeded
+    # with the files in testdata/. A longer run (300 s) is worth doing by hand
+    # after a change to the readers.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run read_file ${{ github.workspace }}/testdata -- -max_total_time=60 -max_len=200000
+        working-directory: crates/grib

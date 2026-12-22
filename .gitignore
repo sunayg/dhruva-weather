@@ -1,1 +1,4 @@
 target/
+crates/grib/fuzz/target/
+crates/grib/fuzz/corpus/
+crates/grib/fuzz/artifacts/
