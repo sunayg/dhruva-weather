@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Download size estimates.
+
+use crate::catalogue::{Catalogue, Model, Server};
+use crate::plan::{ParamSet, Request, forecast_hours};
+
+/// Calibration point (research note W1): a 10° × 10° box at 0.25° (41 × 41 points)
+/// gave 2.6 KB per field and step.
+const CAL_BYTES: f64 = 2600.0;
+const CAL_POINTS: f64 = 41.0 * 41.0;
+/// Margin on the total shown to the user.
+pub(crate) const MARGIN: f64 = 1.25;
+
+/// Grid points in a box of `width` × `height` degrees at `res` degrees.
+pub(crate) fn grid_points(width: f64, height: f64, res: f64) -> f64 {
+    ((width / res).ceil() + 1.0) * ((height / res).ceil() + 1.0)
+}
+
+/// Fields per step: from the parameters for NOMADS, from the catalogue otherwise.
+pub(crate) fn fields_per_step(model: &Model, params: &ParamSet) -> u32 {
+    match model.server {
+        Server::Nomads => {
+            2 + u32::from(params.gust)
+                + u32::from(params.pressure)
+                + u32::from(params.rain)
+                + if params.waves { 3 } else { 0 }
+        }
+        Server::Bosun => model.fields,
+    }
+}
+
+/// Bytes without the margin.
+pub(crate) fn raw_bytes(points: f64, fields: u32, steps: usize) -> f64 {
+    points * f64::from(fields) * steps as f64 * (CAL_BYTES / CAL_POINTS)
+}
+
+/// The number of steps in a request, also for a request `plan` would refuse.
+pub(crate) fn step_count(model: &Model, hours: u32, step_h: u32) -> usize {
+    match forecast_hours(model, hours, step_h) {
+        Ok(h) => h.len(),
+        Err(_) => (hours / step_h.max(1)) as usize + 1,
+    }
+}
+
+/// The download size shown before the user taps Download: grid points × fields ×
+/// steps × bytes per point, plus 25 %. Returns 0 for a model not in the catalogue.
+/// It is rough for community-server models, which send the model's whole set.
+pub fn estimate_bytes(req: &Request, cat: &Catalogue) -> u64 {
+    let Some(model) = cat.get(&req.model) else {
+        return 0;
+    };
+    let points = grid_points(
+        req.area.width_deg(),
+        req.area.height_deg(),
+        model.resolution_deg,
+    );
+    let fields = fields_per_step(model, &req.params);
+    let steps = step_count(model, req.hours, req.step_h);
+    let bytes = raw_bytes(points, fields, steps) * MARGIN;
+    if bytes.is_finite() && bytes > 0.0 {
+        bytes.ceil() as u64
+    } else {
+        0
+    }
+}

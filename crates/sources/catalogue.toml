@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Forecast models, one entry each (spec 3.2). The plugin reads this at build time.
+#
+# server: "nomads" (NOAA, the default and the fallback) or "bosun" (grib.bosun.io,
+# a community server). GFS is NOMADS only. Every bosun model has community = true.
+# max_hours: the longest forecast the planner accepts; the server's own `maxlength`
+#   from /models is applied on top of it at plan time.
+# steps_h: the step lengths in hours the panel offers.
+# fields: GRIB fields the server sends per step, for bosun models (the server sends
+#   the model's whole set). NOMADS counts from the parameters asked for.
+# area_limits.max_sq_deg_72h: area limit for requests of 72 h or more.
+
+[[model]]
+id = "ecmwf0p25"
+server = "bosun"
+title = "ECMWF IFS 0.25°"
+resolution_deg = 0.25
+max_hours = 360
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "gfs"
+server = "nomads"
+title = "GFS 0.25° (NOAA)"
+resolution_deg = 0.25
+max_hours = 384
+steps_h = [1, 3, 6]
+fields = 5
+area_limits = {}
+licence_text = "NOAA"
+group = "wind"
+community = false
+
+[[model]]
+id = "dwdicon0p25"
+server = "bosun"
+title = "DWD ICON 0.25°"
+resolution_deg = 0.25
+max_hours = 180
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "ecmwfaifs0p25"
+server = "bosun"
+title = "ECMWF AIFS 0.25°"
+resolution_deg = 0.25
+max_hours = 360
+steps_h = [6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "ECMWF AIFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "arpege0p25"
+server = "bosun"
+title = "Météo-France ARPEGE 0.25°"
+resolution_deg = 0.25
+max_hours = 102
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "Météo-France, Licence Ouverte 2.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "gdps0p15"
+server = "bosun"
+title = "ECCC GDPS 0.15°"
+resolution_deg = 0.15
+max_hours = 240
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "Contains information licensed under the Data Server End-use Licence of Environment and Climate Change Canada, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "ecmwf0p1"
+server = "bosun"
+title = "ECMWF IFS 0.1°"
+resolution_deg = 0.1
+max_hours = 144
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+[[model]]
+id = "dwdicon0p125"
+server = "bosun"
+title = "DWD ICON 0.125°"
+resolution_deg = 0.125
+max_hours = 180
+steps_h = [3, 6]
+fields = 5
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
+group = "wind"
+community = true
+
+# Currents group. No official fallback in 1.0 (spec 3.2).
+
+[[model]]
+id = "smoc0p083"
+server = "bosun"
+title = "Copernicus SMOC 1/12° (with tides)"
+resolution_deg = 0.083
+max_hours = 240
+steps_h = [1, 3, 6]
+fields = 2
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "Generated using E.U. Copernicus Marine Service Information, via grib.bosun.io, community server, best effort"
+group = "currents"
+community = true
+
+[[model]]
+id = "rtofs0p25"
+server = "bosun"
+title = "NOAA RTOFS 0.25°"
+resolution_deg = 0.25
+max_hours = 192
+steps_h = [3, 6]
+fields = 2
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "NOAA RTOFS, via grib.bosun.io, community server, best effort"
+group = "currents"
+community = true
+
+[[model]]
+id = "rtofs0p1"
+server = "bosun"
+title = "NOAA RTOFS 0.1°"
+resolution_deg = 0.1
+max_hours = 192
+steps_h = [3, 6]
+fields = 2
+area_limits = { max_sq_deg_72h = 20000.0 }
+licence_text = "NOAA RTOFS, via grib.bosun.io, community server, best effort"
+group = "currents"
+community = true
