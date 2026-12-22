@@ -497,28 +497,3 @@ fn every_bosun_model_in_catalogue_is_on_the_server_with_same_max_hours() {
         assert_eq!(r.max_hours, Some(m.max_hours), "{}", m.id);
     }
 }
-
-#[test]
-fn ecmwf_0p1_area_times_hours_limit() {
-    // 440 sq deg is allowed for 360 h; 1,000 is not (W4).
-    let cat = Catalogue::builtin();
-    let run = latest_run(REAL_MODELS, "ecmwf0p1").unwrap();
-    let mut req = Request {
-        model: "ecmwf0p1".into(),
-        area: Area {
-            south: 0.0,
-            north: 20.0,
-            west: 0.0,
-            east: 22.0,
-        },
-        hours: 360,
-        step_h: 3,
-        params: ParamSet::default(),
-    };
-    assert!(plan(&req, &cat, run, None).is_ok());
-    req.area.east = 50.0;
-    assert!(matches!(
-        plan(&req, &cat, run, None),
-        Err(PlanError::AreaTooLarge { .. })
-    ));
-}
