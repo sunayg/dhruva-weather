@@ -12,7 +12,7 @@
 //! arrives before the job starts is.
 
 use dhruva_plugin_testkit::protocol::Value;
-use dhruva_plugin_testkit::{Kit, KitBuilder, Permission};
+use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission};
 use sources::{Area, Catalogue, ParamSet, Request, RunInfo, plan};
 use std::path::PathBuf;
 
@@ -173,11 +173,27 @@ fn gfs_urls() -> Vec<String> {
     plan_urls("gfs", area(b.0, b.1, b.2, b.3), 1, 6, pressure_only(), RUN)
 }
 
-fn result(v: Value) -> serde_json::Value {
-    match v {
-        Value::Text(t) => serde_json::from_str(&t).expect("the result is JSON text"),
-        other => panic!("a text value, not {other:?}"),
+/// What a job answers the engine: one short line, or why it failed. The
+/// structured answer lives in the plugin's panel.
+fn line(r: Result<Value, CallError>) -> Result<String, String> {
+    let text = match r {
+        Ok(Value::Text(t)) => Ok(t),
+        Err(CallError::Failed(e)) => Err(e),
+        other => panic!("a text or a plain error, not {other:?}"),
+    };
+    {
+        let (Ok(t) | Err(t)) = &text;
+        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
     }
+    text
+}
+
+/// How many kept steps there are in the plugin's folder.
+fn kept_steps(kit: &Kit) -> usize {
+    files_in(kit)
+        .iter()
+        .filter(|n| n.ends_with(".grib") && !n.ends_with("file.grib"))
+        .count()
 }
 
 fn q(f: &dhruva_plugin_testkit::PublishedField) -> String {
@@ -210,15 +226,11 @@ fn bosun_download_single_file_published() {
         pair(&bosun_url(), 200, &testdata(BOSUN_FILE)),
     ]);
     let mut kit = plugin(&replies).start().expect("the plugin starts");
-    let r = result(
-        kit.job(1, "download", &bosun_args(&[]))
-            .expect("the job runs"),
-    );
-    assert_eq!(r["status"], "done", "{r}");
-    let id = r["dataset"].as_str().unwrap().to_string();
-    assert!(id.starts_with("ecmwf0p25-2026122100-"), "{id}");
-    assert_eq!(r["source"], "grib.bosun.io");
+    let r = line(kit.job(1, "download", &bosun_args(&[])));
+    assert_eq!(r, Ok("ECMWF IFS 0.25° 00Z ready".to_string()));
     let fields = kit.published_fields();
+    let id = fields[0].dataset.clone();
+    assert!(id.starts_with("ecmwf0p25-2026122100-"), "{id}");
     let wind = fields.iter().find(|f| q(f) == "WindMps").expect("wind");
     assert_eq!(wind.dataset, id);
     assert_eq!(
@@ -242,17 +254,20 @@ fn bosun_download_single_file_published() {
     assert!(kit.unrecorded_fetches().is_empty());
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     // The same download again is a no-op, with only `/models` asked for.
-    let r = result(kit.job(2, "download", &bosun_args(&[])).unwrap());
-    assert_eq!(r["status"], "up-to-date", "{r}");
+    let r = line(kit.job(2, "download", &bosun_args(&[])));
+    assert_eq!(r, Ok("Up to date".to_string()));
 }
 
 #[test]
 fn ask_above_10_mb_needs_confirm() {
     let mut a = box_args("ecmwf0p25", (15.0, 65.0, -70.0, -20.0), 5, 3);
     let mut kit = plugin(&serde_json::json!([])).start().unwrap();
-    let r = result(kit.job(1, "download", &a).unwrap());
-    assert_eq!(r["status"], "needs-confirm", "{r}");
-    assert!(r["size_mb"].as_f64().unwrap() > 10.0, "{r}");
+    let r = line(kit.job(1, "download", &a)).unwrap();
+    assert!(r.ends_with(" MB: confirm in the panel"), "{r}");
+    assert!(
+        r.split(' ').next().unwrap().parse::<u32>().unwrap() > 10,
+        "{r}"
+    );
     assert!(
         kit.unrecorded_fetches().is_empty(),
         "nothing is asked before the yes"
@@ -260,9 +275,8 @@ fn ask_above_10_mb_needs_confirm() {
     assert!(kit.notices().is_empty());
     // With the yes it goes on (and finds no reply recorded: it fails).
     a.push(("confirmed", Value::Bool(true)));
-    let r = result(kit.job(2, "download", &a).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "No answer from grib.bosun.io");
+    let r = line(kit.job(2, "download", &a));
+    assert_eq!(r, Err("No answer from grib.bosun.io".to_string()));
     assert_eq!(kit.unrecorded_fetches().len(), 1);
 }
 
@@ -276,8 +290,8 @@ fn nomads_download_publishes_every_step() {
         .map(|(i, u)| pair(u, 200, &step_body(i as u32 * 6)))
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
-    let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "done", "{r}");
+    let r = line(kit.job(1, "download", &gfs_args(&[])));
+    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2, "{fields:?}");
     for f in &fields {
@@ -305,11 +319,11 @@ fn bosun_400_reason_shown_and_gfs_offered() {
         pair(&url, 200, &testdata(BOSUN_FILE)),
     ]);
     let mut kit = plugin(&replies).start().unwrap();
-    let r = result(kit.job(1, "download", &bosun_args(&[])).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "grib.bosun.io: requested area is too large");
-    assert_eq!(r["offer_gfs"], true);
-    assert_eq!(r["source"], "grib.bosun.io");
+    let r = line(kit.job(1, "download", &bosun_args(&[])));
+    assert_eq!(
+        r,
+        Err("grib.bosun.io: requested area is too large".to_string())
+    );
     assert!(kit.published_fields().is_empty());
     assert!(files_in(&kit).is_empty(), "{:?}", files_in(&kit));
     let n = kit.notices();
@@ -325,10 +339,8 @@ fn bosun_outdated_offers_gfs() {
         pair(&bosun_url(), 200, &testdata(BOSUN_FILE)),
     ]);
     let mut kit = plugin(&replies).start().unwrap();
-    let r = result(kit.job(1, "download", &bosun_args(&[])).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "grib.bosun.io: model out of date");
-    assert_eq!(r["offer_gfs"], true);
+    let r = line(kit.job(1, "download", &bosun_args(&[])));
+    assert_eq!(r, Err("grib.bosun.io: model out of date".to_string()));
     assert!(
         kit.published_fields().is_empty(),
         "the file was not fetched"
@@ -342,8 +354,8 @@ fn bosun_outdated_offers_gfs() {
         .map(|(i, u)| pair(u, 200, &step_body(i as u32 * 6)))
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
-    let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "done");
+    let r = line(kit.job(1, "download", &gfs_args(&[])));
+    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
 }
 
 #[test]
@@ -360,13 +372,11 @@ fn html_reply_refused() {
         b"<html><head><title>Bad request</title></head></html>",
     );
     let mut kit = plugin(&replies.into()).start().unwrap();
-    let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "NOAA: not a GRIB file (Bad request)");
-    assert_eq!(r["offer_gfs"], false);
+    let r = line(kit.job(1, "download", &gfs_args(&[])));
+    assert_eq!(r, Err("NOAA: not a GRIB file (Bad request)".to_string()));
     assert_eq!(
-        (r["steps_kept"].as_u64(), r["of"].as_u64()),
-        (Some(2), Some(5)),
+        kept_steps(&kit),
+        2,
         "the last step, fetched first, and step 1"
     );
     let files = files_in(&kit);
@@ -387,12 +397,10 @@ fn _429_stops_no_retry() {
     replies[2] = pair(&urls[2], 429, b"");
     replies.insert(3, pair(&urls[2], 200, &step_body(12)));
     let mut kit = plugin(&replies.into()).start().unwrap();
-    let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "NOAA: too many requests. Try later.");
-    assert_eq!(r["source"], "nomads.ncep.noaa.gov");
+    let r = line(kit.job(1, "download", &gfs_args(&[])));
+    assert_eq!(r, Err("NOAA: too many requests. Try later.".to_string()));
     // The last step is fetched first, then 1 and 2; step 3 is refused.
-    assert_eq!(r["steps_kept"], 3);
+    assert_eq!(kept_steps(&kit), 3);
     assert!(kit.published_fields().is_empty());
 }
 
@@ -412,17 +420,17 @@ fn resume_fetches_only_missing() {
     }
     let replies: Vec<_> = replies.into_iter().flatten().collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
-    let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["steps_kept"], 3, "the last step, then 1 and 2");
+    let r = line(kit.job(1, "download", &gfs_args(&[])));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(kept_steps(&kit), 3, "the last step, then 1 and 2");
     assert!(kit.published_fields().is_empty());
     // Resume: same request, and the run the failure named.
-    let run = r["run"].as_str().unwrap().to_string();
-    let r = result(
-        kit.job(2, "download", &gfs_args(&[("run", Value::Text(run))]))
-            .unwrap(),
-    );
-    assert_eq!(r["status"], "done", "{r}");
+    let r = line(kit.job(
+        2,
+        "download",
+        &gfs_args(&[("run", Value::Text(RUN.into()))]),
+    ));
+    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2);
     assert!(fields.iter().all(|f| f.valid_times_ms.len() == 5));
@@ -459,20 +467,15 @@ fn cancel_keeps_finished_steps_and_old_forecast() {
     let mut old = gfs_args(&[]);
     old.retain(|(n, _)| *n != "run");
     old.push(("run", Value::Text("2026122018".into())));
-    let r = result(kit.job(1, "download", &old).unwrap());
-    assert_eq!(r["status"], "done", "{r}");
-    let old_id = r["dataset"].as_str().unwrap().to_string();
+    let r = line(kit.job(1, "download", &old));
+    assert_eq!(r, Ok("GFS 0.25° 18Z ready".to_string()));
+    let old_id = kit.published_fields()[0].dataset.clone();
     let shown = kit.published_fields().len();
     assert_eq!(shown, 2);
 
     kit.cancel_job(2);
-    let r = result(kit.job(2, "download", &gfs_args(&[])).unwrap());
-    assert_eq!(r["status"], "stopped", "{r}");
-    assert_eq!(
-        (r["steps_kept"].as_u64(), r["of"].as_u64()),
-        (Some(0), Some(5))
-    );
-    assert_eq!(r["reason"], "Stopped: 0 of 5 steps kept");
+    let r = line(kit.job(2, "download", &gfs_args(&[])));
+    assert_eq!(r, Ok("Stopped".to_string()));
     // The old forecast is still published, whole, and still saved.
     let fields = kit.published_fields();
     assert_eq!(fields.len(), shown);
@@ -513,12 +516,12 @@ fn download_around_the_active_route() {
         ("params", Value::Text("pressure".into())),
         ("run", Value::Text(RUN.into())),
     ];
-    let r = result(kit.job(1, "download", &args).unwrap());
+    let r = line(kit.job(1, "download", &args));
     assert!(
         kit.unrecorded_fetches().is_empty(),
         "{:?}",
         kit.unrecorded_fetches()
     );
-    assert_eq!(r["status"], "done", "{r}");
+    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
     assert!(!kit.published_fields().is_empty());
 }

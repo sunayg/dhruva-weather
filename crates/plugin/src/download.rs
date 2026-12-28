@@ -459,6 +459,17 @@ pub fn make_request(
 /// The size in MB to ask the person about before the job starts: `Some` when
 /// the job would answer `needs-confirm`. A request the job refuses (the
 /// planner, or too big to keep) is `None`: the job gives the reason.
+/// True when the job would refuse the request as too big to keep (and the
+/// planner would take it otherwise): the panel says so before the press.
+pub fn too_big(req: &Request, wall_ms: i64) -> bool {
+    let cat = catalogue();
+    let probe = RunInfo {
+        run_ms: wall_ms,
+        max_hours: None,
+    };
+    plan(req, cat, probe, None).is_ok() && estimate_bytes(req, cat) > MAX_FILE_BYTES
+}
+
 pub fn ask_size_mb(req: &Request, ask_above_mb: f64, wall_ms: i64) -> Option<f64> {
     let cat = catalogue();
     let probe = RunInfo {
@@ -529,7 +540,8 @@ enum Attempt {
 
 const STORAGE_FULL: &str = "Storage full";
 const NET_OFF: &str = "Internet off for plugins";
-const TOO_BIG: &str = "Too big: smaller area";
+/// Why a download over the size the plugin can keep is refused.
+pub const TOO_BIG: &str = "Too big: smaller area";
 
 /// Runs a download. Always answers with a result; a problem is in `reason`.
 /// A notice goes out when a download ends, finished or failed.

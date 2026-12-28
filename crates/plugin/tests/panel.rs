@@ -7,7 +7,7 @@
 //! The panel's words and flows are also tested natively in `src/panel/`.
 
 use dhruva_plugin_testkit::protocol::{GeoBox, UiAction, UiKind, UiNode, Value};
-use dhruva_plugin_testkit::{Kit, KitBuilder, Permission};
+use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission};
 use sources::{Area, Catalogue, ParamSet, Request, RunInfo, plan};
 use std::path::PathBuf;
 
@@ -99,12 +99,14 @@ fn press(kit: &mut Kit, id: &str) {
     kit.ui(PANEL, id, UiAction::Press)
         .unwrap_or_else(|e| panic!("press {id}: {e:?}"));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
 }
 
 fn act(kit: &mut Kit, id: &str, a: UiAction) {
     kit.ui(PANEL, id, a)
         .unwrap_or_else(|e| panic!("{id}: {e:?}"));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
 }
 
 fn area(s: f64, n: f64, w: f64, e: f64) -> UiAction {
@@ -122,11 +124,28 @@ fn set_spain(kit: &mut Kit) {
     act(kit, "area", area(SPAIN.0, SPAIN.1, SPAIN.2, SPAIN.3));
 }
 
-fn result(v: &Result<Value, dhruva_plugin_testkit::CallError>) -> serde_json::Value {
-    match v {
-        Ok(Value::Text(t)) => serde_json::from_str(t).expect("the result is JSON text"),
-        other => panic!("a text value, not {other:?}"),
+/// What a job answered the engine: one short line, or why it failed.
+fn line(v: &Result<Value, CallError>) -> Result<String, String> {
+    let text = match v {
+        Ok(Value::Text(t)) => Ok(t.clone()),
+        Err(CallError::Failed(e)) => Err(e.clone()),
+        other => panic!("a text or a plain error, not {other:?}"),
+    };
+    {
+        let (Ok(t) | Err(t)) = &text;
+        assert!(!t.contains('{') && t.chars().count() <= 60, "{t:?}");
     }
+    text
+}
+
+/// The saved forecast the plugin put on the chart first.
+fn dataset(kit: &Kit) -> String {
+    kit.published_fields()[0].dataset.clone()
+}
+
+/// Why a panel item is off, if it is.
+fn off(kit: &Kit, id: &str) -> Option<String> {
+    node(kit, id).off.clone()
 }
 
 fn bosun_url() -> String {
@@ -193,8 +212,10 @@ fn area_defaults_to_route_when_active_else_pick() {
         node(&kit, "area").kind,
         UiKind::Area { at: None, .. }
     ));
+    assert_eq!(off(&kit, "download").as_deref(), Some("Set area"));
+    // An off Download does nothing: no job, no warning.
     press(&mut kit, "download");
-    assert_eq!(said(&kit, "msg-0"), "Set the area");
+    assert!(!has(&kit, "msg-0"));
     assert!(kit.started_jobs().is_empty());
     // Picking sets it.
     set_spain(&mut kit);
@@ -300,8 +321,10 @@ fn above_limit_asks_in_panel() {
             .args
             .contains(&("model".to_string(), Value::Text("ecmwf0p25".into())))
     );
-    let r = result(&jobs[0].result);
-    assert_eq!(r["status"], "failed", "{r}");
+    assert_eq!(
+        line(&jobs[0].result),
+        Err("No answer from grib.bosun.io".to_string())
+    );
     assert_eq!(said(&kit, "msg-0"), "No answer from grib.bosun.io");
     assert!(!has(&kit, "progress"), "the bar is gone when the job ends");
 }
@@ -355,14 +378,14 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
     press(&mut kit, "open-file");
     let jobs = kit.started_jobs();
     assert_eq!(jobs[0].name, "open-file");
-    let r = result(&jobs[0].result);
-    assert_eq!(r["status"], "opened", "{r}");
+    let r = line(&jobs[0].result).unwrap();
+    assert!(r.starts_with("Opened: wind, pressure"), "{r}");
     assert!(said(&kit, "msg-0").starts_with("Opened: wind, pressure"));
-    let id = r["dataset"].as_str().unwrap().to_string();
+    let id = dataset(&kit);
     assert_eq!(said(&kit, &format!("ds-{id}-title")), "gfs-biscay.grb2");
     let info = said(&kit, &format!("ds-{id}-info"));
     assert!(
-        info.ends_with(" · on chart") && info.contains("now"),
+        info.ends_with(" · loaded") && info.contains("now"),
         "{info}"
     );
     assert!(said(&kit, "footer").ends_with(" of 200 MB"));
@@ -380,10 +403,7 @@ fn delete_asks_in_place() {
         .start()
         .unwrap();
     press(&mut kit, "open-file");
-    let id = result(&kit.started_jobs()[0].result)["dataset"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = dataset(&kit);
     // Delete asks in the row: no job.
     press(&mut kit, &format!("del-{id}"));
     assert_eq!(kit.started_jobs().len(), 1);
@@ -429,11 +449,82 @@ fn no_duplicate_node_ids() {
     press(&mut kit, "use-route");
     assert!(!has(&kit, "use-route"));
     press(&mut kit, "open-file");
-    let id = result(&kit.started_jobs()[0].result)["dataset"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id = dataset(&kit);
     press(&mut kit, &format!("del-{id}"));
     assert!(has(&kit, &format!("del-yes-{id}")));
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}
+
+// ---------------------------------------------------------------- C6
+
+#[test]
+fn download_too_big_says_why_and_is_off() {
+    let mut kit = plugin().start().unwrap();
+    act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
+    act(&mut kit, "length", UiAction::SetNumber(16.0));
+    assert_eq!(said(&kit, "size"), "Too big: smaller area");
+    assert_eq!(
+        off(&kit, "download").as_deref(),
+        Some("Too big: smaller area")
+    );
+    assert_eq!(off(&kit, "open-file"), None);
+    // The press does nothing: no job, no ask, no line.
+    press(&mut kit, "download");
+    assert!(kit.started_jobs().is_empty());
+    assert!(!has(&kit, "ask") && !has(&kit, "msg-0"));
+    assert!(kit.unrecorded_fetches().is_empty());
+    // A smaller area, and Download is on again.
+    set_spain(&mut kit);
+    assert!(said(&kit, "size").starts_with("About "));
+    assert_eq!(off(&kit, "download"), None);
+    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
+}
+
+#[test]
+fn nothing_is_off_in_a_ready_panel() {
+    let mut kit = plugin().start().unwrap();
+    set_spain(&mut kit);
+    fn walk(n: &UiNode, out: &mut Vec<String>) {
+        if n.off.is_some() {
+            out.push(n.id.clone());
+        }
+        n.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut offs = Vec::new();
+    walk(&panel(&kit), &mut offs);
+    assert!(offs.is_empty(), "{offs:?}");
+    assert!(
+        panel_hints(&panel(&kit)),
+        "1.0 defines no hints: none are sent"
+    );
+}
+
+fn panel_hints(n: &UiNode) -> bool {
+    n.hints.is_empty() && n.children.iter().all(panel_hints)
+}
+
+#[test]
+fn each_job_returns_a_short_line() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    press(&mut kit, "open-file");
+    let id = dataset(&kit);
+    let opened = line(&kit.started_jobs()[0].result).unwrap();
+    assert!(opened.starts_with("Opened: wind, pressure"), "{opened}");
+    press(&mut kit, &format!("del-{id}"));
+    press(&mut kit, &format!("del-yes-{id}"));
+    assert_eq!(
+        line(&kit.started_jobs()[1].result),
+        Ok("Deleted".to_string())
+    );
+    // A file that is not there: the picker says no, and the line says so.
+    let mut kit = plugin().start().unwrap();
+    press(&mut kit, "open-file");
+    assert_eq!(
+        line(&kit.started_jobs()[0].result),
+        Ok("No file".to_string())
+    );
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }

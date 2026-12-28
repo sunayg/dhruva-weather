@@ -85,12 +85,14 @@ pub mod text {
     pub const DELETE_ASK: &str = "Delete?";
     pub const KEEP: &str = "Keep";
     pub const BUSY: &str = "Busy";
-    pub const NO_AREA: &str = "Set the area";
+    pub const SET_AREA: &str = "Set area";
+    pub const TOO_BIG: &str = crate::download::TOO_BIG;
     pub const STARTING: &str = "Starting";
     pub const UP_TO_DATE: &str = "Up to date";
     pub const NO_OTHER_SOURCE: &str = "No other source";
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
-    pub const ON_CHART: &str = "on chart";
+    /// Not "on chart": the app does not tell the plugin if a layer is shown.
+    pub const LOADED: &str = "loaded";
     pub const CANT_START: &str = "Can't start";
 }
 
@@ -493,6 +495,17 @@ impl PanelState {
         Some(sources::estimate_bytes(&req, cat) as f64 / MB)
     }
 
+    /// Why Download cannot work now, when it cannot (a running job is the
+    /// whole row's reason, not this one's).
+    fn download_off(&self, inp: &Inputs) -> Option<&'static str> {
+        let req = self.request(inp.cat);
+        match req {
+            None => Some(text::SET_AREA),
+            Some(r) if download::too_big(&r, inp.now_ms) => Some(text::TOO_BIG),
+            Some(_) => None,
+        }
+    }
+
     // ------------------------------------------------------------ presses
 
     /// A press or a changed value. Returns the job to start, if any: the
@@ -554,12 +567,10 @@ impl PanelState {
                 self.drawn = None;
                 self.ask = None;
             }
+            // Off (no area, too big): a press that crossed an update.
+            (ids::DOWNLOAD, _) if self.download_off(inp).is_some() => {}
             (ids::DOWNLOAD, _) => {
                 self.report = Report::default();
-                if self.area().is_none() {
-                    self.report = Report::line(Tone::Warn, text::NO_AREA);
-                    return Effect::None;
-                }
                 let ask = self
                     .request(cat)
                     .and_then(|r| download::ask_size_mb(&r, inp.ask_above_mb, inp.now_ms));
@@ -727,7 +738,7 @@ fn list(j: &Json, key: &str) -> Vec<String> {
 /// "Not shown: …" and "Unreadable: …", for a file or a download that has them.
 fn extra_lines(j: &Json) -> Vec<(Tone, String)> {
     let mut out = Vec::new();
-    let not_shown = list(j, "not_shown");
+    let not_shown = plain_names(&list(j, "not_shown"));
     if !not_shown.is_empty() {
         out.push((Tone::Info, format!("Not shown: {}", not_shown.join(", "))));
     }
@@ -737,6 +748,56 @@ fn extra_lines(j: &Json) -> Vec<(Tone, String)> {
         .unwrap_or_default();
     if !bad.is_empty() {
         out.push((Tone::Warn, format!("Unreadable: {}", unreadable(&bad))));
+    }
+    out
+}
+
+/// What a GRIB parameter is called, for the ones a sailor may ask about.
+fn plain_name(raw: &str) -> Option<&'static str> {
+    let base = raw.split(" (discipline").next().unwrap_or(raw);
+    Some(match base {
+        "Temperature" => "air temp",
+        "Dew point temperature" => "dew point",
+        "Relative humidity" => "humidity",
+        "Precipitable water" => "water vapour",
+        "Wind direction" => "wind direction",
+        "Wind speed" => "wind speed",
+        "Pressure" => "surface pressure",
+        "Geopotential height" => "height",
+        "Total cloud cover" => "cloud",
+        "CAPE" => "CAPE",
+        "Direction of wind waves"
+        | "Significant height of wind waves"
+        | "Mean period of wind waves" => "wind waves",
+        "Direction of swell waves"
+        | "Significant height of swell waves"
+        | "Mean period of swell waves" => "swell",
+        "Water temperature" => "sea temp",
+        _ => return None,
+    })
+}
+
+/// Plain names, each once; what has none is counted: "other (2)". A name
+/// that is plain already stays as it is.
+fn plain_names(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut other: Vec<&str> = Vec::new();
+    for r in raw {
+        let coded = r.contains("(discipline") || r.starts_with("GRIB1 parameter");
+        let name = if coded {
+            plain_name(r).map(str::to_string)
+        } else {
+            Some(r.clone())
+        };
+        match name {
+            Some(n) if !out.contains(&n) => out.push(n),
+            Some(_) => {}
+            None if !other.contains(&r.as_str()) => other.push(r),
+            None => {}
+        }
+    }
+    if !other.is_empty() {
+        out.push(format!("other ({})", other.len()));
     }
     out
 }
@@ -867,6 +928,71 @@ fn no_other_source(j: &Json, why: &str, cat: &Catalogue) -> bool {
         .and_then(|n| cat.models().iter().find(|m| m.title == n))
         .is_some_and(|m| m.group == Group::Currents);
     bosun && currents && why.starts_with("No answer")
+}
+
+/// The most characters of a reason the chip shows.
+const REASON_MAX: usize = 80;
+
+fn cut(t: &str) -> String {
+    if t.chars().count() <= REASON_MAX {
+        t.to_string()
+    } else {
+        let head: String = t.chars().take(REASON_MAX - 1).collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
+/// The line a finished job returns to the engine, which the app shows on the
+/// chip when the panel is closed: a short phrase, or the reason it failed.
+/// `result` is the job's own JSON answer (what the panel reads), or its
+/// error.
+pub fn job_line(name: &str, result: Result<&str, &str>, cat: &Catalogue) -> Result<String, String> {
+    let _ = cat;
+    let j = match result {
+        Ok(t) => serde_json::from_str::<Json>(t).unwrap_or(Json::Null),
+        Err(why) => return Err(cut(why)),
+    };
+    let failed = |j: &Json| Err(cut(&s(j, "reason").unwrap_or_else(|| "Failed".to_string())));
+    match (name, j["status"].as_str()) {
+        ("download", Some("done")) => {
+            if on_chart_names(&j).is_empty()
+                && j["not_on_chart"].as_array().is_some_and(|a| !a.is_empty())
+            {
+                return Ok(text::SAVED_NOT_ON_CHART.to_string());
+            }
+            let what = s(&j, "name").map(|n| short_title(&n));
+            let run = s(&j, "run").and_then(|t| run_text(&t));
+            Ok(match (what, run) {
+                (Some(w), Some(r)) => format!("{w} {r} ready"),
+                (Some(w), None) => format!("{w} ready"),
+                _ => "Forecast ready".to_string(),
+            })
+        }
+        ("download", Some("up-to-date")) => Ok(text::UP_TO_DATE.to_string()),
+        ("download", Some("stopped")) => {
+            let kept = j["steps_kept"].as_u64().unwrap_or(0);
+            Ok(match (kept, j["of"].as_u64()) {
+                (k, Some(n)) if k > 0 => format!("Stopped: {k} of {n} steps"),
+                _ => "Stopped".to_string(),
+            })
+        }
+        ("download", Some("needs-confirm")) => Ok(format!(
+            "{} MB: confirm in the panel",
+            fmt_mb(j["size_mb"].as_f64().unwrap_or(0.0))
+        )),
+        ("open-file", Some("opened")) => {
+            let names = on_chart_names(&j);
+            Ok(if names.is_empty() {
+                text::SAVED_NOT_ON_CHART.to_string()
+            } else {
+                format!("Opened: {}", names.join(", "))
+            })
+        }
+        ("open-file", Some("cancelled")) => Ok("No file".to_string()),
+        (_, Some("failed")) => failed(&j),
+        ("delete-dataset", _) => Ok("Deleted".to_string()),
+        _ => Ok("Done".to_string()),
+    }
 }
 
 // ---------------------------------------------------------------- words and numbers
@@ -1070,11 +1196,12 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     }
 
     if let Some(mb) = st.size_mb(cat) {
-        kids.push(label(
-            ids::SIZE,
-            &format!("About {} MB", fmt_mb(mb)),
-            TextStyle::Body,
-        ));
+        let size = if st.download_off(inp) == Some(text::TOO_BIG) {
+            text::TOO_BIG.to_string()
+        } else {
+            format!("About {} MB", fmt_mb(mb))
+        };
+        kids.push(label(ids::SIZE, &size, TextStyle::Body));
         kids.push(label(
             ids::PRIVACY,
             &format!("{} sees the area", who(m)),
@@ -1082,6 +1209,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         ));
     }
 
+    let busy = st.running.is_some();
     if let Some(p) = progress_node(st) {
         kids.push(p);
     } else {
@@ -1094,30 +1222,36 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         if st.report.use_gfs {
             kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));
         }
-        match st.ask {
-            Some(mb) => {
-                kids.push(status(
-                    ids::ASK,
-                    Tone::Warn,
-                    &format!("{} MB. Download?", fmt_mb(mb)),
-                ));
-                kids.push(node(
-                    ids::ASK_ROW,
-                    UiKind::Row,
-                    vec![
-                        button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
-                        button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
-                    ],
-                ));
-            }
-            None => kids.push(node(
+    }
+    match st.ask {
+        Some(mb) if !busy => {
+            kids.push(status(
+                ids::ASK,
+                Tone::Warn,
+                &format!("{} MB. Download?", fmt_mb(mb)),
+            ));
+            kids.push(node(
+                ids::ASK_ROW,
+                UiKind::Row,
+                vec![
+                    button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
+                    button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
+                ],
+            ));
+        }
+        _ => {
+            // While a job runs the whole row is off, with one reason.
+            let download = button(ids::DOWNLOAD, text::DOWNLOAD, ButtonStyle::Primary)
+                .off_if(if busy { None } else { st.download_off(inp) });
+            let row = node(
                 ids::ACTIONS,
                 UiKind::Row,
                 vec![
-                    button(ids::DOWNLOAD, text::DOWNLOAD, ButtonStyle::Primary),
+                    download,
                     button(ids::OPEN_FILE, text::OPEN_FILE, ButtonStyle::Normal),
                 ],
-            )),
+            );
+            kids.push(if busy { row.off(text::BUSY) } else { row });
         }
     }
 
@@ -1145,7 +1279,13 @@ fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
         ),
         TextStyle::Caption,
     ));
-    node(ids::SAVED, UiKind::Section(text::SAVED.to_string()), kids)
+    let section = node(ids::SAVED, UiKind::Section(text::SAVED.to_string()), kids);
+    // One reason for the whole list while a job runs.
+    if st.running.is_some() {
+        section.off(text::BUSY)
+    } else {
+        section
+    }
 }
 
 fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
@@ -1158,7 +1298,7 @@ fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
     let mut info = parts.join(" · ");
     if row.on_chart {
         info.push_str(" · ");
-        info.push_str(text::ON_CHART);
+        info.push_str(text::LOADED);
     }
     let id = &row.id;
     let buttons = if st.delete_ask.as_deref() == Some(id) {

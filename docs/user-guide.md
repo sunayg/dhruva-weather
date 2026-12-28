@@ -24,10 +24,21 @@ Open **Menu → Weather**.
 
 - **Get forecast**: set the **Area** (around your active route if there
   is one), pick a **Model**, set the **Length**, then **Download**. The
-  panel shows the size first, and asks again above 10 MB.
+  panel shows the size first, and asks again above 10 MB. **Download**
+  is grey, with the reason under it, when it can't work: "Set area", or
+  "Too big: smaller area" (a download is kept up to 48 MB). Everything
+  that starts a job is grey ("Busy") while one runs.
 - **Open file…**: use a GRIB file you already have. It works offline.
 - **Saved**: forecasts kept on the device, with the space used at the
-  bottom. **Delete** asks first.
+  bottom. "loaded" means the forecast is loaded for the chart; switch its
+  layers on under **Layers**. **Delete** asks first.
+
+Close the panel while a download runs and a small chip on the chart keeps
+the progress, with **Cancel**. When it ends it says the result ("GFS
+0.25° 06Z ready", "Stopped: 12 of 41 steps") or why it failed.
+
+A file with more than the plugin shows lists the rest as "Not shown:
+air temp, humidity, other (3)".
 
 Turn the weather layers on and off under **Layers** on the chart.
 

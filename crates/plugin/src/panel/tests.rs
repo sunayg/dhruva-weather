@@ -76,6 +76,14 @@ fn text_of(n: &Node, id: &str) -> String {
     }
 }
 
+/// The reason a node is off, as the node itself says it.
+fn off_of(n: &Node, id: &str) -> Option<String> {
+    find(n, id)
+        .unwrap_or_else(|| panic!("no node {id}"))
+        .off
+        .clone()
+}
+
 fn has(n: &Node, id: &str) -> bool {
     find(n, id).is_some()
 }
@@ -355,8 +363,9 @@ fn progress_and_cancel_are_the_engines_progress_node() {
     assert_eq!(p.job, Some(7));
     assert_eq!(p.text, "12 of 41 steps");
     assert_eq!(p.fraction, Some(0.3));
-    // Nothing else can be started meanwhile.
-    assert!(!has(&t, ids::ACTIONS) && !has(&t, ids::ASK));
+    // Nothing else can be started meanwhile: the buttons are off.
+    assert_eq!(off_of(&t, ids::ACTIONS).as_deref(), Some("Busy"));
+    assert!(!has(&t, ids::ASK));
     drawn(&mut st, 40.0, 41.0, 1.0, 2.0);
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     assert!(matches!(e, Effect::None));
@@ -547,7 +556,7 @@ fn saved_rows_footer_and_marks() {
     assert_eq!(text_of(&t, &format!("{row}-title")), "GFS 0.25°");
     assert_eq!(
         text_of(&t, &format!("{row}-info")),
-        "06Z · 3 h ago · 8.4 MB · on chart"
+        "06Z · 3 h ago · 8.4 MB · loaded"
     );
     let other = "ds-ecmwf0p25-2026121800-bbbbbbbb";
     assert_eq!(text_of(&t, &format!("{other}-title")), "ECMWF IFS 0.25°");
@@ -671,11 +680,15 @@ fn an_area_over_180_goes_to_the_job_as_it_is() {
 }
 
 #[test]
-fn download_without_an_area_says_so_and_starts_nothing() {
+fn download_without_an_area_is_off_and_starts_nothing() {
     let mut st = PanelState::default();
+    let t = tree(&st);
+    assert_eq!(off_of(&t, ids::DOWNLOAD).as_deref(), Some("Set area"));
+    assert_eq!(off_of(&t, ids::OPEN_FILE), None, "Open file… needs no area");
+    // A press that crossed an update is dropped quietly: no job, no line.
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     assert!(matches!(e, Effect::None));
-    assert_eq!(text_of(&tree(&st), "msg-0"), "Set the area");
+    assert!(!has(&tree(&st), "msg-0"), "no warning after the press");
 }
 
 #[test]
@@ -1000,7 +1013,11 @@ fn a_changed_route_never_swaps_the_area_under_a_press() {
     assert!(!has(&tree(&st), "msg-0"), "no message: it only shows");
     st.mark_shown();
     st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
-    assert_eq!(text_of(&tree(&st), "msg-0"), "Set the area");
+    assert_eq!(
+        off_of(&tree(&st), ids::DOWNLOAD).as_deref(),
+        Some("Set area")
+    );
+    assert!(!has(&tree(&st), "msg-0"));
     // The yes of an ask, too.
     let mut st = big_ecmwf();
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
@@ -1087,4 +1104,293 @@ fn resume_is_the_same_request_even_if_the_route_changed() {
     );
     // The yes covers that request and no other: same model, days, step.
     assert!(matches!(arg(&args, "days"), Some(Value::Int(3))));
+}
+
+// ---------------------------------------------------------------- C6: off, plain words, job lines
+
+#[test]
+fn nothing_is_off_when_a_download_can_start() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let t = tree(&st);
+    for n in nodes(&t) {
+        assert_eq!(n.off, None, "{} is off", n.id);
+    }
+    assert!(n_hints_empty(&t));
+}
+
+fn n_hints_empty(t: &Node) -> bool {
+    nodes(t).iter().all(|n| n.hints.is_empty())
+}
+
+#[test]
+fn while_a_job_runs_every_job_control_is_off_busy_but_cancel_is_not() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let g = gfs_saved();
+    let id = g.index.id.clone();
+    st.set_saved(view(vec![g], &[], 200.0));
+    st.started(3, "download", Vec::new());
+    let t = tree(&st);
+    // One reason for the row of buttons, one for the saved list.
+    assert_eq!(off_of(&t, ids::ACTIONS).as_deref(), Some("Busy"));
+    assert_eq!(off_of(&t, ids::SAVED).as_deref(), Some("Busy"));
+    assert!(has(&t, ids::DOWNLOAD) && has(&t, ids::OPEN_FILE));
+    assert!(has(&t, &format!("del-{id}")));
+    // The progress bar (Cancel) is never off.
+    assert_eq!(off_of(&t, ids::PROGRESS), None);
+    // And a press that crossed with the update does nothing.
+    for node in [
+        ids::DOWNLOAD,
+        ids::OPEN_FILE,
+        ids::RESUME,
+        "del-x",
+        ids::OFFER_DELETE,
+    ] {
+        assert!(matches!(
+            st.handle(node, UiAction::Press, &inp()),
+            Effect::None
+        ));
+    }
+}
+
+#[test]
+fn resume_and_delete_oldest_are_off_busy_too() {
+    let mut st = PanelState::default();
+    st.started(
+        2,
+        "download",
+        vec![("model".into(), Value::Text("gfs".into()))],
+    );
+    st.job_ended(
+        2,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":3,"of":9,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    assert_eq!(off_of(&tree(&st), ids::RESUME), None);
+    st.started(3, "download", Vec::new());
+    // Resume is not shown while a job runs, so the progress row stands alone.
+    assert!(!has(&tree(&st), ids::RESUME));
+    // The offer's Delete oldest sits in the saved list, which is off.
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![gfs_saved(), ecmwf_saved(300)], &[], 200.0));
+    assert!(has(&tree(&st), ids::OFFER_DELETE));
+    assert_eq!(off_of(&tree(&st), ids::OFFER_DELETE), None);
+    st.started(4, "download", Vec::new());
+    assert_eq!(off_of(&tree(&st), ids::SAVED).as_deref(), Some("Busy"));
+}
+
+#[test]
+fn a_size_over_the_limit_says_too_big_and_download_is_off() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(16.0), &inp());
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::SIZE), "Too big: smaller area");
+    assert_eq!(
+        off_of(&t, ids::DOWNLOAD).as_deref(),
+        Some("Too big: smaller area")
+    );
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+    assert!(!has(&tree(&st), "msg-0") && !has(&tree(&st), ids::ASK));
+}
+
+#[test]
+fn a_size_the_job_would_take_still_shows_its_megabytes() {
+    let st = big_ecmwf();
+    let t = tree(&st);
+    let size = text_of(&t, ids::SIZE);
+    assert!(
+        size.starts_with("About ") && size.ends_with(" MB"),
+        "{size}"
+    );
+    assert_eq!(off_of(&t, ids::DOWNLOAD), None, "above 10 MB only asks");
+}
+
+#[test]
+fn not_shown_uses_plain_names_and_counts_the_rest() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[{"label":"Wind"}],
+            "not_shown":[
+                "Temperature (discipline 0, category 0, number 0)",
+                "Relative humidity (discipline 0, category 1, number 1)",
+                "Temperature (discipline 0, category 0, number 0)",
+                "CAPE (discipline 0, category 7, number 6)",
+                "parameter (discipline 3, category 4, number 5)",
+                "GRIB1 parameter 7 (table 2)"]}),
+    );
+    assert_eq!(
+        text_of(&tree(&st), "msg-1"),
+        "Not shown: air temp, humidity, CAPE, other (2)"
+    );
+    // Only unknown ones: a count alone.
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[{"label":"Wind"}],
+            "not_shown":["parameter (discipline 3, category 4, number 5)"]}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-1"), "Not shown: other (1)");
+    // No code ever reaches the panel.
+    assert!(
+        !words(&tree(&st)).iter().any(|w| w.contains("discipline")),
+        "raw codes"
+    );
+}
+
+#[test]
+fn a_saved_row_says_loaded_never_on_chart() {
+    let mut st = PanelState::default();
+    let g = gfs_saved();
+    let id = g.index.id.clone();
+    st.set_saved(view(vec![g], &[&id], 200.0));
+    let t = tree(&st);
+    let info = text_of(&t, &format!("ds-{id}-info"));
+    assert!(info.ends_with(" · loaded"), "{info}");
+    assert!(!words(&t).iter().any(|w| w.contains("on chart")));
+}
+
+// What the job says when it ends: the line the app shows on the chip.
+
+fn line(name: &str, j: serde_json::Value) -> Result<String, String> {
+    job_line(name, Ok(&json(j)), download::catalogue())
+}
+
+#[test]
+fn a_finished_download_says_what_is_ready() {
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
+                "on_chart":[{"label":"Wind"}]})
+        ),
+        Ok("GFS 0.25° 06Z ready".to_string())
+    );
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
+                "on_chart":[],"not_on_chart":[{"unit":{"label":"Wind"},"reason":"x"}]})
+        ),
+        Ok("Saved, not on chart".to_string())
+    );
+    assert_eq!(
+        line("download", serde_json::json!({"status":"up-to-date"})),
+        Ok("Up to date".to_string())
+    );
+}
+
+#[test]
+fn a_stopped_download_says_how_far_it_got() {
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"stopped","steps_kept":12,"of":41})
+        ),
+        Ok("Stopped: 12 of 41 steps".to_string())
+    );
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"stopped","steps_kept":0,"of":41})
+        ),
+        Ok("Stopped".to_string())
+    );
+}
+
+#[test]
+fn a_failed_download_is_an_error_with_its_reason() {
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"failed","reason":"grib.bosun.io: area too large"})
+        ),
+        Err("grib.bosun.io: area too large".to_string())
+    );
+    assert_eq!(
+        line("download", serde_json::json!({"status":"failed"})),
+        Err("Failed".to_string())
+    );
+}
+
+#[test]
+fn a_download_that_needs_the_yes_says_so() {
+    assert_eq!(
+        line(
+            "download",
+            serde_json::json!({"status":"needs-confirm","size_mb":34.2})
+        ),
+        Ok("34 MB: confirm in the panel".to_string())
+    );
+}
+
+#[test]
+fn file_and_delete_lines() {
+    assert_eq!(
+        line(
+            "open-file",
+            serde_json::json!({"status":"opened","on_chart":[{"label":"Wind"},{"label":"Pressure"}]})
+        ),
+        Ok("Opened: wind, pressure".to_string())
+    );
+    assert_eq!(
+        line(
+            "open-file",
+            serde_json::json!({"status":"opened","on_chart":[]})
+        ),
+        Ok("Saved, not on chart".to_string())
+    );
+    assert_eq!(
+        line("open-file", serde_json::json!({"status":"cancelled"})),
+        Ok("No file".to_string())
+    );
+    assert_eq!(
+        line(
+            "open-file",
+            serde_json::json!({"status":"failed","reason":"File too big (up to 48 MB)"})
+        ),
+        Err("File too big (up to 48 MB)".to_string())
+    );
+    assert_eq!(
+        line(
+            "delete-dataset",
+            serde_json::json!({"dataset":"x","name":"GFS","freed_mb":8.4})
+        ),
+        Ok("Deleted".to_string())
+    );
+    assert_eq!(
+        job_line("delete-dataset", Err("Storage busy"), download::catalogue()),
+        Err("Storage busy".to_string())
+    );
+}
+
+#[test]
+fn a_job_line_is_short_and_has_no_json() {
+    for j in [
+        serde_json::json!({"status":"done","name":"ECMWF IFS 0.25° (ECMWF)","run":"2026122100","on_chart":[{"label":"Wind"}]}),
+        serde_json::json!({"status":"stopped","steps_kept":12,"of":41}),
+        serde_json::json!({"status":"up-to-date"}),
+        serde_json::json!({"status":"needs-confirm","size_mb":477.0}),
+    ] {
+        let l = line("download", j).unwrap();
+        assert!(l.chars().count() <= 60 && !l.contains('{'), "{l}");
+    }
+}
+
+#[test]
+fn a_long_reason_is_cut_to_a_line() {
+    let long = "x".repeat(300);
+    let e = line(
+        "download",
+        serde_json::json!({"status":"failed","reason":long}),
+    )
+    .unwrap_err();
+    assert!(e.chars().count() <= 80, "{}", e.chars().count());
 }

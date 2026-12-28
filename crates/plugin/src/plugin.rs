@@ -559,8 +559,17 @@ impl Guest for Weather {
             offers::JOB_DOWNLOAD => download_job(job, &args),
             other => return Err(format!("unknown job {other}")),
         };
+        // The structured answer goes into the panel's state; what goes back
+        // to the engine is one short line, which the app shows on the job
+        // chip when the panel is closed (or the reason, if it failed).
         job_ended(job, &name, &result);
-        result
+        let cat = download::catalogue();
+        match &result {
+            Ok(Value::Text(t)) => panel::job_line(&name, Ok(t), cat),
+            Ok(_) => Ok("Done".to_string()),
+            Err(e) => panel::job_line(&name, Err(e), cat),
+        }
+        .map(Value::Text)
     }
 }
 

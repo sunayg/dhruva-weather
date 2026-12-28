@@ -7,7 +7,7 @@
 //! `src/publish.rs` against a fake field store with a byte budget.
 
 use dhruva_plugin_testkit::protocol::Value;
-use dhruva_plugin_testkit::{Kit, KitBuilder, Permission, PublishedField};
+use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission, PublishedField};
 use std::path::{Path, PathBuf};
 
 #[path = "../../grib/tests/common/mod.rs"]
@@ -59,11 +59,39 @@ impl Drop for Scratch {
     }
 }
 
-fn result(v: Value) -> serde_json::Value {
-    match v {
-        Value::Text(t) => serde_json::from_str(&t).expect("the result is JSON text"),
-        other => panic!("a text value, not {other:?}"),
+/// What a job answers the engine: one short line, or why it failed. The
+/// detail is in the panel (`said`).
+fn line(r: Result<Value, CallError>) -> Result<String, String> {
+    let text = match r {
+        Ok(Value::Text(t)) => Ok(t),
+        Err(CallError::Failed(e)) => Err(e),
+        other => panic!("a text or a plain error, not {other:?}"),
+    };
+    {
+        let (Ok(t) | Err(t)) = &text;
+        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
     }
+    text
+}
+
+/// Every status line in the panel: what the last job said.
+fn said(kit: &Kit) -> Vec<String> {
+    fn walk(n: &dhruva_plugin_testkit::protocol::UiNode, out: &mut Vec<String>) {
+        if let dhruva_plugin_testkit::protocol::UiKind::Status { text, .. } = &n.kind {
+            out.push(text.clone());
+        }
+        n.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    if let Some(p) = kit.panel("weather") {
+        walk(&p, &mut out);
+    }
+    out
+}
+
+/// The dataset the plugin put on the chart first.
+fn first_dataset(kit: &Kit) -> String {
+    kit.published_fields()[0].dataset.clone()
 }
 
 /// The quantity's name, such as `WindMps`.
@@ -93,20 +121,15 @@ fn open_file_publishes_wind_and_pressure() {
         .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "opened", "{r}");
-    let id = r["dataset"].as_str().unwrap().to_string();
+    let r = line(kit.job(1, "open-file", &[])).unwrap();
+    assert!(r.starts_with("Opened: wind, pressure"), "{r}");
+    let id = first_dataset(&kit);
     assert!(id.starts_with("file-"), "{id}");
-    assert_eq!(r["name"], "gfs-biscay.grb2");
-    let shown: Vec<_> = r["on_chart"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|u| u["label"].as_str().unwrap().to_string())
-        .collect();
-    assert!(shown.contains(&"Wind".to_string()), "{shown:?}");
-    assert!(shown.contains(&"Pressure".to_string()), "{shown:?}");
-    assert_eq!(r["bad"].as_array().unwrap().len(), 0, "{r}");
+    assert!(
+        said(&kit).iter().all(|t| !t.starts_with("Unreadable")),
+        "{:?}",
+        said(&kit)
+    );
 
     let fields = kit.published_fields();
     let wind = fields.iter().find(|f| q(f) == "WindMps").expect("wind");
@@ -139,8 +162,9 @@ fn open_file_publishes_wind_and_pressure() {
 #[test]
 fn a_cancelled_picker_is_not_an_error() {
     let mut kit = plugin().start().expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "cancelled");
+    let r = line(kit.job(1, "open-file", &[]));
+    assert_eq!(r, Ok("No file".to_string()));
+    assert!(said(&kit).is_empty(), "nothing to say about no file");
     assert!(kit.published_fields().is_empty());
 }
 
@@ -163,19 +187,18 @@ fn file_with_bad_messages_loads_good_and_names_bad() {
         .picked_file("mixed.grb2", bytes)
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "opened", "{r}");
-    let bad = r["bad"].as_array().unwrap();
-    assert!(
-        bad.iter()
-            .any(|b| b["name"] == "message 4" && b["reason"].as_str().unwrap().contains("PNG")),
-        "the PNG message is named: {bad:?}"
-    );
-    assert!(bad.len() >= 2, "the cut message is named too: {bad:?}");
-    assert!(
-        bad.iter()
-            .all(|b| b["name"].as_str().unwrap().starts_with("message "))
-    );
+    let r = line(kit.job(1, "open-file", &[])).unwrap();
+    assert!(r.starts_with("Opened: wind, pressure"), "{r}");
+    // The panel names the messages that could not be read: the PNG one
+    // (4th) and the cut one.
+    let said = said(&kit);
+    let bad = said
+        .iter()
+        .find_map(|t| t.strip_prefix("Unreadable: messages "))
+        .unwrap_or_else(|| panic!("an Unreadable line: {said:?}"));
+    let numbers: Vec<_> = bad.split(", ").collect();
+    assert!(numbers.contains(&"4"), "the PNG message is named: {bad}");
+    assert!(numbers.len() >= 2, "the cut message is named too: {bad}");
     let got: Vec<_> = kit.published_fields().iter().map(q).collect();
     assert!(got.contains(&"WindMps".to_string()), "{got:?}");
     assert!(got.contains(&"PressureMslPa".to_string()), "{got:?}");
@@ -196,10 +219,14 @@ fn antimeridian_file_publishes_two_parts() {
         .picked_file("pacific.grb2", bytes)
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "opened", "{r}");
-    assert_eq!(r["bad"].as_array().unwrap().len(), 0, "{r}");
-    assert!(r["reason"].is_null(), "{r}");
+    let r = line(kit.job(1, "open-file", &[])).unwrap();
+    assert!(r.starts_with("Opened: wind"), "{r}");
+    let said = said(&kit);
+    assert!(
+        said.iter()
+            .all(|t| !t.starts_with("Unreadable") && !t.starts_with("Saved, not")),
+        "{said:?}"
+    );
     let mut winds: Vec<_> = kit
         .published_fields()
         .into_iter()
@@ -229,9 +256,9 @@ fn datasets_published_again_at_init() {
             .picked_file("gfs.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
             .start()
             .expect("the plugin starts");
-        let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-        assert_eq!(r["status"], "opened", "{r}");
-        id = r["dataset"].as_str().unwrap().to_string();
+        let r = line(kit.job(1, "open-file", &[])).unwrap();
+        assert!(r.starts_with("Opened: wind, pressure"), "{r}");
+        id = first_dataset(&kit);
         first = kit
             .published_fields()
             .iter()
@@ -280,11 +307,8 @@ fn quota_full_says_so() {
         .picked_file("gfs.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "failed", "{r}");
-    let why = r["reason"].as_str().unwrap();
+    let why = line(kit.job(1, "open-file", &[])).unwrap_err();
     assert!(why.contains("Storage full"), "{why}");
-    assert!(r["dataset"].is_null());
     assert!(kit.published_fields().is_empty());
     // Nothing half-written is left in the folder.
     let left: Vec<_> = files_under(&dir.0);
@@ -299,15 +323,11 @@ fn delete_dataset_takes_it_off_the_chart_and_removes_its_files() {
         .picked_file("gfs.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    let id = r["dataset"].as_str().unwrap().to_string();
+    line(kit.job(1, "open-file", &[])).unwrap();
+    let id = first_dataset(&kit);
     assert!(!files_under(&dir.0).is_empty());
-    let d = result(
-        kit.job(2, "delete-dataset", &[("dataset", Value::Text(id.clone()))])
-            .expect("the job runs"),
-    );
-    assert_eq!(d["dataset"], id.as_str());
-    assert_eq!(d["name"], "gfs.grb2");
+    let d = line(kit.job(2, "delete-dataset", &[("dataset", Value::Text(id))]));
+    assert_eq!(d, Ok("Deleted".to_string()));
     assert!(files_under(&dir.0).is_empty(), "{:?}", files_under(&dir.0));
     let fields = kit.published_fields();
     assert!(!fields.is_empty());
@@ -342,8 +362,8 @@ fn a_big_file_opens_within_the_plugin_memory() {
         .picked_file("big.grb2", bytes)
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "opened", "{r}");
+    let r = line(kit.job(1, "open-file", &[])).unwrap();
+    assert!(r.starts_with("Opened: wind, pressure"), "{r}");
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2, "wind and pressure: {fields:?}");
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
@@ -375,15 +395,11 @@ fn a_field_too_big_to_keep_is_named_and_the_plugin_stays_up() {
         .picked_file("big.grb2", wind_file(1400, 700, 11))
         .start()
         .expect("the plugin starts");
-    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-    assert_eq!(r["status"], "failed", "{r}");
-    let bad = r["bad"].as_array().unwrap();
-    assert_eq!(bad.len(), 1, "{r}");
-    assert_eq!(bad[0]["name"], "Wind");
-    assert!(
-        bad[0]["reason"].as_str().unwrap().contains("too big"),
-        "{r}"
-    );
+    let why = line(kit.job(1, "open-file", &[])).unwrap_err();
+    assert!(!why.is_empty(), "the job fails with a reason");
+    // The panel names what could not be kept.
+    let said = said(&kit);
+    assert!(said.contains(&"Unreadable: Wind".to_string()), "{said:?}");
     assert!(kit.published_fields().is_empty());
     assert!(
         files_under(&dir.0).is_empty(),
@@ -404,9 +420,9 @@ fn a_big_forecast_opens_restarts_and_can_be_deleted_in_256_mib() {
             .picked_file("big.grb2", wind_file(1000, 500, 11))
             .start()
             .expect("the plugin starts");
-        let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
-        assert_eq!(r["status"], "opened", "{r}");
-        id = r["dataset"].as_str().unwrap().to_string();
+        let r = line(kit.job(1, "open-file", &[])).unwrap();
+        assert!(r.starts_with("Opened: wind"), "{r}");
+        id = first_dataset(&kit);
         let f = kit.published_fields();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].value_count, 2 * 1000 * 500 * 11);
@@ -422,11 +438,8 @@ fn a_big_forecast_opens_restarts_and_can_be_deleted_in_256_mib() {
     assert_eq!(f[0].value_count, 2 * 1000 * 500 * 11);
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     // And it can be deleted.
-    let d = result(
-        kit.job(2, "delete-dataset", &[("dataset", Value::Text(id))])
-            .expect("the job runs"),
-    );
-    assert_eq!(d["name"], "big.grb2");
+    let d = line(kit.job(2, "delete-dataset", &[("dataset", Value::Text(id))]));
+    assert_eq!(d, Ok("Deleted".to_string()));
     assert!(files_under(&dir.0).is_empty(), "{:?}", files_under(&dir.0));
     assert!(kit.published_fields().iter().all(|f| f.removed));
 }
@@ -506,14 +519,38 @@ fn a_saved_forecast_with_a_field_over_the_cap_loads_and_can_be_deleted() {
         .expect("the plugin starts with it saved");
     assert!(kit.published_fields().is_empty());
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
-    let d = result(
-        kit.job(
-            1,
-            "delete-dataset",
-            &[("dataset", Value::Text(id.to_string()))],
-        )
-        .expect("the job runs"),
-    );
-    assert_eq!(d["name"], "old.grb2");
+    let d = line(kit.job(
+        1,
+        "delete-dataset",
+        &[("dataset", Value::Text(id.to_string()))],
+    ));
+    assert_eq!(d, Ok("Deleted".to_string()));
     assert!(files_under(&dir.0).is_empty(), "{:?}", files_under(&dir.0));
+}
+
+#[test]
+fn what_is_not_shown_has_plain_names_never_grib_codes() {
+    let vals: Vec<f32> = (0..6).map(|i| i as f32).collect();
+    let bytes = file(&[
+        Msg::u(0, vals.clone()),
+        Msg::v(0, vals.clone()),
+        Msg::new(0, 0, 0, 0, vals.clone()),
+        Msg::new(0, 1, 1, 0, vals.clone()),
+        Msg::new(0, 7, 6, 0, vals.clone()),
+        Msg::new(0, 19, 11, 0, vals),
+    ]);
+    let mut kit = plugin()
+        .picked_file("more.grb2", bytes)
+        .start()
+        .expect("the plugin starts");
+    let r = line(kit.job(1, "open-file", &[])).unwrap();
+    assert!(r.starts_with("Opened: wind"), "{r}");
+    let said = said(&kit);
+    assert!(
+        said.contains(&"Not shown: air temp, humidity, CAPE, other (1)".to_string()),
+        "{said:?}"
+    );
+    assert!(said.iter().all(|t| !t.contains("discipline")), "{said:?}");
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
 }
