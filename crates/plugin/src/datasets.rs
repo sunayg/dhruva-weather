@@ -201,24 +201,47 @@ fn area_of(fields: &[FieldEntry]) -> Option<Area> {
     })
 }
 
-fn write_dataset<S: Store>(
-    store: &S,
-    meta: &NewDataset,
-    file_bytes: &[u8],
-    fields: &[PubField],
-) -> Result<DatasetIndex, StoreError> {
-    let id = &meta.id;
-    // The index goes first, so a half-written dataset is never "saved".
-    let _ = store.remove(&index_path(id));
-    store::write_new(store, &file_path(id), file_bytes)?;
+/// Writes `grids.bin` one field at a time, so a big file is never held a
+/// second time in memory. The dataset is not "saved" until [`finish`]
+/// writes its index.
+///
+/// [`finish`]: DatasetWriter::finish
+pub struct DatasetWriter<'a, S: Store> {
+    store: &'a S,
+    id: String,
+    tmp: String,
+    ap: Appender<'a, S>,
+    entries: Vec<FieldEntry>,
+}
 
-    let tmp = format!("{}/grids.tmp", dir(id));
-    let mut ap = Appender::create(store, &tmp)?;
-    ap.append(&grids::encode_header(fields.len() as u32))?;
-    let mut entries = Vec::with_capacity(fields.len());
-    for f in fields {
-        let rec = grids::encode_record(f).map_err(|e| StoreError::Other(e.0))?;
-        entries.push(FieldEntry {
+impl<'a, S: Store> DatasetWriter<'a, S> {
+    pub fn begin(store: &'a S, id: &str) -> Result<Self, StoreError> {
+        // Without its index a dataset is unfinished: a crash from here on
+        // leaves nothing that looks saved.
+        let _ = store.remove(&index_path(id));
+        let tmp = format!("{}/grids.tmp", dir(id));
+        let mut ap = Appender::create(store, &tmp)?;
+        ap.append(&grids::encode_header(0))?;
+        Ok(DatasetWriter {
+            store,
+            id: id.to_string(),
+            tmp,
+            ap,
+            entries: Vec::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push(&mut self, f: &PubField) -> Result<(), StoreError> {
+        let head = grids::record_head(f).map_err(|e| StoreError::Other(e.0))?;
+        self.entries.push(FieldEntry {
             quantity: f.quantity,
             height_m: f.height_m,
             part: f.part,
@@ -231,32 +254,54 @@ fn write_dataset<S: Store>(
             north: f.north,
             west: f.west,
             east: f.east,
-            offset: ap.pos(),
-            len: rec.len() as u64,
+            offset: self.ap.pos(),
+            len: head.len() as u64 + 4 * f.values.len() as u64,
         });
-        ap.append(&rec)?;
+        self.ap.append(&head)?;
+        let mut buf = Vec::with_capacity(store::PART);
+        for chunk in f.values.chunks(store::PART / 4) {
+            buf.clear();
+            for v in chunk {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            self.ap.append(&buf)?;
+        }
+        Ok(())
     }
-    store.rename(&tmp, &grids_path(id))?;
 
-    let index = DatasetIndex {
-        version: INDEX_VERSION,
-        id: id.clone(),
-        name: meta.name.clone(),
-        source: meta.source.clone(),
-        model: meta.model.clone(),
-        run_ms: meta.run_ms,
-        area: area_of(&entries),
-        size_bytes: file_bytes.len() as u64,
-        saved_ms: meta.saved_ms,
-        skipped: meta.skipped.clone(),
-        not_shown: meta.not_shown.clone(),
-        fields: entries,
-    };
-    let text = serde_json::to_vec_pretty(&index).map_err(|e| StoreError::Other(e.to_string()))?;
-    let tmp = format!("{}/index.tmp", dir(id));
-    store::write_new(store, &tmp, &text)?;
-    store.rename(&tmp, &index_path(id))?;
-    Ok(index)
+    /// Puts `grids.bin` in place and writes the index, last.
+    pub fn finish(self, meta: NewDataset, size_bytes: u64) -> Result<DatasetIndex, StoreError> {
+        let id = &self.id;
+        // The count at the start of the file was a placeholder.
+        let count = (self.entries.len() as u32).to_le_bytes();
+        self.store.write(&self.tmp, 6, &count)?;
+        self.store.rename(&self.tmp, &grids_path(id))?;
+        let run_ms = if meta.run_ms > 0 {
+            meta.run_ms
+        } else {
+            self.entries.iter().map(|e| e.first_ms).min().unwrap_or(0)
+        };
+        let index = DatasetIndex {
+            version: INDEX_VERSION,
+            id: id.clone(),
+            name: meta.name,
+            source: meta.source,
+            model: meta.model,
+            run_ms,
+            area: area_of(&self.entries),
+            size_bytes,
+            saved_ms: meta.saved_ms,
+            skipped: meta.skipped,
+            not_shown: meta.not_shown,
+            fields: self.entries,
+        };
+        let text =
+            serde_json::to_vec_pretty(&index).map_err(|e| StoreError::Other(e.to_string()))?;
+        let tmp = format!("{}/index.tmp", dir(id));
+        store::write_new(self.store, &tmp, &text)?;
+        self.store.rename(&tmp, &index_path(id))?;
+        Ok(index)
+    }
 }
 
 /// Writes a dataset: the file, then its fields, then the index. If it
@@ -267,7 +312,30 @@ pub fn save_dataset<S: Store>(
     file_bytes: &[u8],
     fields: &[PubField],
 ) -> Result<DatasetIndex, StoreError> {
-    write_dataset(store, &meta, file_bytes, fields).inspect_err(|_| remove_files(store, &meta.id))
+    let id = meta.id.clone();
+    let run = || {
+        let _ = store.remove(&index_path(&id));
+        store::write_new(store, &file_path(&id), file_bytes)?;
+        let mut w = DatasetWriter::begin(store, &id)?;
+        for f in fields {
+            w.push(f)?;
+        }
+        w.finish(meta, file_bytes.len() as u64)
+    };
+    run().inspect_err(|_| remove_files(store, &id))
+}
+
+/// The saved index of a dataset, if it is all there: the index parses, and
+/// its file and fields are as long as it says.
+pub fn saved_index<S: Store>(store: &S, id: &str) -> Option<DatasetIndex> {
+    let bytes = store::read_all(store, &index_path(id)).ok()?;
+    let index: DatasetIndex = serde_json::from_slice(&bytes).ok()?;
+    if index.version != INDEX_VERSION || index.id != id || index.fields.is_empty() {
+        return None;
+    }
+    let grids_size = store.size(&grids_path(id)).ok()??;
+    let end = index.fields.iter().map(|e| e.offset + e.len).max()?;
+    (end <= grids_size && store.size(&file_path(id)).ok()?.is_some()).then_some(index)
 }
 
 /// Every saved dataset, and the folders that are not usable.
@@ -469,8 +537,36 @@ pub struct OpenCtx<'a> {
     pub wall_ms: i64,
 }
 
+/// A plain failure to save: no room, with the oldest dataset as the offer.
+fn save_failed<S: Store>(
+    store: &S,
+    e: &StoreError,
+    name: &str,
+    exclude: Option<&str>,
+    ctx: &OpenCtx,
+) -> OpenResult {
+    let mut r = OpenResult::failed(
+        Some(name.to_string()),
+        if *e == StoreError::NoRoom {
+            "There is no room to keep this file. Delete an old forecast to make room.".to_string()
+        } else {
+            format!("Cannot save the file: {e}")
+        },
+    );
+    if *e == StoreError::NoRoom
+        && let Ok(l) = list_datasets(store)
+    {
+        r.offer = oldest_offer(&l.datasets, ctx.on_chart, exclude, false);
+    }
+    r
+}
+
 /// Opens a GRIB file: keeps a copy, saves its fields and puts them on the
 /// chart. Always answers with a result; a problem is in `reason`.
+///
+/// Memory: the file is read once, written to a temporary name as it is read,
+/// decoded, and given up; the fields are then converted, written to
+/// `grids.bin` and dropped one group at a time.
 pub fn open_file<S: Store, F: FieldSink>(
     store: &S,
     sink: &mut F,
@@ -495,93 +591,117 @@ pub fn open_file<S: Store, F: FieldSink>(
         );
     }
     progress("Reading the file");
+    let incoming = format!("{ROOT}/incoming/file.grib");
+    let cleanup_incoming = || {
+        let _ = store.remove(&incoming);
+    };
     let mut bytes: Vec<u8> = Vec::new();
+    let mut hash = Fnv::default();
     while (bytes.len() as u64) < size {
         let want = (size - bytes.len() as u64).min(store::PART as u64);
-        match src.read(bytes.len() as u64, want) {
-            Ok(b) if !b.is_empty() => bytes.extend_from_slice(&b),
+        let chunk = match src.read(bytes.len() as u64, want) {
+            Ok(b) if !b.is_empty() => b,
             Ok(_) => return OpenResult::failed(some_name, "The file ended early."),
-            Err(e) => return OpenResult::failed(some_name, format!("Cannot read the file: {e}")),
-        }
+            Err(e) => {
+                return OpenResult::failed(some_name, format!("Cannot read the file: {e}"));
+            }
+        };
+        hash.update(&chunk);
+        bytes.extend_from_slice(&chunk);
     }
-    let mut hash = Fnv::default();
-    hash.update(&bytes);
     let id = hash.file_id();
 
-    progress("Reading the forecast");
-    let read = grib::read_file(&bytes);
-    let (pubs, skipped_fields) = grids::from_grib(&read.fields);
-    let mut bad: Vec<Bad> = read
-        .skipped
-        .iter()
-        .map(|e| Bad {
-            name: if e.reason.starts_with("the file cannot be opened") {
-                name.clone()
-            } else {
-                format!("message {}", e.index + 1)
-            },
-            reason: e.reason.clone(),
-        })
-        .collect();
-    bad.extend(skipped_fields.into_iter().map(|s| Bad {
-        name: s.what,
-        reason: s.reason,
-    }));
-    if pubs.is_empty() {
-        if bad.is_empty() && read.not_shown.is_empty() {
-            bad.push(Bad {
-                name: name.clone(),
-                reason: "no GRIB messages were found in it".to_string(),
-            });
-        }
-        let mut r = OpenResult::failed(
-            some_name,
-            "No wind, pressure, wave, rain or current fields were found in this file.",
-        );
-        r.bad = bad;
-        r.not_shown = read.not_shown;
-        return r;
-    }
-    let run_ms = if read.run_ms > 0 {
-        read.run_ms
+    // The same file again: what is saved is all there, so use it.
+    let (index, bad, not_shown) = if let Some(index) = saved_index(store, &id) {
+        cleanup_incoming();
+        drop(bytes);
+        let (bad, not_shown) = (index.skipped.clone(), index.not_shown.clone());
+        (index, bad, not_shown)
     } else {
-        pubs[0].valid_ms[0]
-    };
+        // A copy of the file, written under a temporary name; it is moved
+        // into place once the fields are saved.
+        let copied = Appender::create(store, &incoming)
+            .and_then(|mut copy| bytes.chunks(store::PART).try_for_each(|c| copy.append(c)));
+        if let Err(e) = copied {
+            cleanup_incoming();
+            return save_failed(store, &e, &name, None, ctx);
+        }
+        progress("Reading the forecast");
+        let read = grib::read_file(&bytes);
+        drop(bytes);
+        let grib::FileResult {
+            fields,
+            skipped,
+            not_shown,
+            model,
+            run_ms,
+        } = read;
+        let mut bad: Vec<Bad> = skipped
+            .iter()
+            .map(|e| Bad {
+                name: if e.reason.starts_with("the file cannot be opened") {
+                    name.clone()
+                } else {
+                    format!("message {}", e.index + 1)
+                },
+                reason: e.reason.clone(),
+            })
+            .collect();
 
-    progress("Saving a copy");
-    let meta = NewDataset {
-        id: id.clone(),
-        name: name.clone(),
-        source: name.chars().take(100).collect(),
-        model: read.model.clone(),
-        run_ms,
-        saved_ms: ctx.wall_ms,
-        skipped: bad.clone(),
-        not_shown: read.not_shown.clone(),
-    };
-    let index = match save_dataset(store, meta, &bytes, &pubs) {
-        Ok(i) => i,
-        Err(e) => {
+        progress("Saving a copy");
+        let fail_store = |e: StoreError| {
+            cleanup_incoming();
+            remove_files(store, &id);
+            save_failed(store, &e, &name, Some(&id), ctx)
+        };
+        let mut writer = match DatasetWriter::begin(store, &id) {
+            Ok(w) => w,
+            Err(e) => return fail_store(e),
+        };
+        let mut skipped_fields = Vec::new();
+        if let Err(e) = grids::convert(fields, &mut skipped_fields, |p| writer.push(&p)) {
+            return fail_store(e);
+        }
+        bad.extend(skipped_fields.into_iter().map(|s| Bad {
+            name: s.what,
+            reason: s.reason,
+        }));
+        if writer.is_empty() {
+            cleanup_incoming();
+            remove_files(store, &id);
+            if bad.is_empty() && not_shown.is_empty() {
+                bad.push(Bad {
+                    name: name.clone(),
+                    reason: "no GRIB messages were found in it".to_string(),
+                });
+            }
             let mut r = OpenResult::failed(
                 some_name,
-                if e == StoreError::NoRoom {
-                    "There is no room to keep this file. Delete an old forecast to make room."
-                        .to_string()
-                } else {
-                    format!("Cannot save the file: {e}")
-                },
+                "No wind, pressure, wave, rain or current fields were found in this file.",
             );
             r.bad = bad;
-            r.not_shown = read.not_shown;
-            if e == StoreError::NoRoom
-                && let Ok(l) = list_datasets(store)
-            {
-                r.offer = oldest_offer(&l.datasets, ctx.on_chart, Some(&id), false);
-            }
+            r.not_shown = not_shown;
             return r;
         }
+        let meta = NewDataset {
+            id: id.clone(),
+            name: name.clone(),
+            source: name.chars().take(100).collect(),
+            model,
+            run_ms,
+            saved_ms: ctx.wall_ms,
+            skipped: bad.clone(),
+            not_shown: not_shown.clone(),
+        };
+        let file_len = size;
+        let saved = store
+            .rename(&incoming, &file_path(&id))
+            .and_then(|()| writer.finish(meta, file_len));
+        match saved {
+            Ok(index) => (index, bad, not_shown),
+            Err(e) => return fail_store(e),
+        }
     };
-    drop(bytes);
 
     progress("Putting it on the chart");
     let units = publish::plan_units(std::slice::from_ref(&index));
@@ -591,7 +711,7 @@ pub fn open_file<S: Store, F: FieldSink>(
     r.dataset = Some(id.clone());
     r.on_chart = report.published;
     r.not_on_chart = report.not_on_chart;
-    r.not_shown = read.not_shown;
+    r.not_shown = not_shown;
     r.bad = bad;
     r.bad.extend(report.bad);
     if report.full {
@@ -951,6 +1071,36 @@ mod tests {
         assert_eq!(sink.fields.len(), n, "no second copy on the chart");
         assert_eq!(b.status, Status::Opened);
         assert_eq!(list_datasets(&store).unwrap().datasets.len(), 1);
+    }
+
+    #[test]
+    fn reopening_a_saved_file_with_no_room_keeps_the_saved_copy() {
+        let store = MemStore::default();
+        let mut sink = FakeSink::default();
+        let bytes = testdata("nomads_gfs_f024_10x10.grb2");
+        let a = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes.clone()),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(a.status, Status::Opened);
+        let before = store.files.borrow().clone();
+        // Not a byte of room left, then the same file again.
+        store.quota.set(Some(store.used()));
+        let b = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(b.status, Status::Opened, "{:?}", b.reason);
+        assert_eq!(b.dataset, a.dataset);
+        assert_eq!(*store.files.borrow(), before, "the saved copy is untouched");
+        assert!(!b.on_chart.is_empty(), "and it is on the chart");
+        assert_eq!(b.not_shown, a.not_shown);
     }
 
     #[test]

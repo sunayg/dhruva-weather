@@ -323,3 +323,28 @@ fn delete_dataset_takes_it_off_the_chart_and_removes_its_files() {
         .is_err()
     );
 }
+
+#[test]
+fn a_big_file_opens_within_the_plugin_memory() {
+    // Wind and pressure on 2000 x 1500 points: 9 million values, 36 MB as
+    // floats, from a file of a few hundred bytes (constant fields). The
+    // plugin must not hold the file's fields, the converted copies and the
+    // published ones all at once.
+    let grid = |m: Msg| m.grid(2000, 1500, -37.5, -50.0, 37.45, 49.95).constant(5.0);
+    let bytes = file(&[
+        grid(Msg::u(0, vec![])),
+        grid(Msg::v(0, vec![])),
+        grid(Msg::new(0, 3, 0, 0, vec![]).at_level(101, 0)),
+    ]);
+    let scratch = Scratch::new("big");
+    let mut kit = plugin()
+        .data_dir(&scratch.0)
+        .picked_file("big.grb2", bytes)
+        .start()
+        .expect("the plugin starts");
+    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
+    assert_eq!(r["status"], "opened", "{r}");
+    let fields = kit.published_fields();
+    assert_eq!(fields.len(), 2, "wind and pressure: {fields:?}");
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}

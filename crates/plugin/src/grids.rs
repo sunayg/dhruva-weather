@@ -25,6 +25,7 @@
 
 use grib::{Field, FieldQuantity};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 
 pub const MAGIC: [u8; 4] = *b"DWGR";
@@ -274,11 +275,13 @@ pub fn decode_header(bytes: &[u8]) -> Result<u32, GridsError> {
     r.u32()
 }
 
-/// One record, with its length in front.
-pub fn encode_record(f: &PubField) -> Result<Vec<u8>, GridsError> {
+/// A record up to its values: the length (which counts the values too),
+/// what the field is, the box and the times. The values follow, as `f32`
+/// little-endian, so a big field is written without a second copy.
+pub fn record_head(f: &PubField) -> Result<Vec<u8>, GridsError> {
     f.validate()?;
     let body = 1 + 1 + 4 + 1 + 1 + 12 + 32 + 8 * f.valid_ms.len() + 4 * f.values.len();
-    let mut out = Vec::with_capacity(4 + body);
+    let mut out = Vec::with_capacity(4 + body - 4 * f.values.len());
     out.extend_from_slice(&(body as u32).to_le_bytes());
     out.push(f.quantity.code());
     out.push(u8::from(f.height_m.is_some()));
@@ -294,6 +297,13 @@ pub fn encode_record(f: &PubField) -> Result<Vec<u8>, GridsError> {
     for t in &f.valid_ms {
         out.extend_from_slice(&t.to_le_bytes());
     }
+    Ok(out)
+}
+
+/// One record, with its length in front.
+pub fn encode_record(f: &PubField) -> Result<Vec<u8>, GridsError> {
+    let mut out = record_head(f)?;
+    out.reserve(4 * f.values.len());
     for v in &f.values {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -400,43 +410,84 @@ pub struct Skipped {
     pub reason: String,
 }
 
-/// From the GRIB reader's fields to fields the store takes. See the module
-/// notes of the reader for the grids it gives (south to north, west to east,
-/// longitudes -180..180, one piece on each side of 180°).
+/// From the GRIB reader's fields to fields the store takes, one group at a
+/// time (the source fields are given up as they are used, so a big file is
+/// never held twice). See the notes of the reader for the grids it gives
+/// (south to north, west to east, longitudes -180..180, one piece on each
+/// side of 180°).
+///
+/// What changes on the way:
+/// * rows run north to south, as `fields.publish` wants;
+/// * a field across 180° (the reader gives two pieces) or a world grid
+///   becomes columns on an even lattice that reaches 180° (part 0) and
+///   starts at -180° (part 1), so spacing is `(east - west) / (columns - 1)`
+///   as the store assumes. When 180° is a column of the source (the usual
+///   case) the values are copied as they are; when it falls between two
+///   columns the values near the seam are blended from their neighbours
+///   (wave directions the short way round);
+/// * a second grid of a quantity and level that is already shown is named
+///   and left out, because the store keeps one field for each identity.
+pub fn convert<E>(
+    fields: Vec<Field>,
+    skipped: &mut Vec<Skipped>,
+    mut emit: impl FnMut(PubField) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut slots: Vec<Option<Field>> = fields.into_iter().map(Some).collect();
+    let mut seen: BTreeSet<(Quantity, Option<u32>)> = BTreeSet::new();
+    for i in 0..slots.len() {
+        let Some(a) = slots[i].take() else {
+            continue;
+        };
+        let what = Quantity::from_grib(a.quantity).label().to_string();
+        // The piece that continues this one across 180°, if there is one.
+        let partner = (i + 1..slots.len()).find(|&j| {
+            slots[j]
+                .as_ref()
+                .is_some_and(|b| meets(&a, b) || meets(b, &a))
+        });
+        let b = partner.and_then(|j| slots[j].take());
+        let made = match &b {
+            Some(b) if meets(&a, b) => pair(&a, b),
+            Some(b) => pair(b, &a),
+            None => single(&a),
+        };
+        drop((a, b));
+        let parts = match made {
+            Ok(p) => p,
+            Err(reason) => {
+                skipped.push(Skipped { what, reason });
+                continue;
+            }
+        };
+        let Some(first) = parts.first() else { continue };
+        if !seen.insert((first.quantity, first.height_m.map(f32::to_bits))) {
+            skipped.push(Skipped {
+                what,
+                reason: "is a second grid of one kind; only the first is used".to_string(),
+            });
+            continue;
+        }
+        for p in parts {
+            match p.validate() {
+                Ok(()) => emit(p)?,
+                Err(e) => skipped.push(Skipped {
+                    what: what.clone(),
+                    reason: e.0,
+                }),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`convert`] for tests and small inputs: everything at once.
 pub fn from_grib(fields: &[Field]) -> (Vec<PubField>, Vec<Skipped>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
-    let mut used = vec![false; fields.len()];
-    for i in 0..fields.len() {
-        if used[i] {
-            continue;
-        }
-        used[i] = true;
-        let a = &fields[i];
-        let what = Quantity::from_grib(a.quantity).label().to_string();
-        let partner = (0..fields.len()).find(|&j| !used[j] && meets(a, &fields[j]));
-        let made = match partner {
-            Some(j) => {
-                used[j] = true;
-                pair(a, &fields[j])
-            }
-            None => single(a),
-        };
-        match made {
-            Ok(parts) => {
-                for p in parts {
-                    match p.validate() {
-                        Ok(()) => out.push(p),
-                        Err(e) => skipped.push(Skipped {
-                            what: what.clone(),
-                            reason: e.0,
-                        }),
-                    }
-                }
-            }
-            Err(reason) => skipped.push(Skipped { what, reason }),
-        }
-    }
+    let _ = convert::<()>(fields.to_vec(), &mut skipped, |p| {
+        out.push(p);
+        Ok(())
+    });
     (out, skipped)
 }
 
@@ -476,24 +527,15 @@ fn comps(f: &Field) -> usize {
     if f.vector { 2 } else { 1 }
 }
 
-/// The value at `lon` 180 between column `ca` of `a` and column `cb` of `b`,
-/// for every step, component and row (south to north): `[step][comp][row]`.
-fn seam(a: &Field, ca: usize, b: &Field, cb: usize, t: f64) -> Vec<f32> {
-    let (rows, n) = (a.rows as usize, comps(a));
-    let circular = a.quantity == FieldQuantity::WaveDirFrom;
-    let mut out = Vec::with_capacity(a.grids.len() * n * rows);
-    for s in 0..a.grids.len() {
-        for c in 0..n {
-            for r in 0..rows {
-                let va = a.grids[s][c * rows * a.columns as usize + r * a.columns as usize + ca];
-                let vb = b.grids[s][c * rows * b.columns as usize + r * b.columns as usize + cb];
-                out.push(blend(va, vb, t, circular));
-            }
-        }
-    }
-    out
+/// Whether the grids are the sizes the field says (a damaged reader result
+/// must not index out of range here).
+fn consistent(f: &Field) -> bool {
+    let per = comps(f) * f.rows as usize * f.columns as usize;
+    f.grids.len() == f.valid_ms.len() && f.grids.iter().all(|g| g.len() == per)
 }
 
+/// `a` to `b` at fraction `t` of the way; wave directions go the short way
+/// round; no data stays no data.
 fn blend(a: f32, b: f32, t: f64, circular: bool) -> f32 {
     if t <= 1e-9 {
         return a;
@@ -514,33 +556,70 @@ fn blend(a: f32, b: f32, t: f64, circular: bool) -> f32 {
     (f64::from(a) + (f64::from(b) - f64::from(a)) * t) as f32
 }
 
-/// The columns `cols` of `f`, rows flipped to north first, with an optional
-/// seam column on each side.
-fn assemble(
-    f: &Field,
-    left: Option<&[f32]>,
-    right: Option<&[f32]>,
-    cols: std::ops::Range<usize>,
-) -> Vec<f32> {
-    let (rows, n, ncols) = (f.rows as usize, comps(f), f.columns as usize);
-    let width = cols.len() + usize::from(left.is_some()) + usize::from(right.is_some());
-    let mut out = Vec::with_capacity(f.grids.len() * n * rows * width);
+/// One or two source pieces side by side, as one row of columns. `wrap`:
+/// the last column is followed by the first (a world grid).
+struct Ring<'a> {
+    pieces: Vec<&'a Field>,
+    wrap: bool,
+}
+
+impl Ring<'_> {
+    fn columns(&self) -> usize {
+        self.pieces.iter().map(|p| p.columns as usize).sum()
+    }
+
+    /// The value of component `c` at row `r` (south first) and column `i`
+    /// (counted from the west of the first piece; outside the ring it wraps
+    /// or stops at the edge).
+    fn at(&self, s: usize, c: usize, r: usize, i: isize) -> f32 {
+        let total = self.columns() as isize;
+        let mut i = if self.wrap {
+            i.rem_euclid(total)
+        } else {
+            i.clamp(0, total - 1)
+        } as usize;
+        for p in &self.pieces {
+            let n = p.columns as usize;
+            if i < n {
+                let rows = p.rows as usize;
+                return p.grids[s][c * rows * n + r * n + i];
+            }
+            i -= n;
+        }
+        f32::NAN
+    }
+}
+
+/// The values of `ring` at the longitudes `xs` (unwrapped, in the units of
+/// `x0`, the longitude of its first column, and `step` apart), rows north to
+/// south. Where an `x` is a column the value is copied.
+fn resample(ring: &Ring, x0: f64, step: f64, xs: &[f64], circular: bool) -> Vec<f32> {
+    let first = ring.pieces[0];
+    let (rows, n, steps) = (first.rows as usize, comps(first), first.grids.len());
+    let mut out = Vec::with_capacity(steps * n * rows * xs.len());
     let clean = |v: f32| if v.is_infinite() { f32::NAN } else { v };
-    for (s, g) in f.grids.iter().enumerate() {
+    for s in 0..steps {
         for c in 0..n {
             for out_row in 0..rows {
                 let r = rows - 1 - out_row;
-                if let Some(l) = left {
-                    out.push(clean(l[(s * n + c) * rows + r]));
-                }
-                let base = c * rows * ncols + r * ncols;
-                out.extend(
-                    g[base + cols.start..base + cols.end]
-                        .iter()
-                        .map(|&v| clean(v)),
-                );
-                if let Some(rt) = right {
-                    out.push(clean(rt[(s * n + c) * rows + r]));
+                for &x in xs {
+                    let t = (x - x0) / step;
+                    let mut i0 = t.floor();
+                    let mut frac = t - i0;
+                    if frac > 1.0 - 1e-6 {
+                        i0 += 1.0;
+                        frac = 0.0;
+                    } else if frac < 1e-6 {
+                        frac = 0.0;
+                    }
+                    let i0 = i0 as isize;
+                    let a = ring.at(s, c, r, i0);
+                    let v = if frac == 0.0 {
+                        a
+                    } else {
+                        blend(a, ring.at(s, c, r, i0 + 1), frac, circular)
+                    };
+                    out.push(clean(v));
                 }
             }
         }
@@ -564,13 +643,6 @@ fn shaped(f: &Field, part: u8, west: f64, east: f64, columns: usize, values: Vec
     }
 }
 
-/// Whether the grids are the sizes the field says (a damaged reader result
-/// must not index out of range here).
-fn consistent(f: &Field) -> bool {
-    let per = comps(f) * f.rows as usize * f.columns as usize;
-    f.grids.len() == f.valid_ms.len() && f.grids.iter().all(|g| g.len() == per)
-}
-
 fn single(f: &Field) -> Result<Vec<PubField>, String> {
     if !consistent(f) {
         return Err("has grids that do not match its size".into());
@@ -585,26 +657,27 @@ fn single(f: &Field) -> Result<Vec<PubField>, String> {
     let step = lon_step(f).unwrap_or(0.0);
     let tol = 0.01 * step + 1e-6;
     let global = step > 0.0 && (f.lon_east - f.lon_west) + step >= 360.0 - tol;
-    if !global {
-        let v = assemble(f, None, None, 0..n);
-        return Ok(vec![shaped(f, 0, f.lon_west, f.lon_east, n, v)]);
+    let circular = f.quantity == FieldQuantity::WaveDirFrom;
+    if global {
+        // One closed part from -180 to 180: the column at 180 is the one
+        // at -180 again.
+        let count = (360.0 / step).round() as usize;
+        let xs: Vec<f64> = (0..=count).map(|j| -180.0 + j as f64 * step).collect();
+        let ring = Ring {
+            pieces: vec![f],
+            wrap: true,
+        };
+        let v = resample(&ring, f.lon_west, step, &xs, circular);
+        return Ok(vec![shaped(f, 0, -180.0, 180.0, xs.len(), v)]);
     }
-    if (f.lon_west + 180.0).abs() < 1e-6 {
-        // From -180: repeat the first column at 180.
-        let first = seam(f, 0, f, 0, 0.0);
-        let v = assemble(f, None, Some(&first), 0..n);
-        return Ok(vec![shaped(f, 0, -180.0, 180.0, n + 1, v)]);
-    }
-    // A world grid that does not start on the seam: 180 lies between its
-    // last and first columns.
-    let t = (180.0 - f.lon_east) / step;
-    let at180 = seam(f, n - 1, f, 0, t);
-    let east = assemble(f, None, Some(&at180), 0..n);
-    let west_cols = assemble(f, Some(&at180), None, 0..1);
-    Ok(vec![
-        shaped(f, 0, f.lon_west, 180.0, n + 1, east),
-        shaped(f, 1, -180.0, f.lon_west, 2, west_cols),
-    ])
+    // Rows flipped, columns as they are.
+    let ring = Ring {
+        pieces: vec![f],
+        wrap: false,
+    };
+    let xs: Vec<f64> = (0..n).map(|j| f.lon_west + j as f64 * step).collect();
+    let v = resample(&ring, f.lon_west, step.max(1e-9), &xs, circular);
+    Ok(vec![shaped(f, 0, f.lon_west, f.lon_east, n, v)])
 }
 
 fn pair(a: &Field, b: &Field) -> Result<Vec<PubField>, String> {
@@ -614,34 +687,42 @@ fn pair(a: &Field, b: &Field) -> Result<Vec<PubField>, String> {
     if a.rows < 2 {
         return Err("has only one row".into());
     }
-    let gap = b.lon_west + 360.0 - a.lon_east;
-    let (na, nb) = (a.columns as usize, b.columns as usize);
-    let t = ((180.0 - a.lon_east) / gap).clamp(0.0, 1.0);
-    let at180 = seam(a, na - 1, b, 0, t);
-    let need_right = a.lon_east < 180.0 - 1e-9;
-    let need_left = b.lon_west > -180.0 + 1e-9;
-    let pa = assemble(a, None, need_right.then_some(&at180[..]), 0..na);
-    let pb = assemble(b, need_left.then_some(&at180[..]), None, 0..nb);
-    let ca = na + usize::from(need_right);
-    let cb = nb + usize::from(need_left);
-    Ok(vec![
-        shaped(
-            a,
-            0,
-            a.lon_west,
-            if need_right { 180.0 } else { a.lon_east },
-            ca,
-            pa,
-        ),
-        shaped(
-            b,
-            1,
-            if need_left { -180.0 } else { b.lon_west },
-            b.lon_east,
-            cb,
-            pb,
-        ),
-    ])
+    let step = lon_step(a)
+        .or_else(|| lon_step(b))
+        .ok_or_else(|| "has only one column".to_string())?;
+    let circular = a.quantity == FieldQuantity::WaveDirFrom;
+    let ring = Ring {
+        pieces: vec![a, b],
+        wrap: false,
+    };
+    // Columns on the lattice that has a column at 180: going west from 180
+    // for part 0, east from 180 (that is -180) for part 1.
+    let limit = ring.columns() + 2;
+    let mut west: Vec<f64> = (0..limit)
+        .map(|j| 180.0 - j as f64 * step)
+        .take_while(|x| *x >= a.lon_west - 1e-6)
+        .collect();
+    west.reverse();
+    let east: Vec<f64> = (0..limit)
+        .map(|j| 180.0 + j as f64 * step)
+        .take_while(|x| *x <= b.lon_east + 360.0 + 1e-6)
+        .collect();
+    let mut parts = Vec::new();
+    if west.len() >= 2 {
+        let v = resample(&ring, a.lon_west, step, &west, circular);
+        parts.push(shaped(a, 0, west[0], 180.0, west.len(), v));
+    }
+    if east.len() >= 2 {
+        let v = resample(&ring, a.lon_west, step, &east, circular);
+        let last = east[east.len() - 1] - 360.0;
+        // When the west part is missing, this one stands alone as part 0.
+        let part = if parts.is_empty() { 0 } else { 1 };
+        parts.push(shaped(b, part, -180.0, last, east.len(), v));
+    }
+    if parts.is_empty() {
+        return Err("has too few columns on either side of 180°".to_string());
+    }
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -875,9 +956,10 @@ mod tests {
     }
 
     #[test]
-    fn a_split_with_the_seam_between_columns_is_interpolated() {
-        // Columns at 170.5 ... 179.5 and -179.5 ... -170.5, one degree
-        // apart: 180 is half way between 179.5 and -179.5.
+    fn a_split_with_the_seam_between_columns_is_resampled_on_an_even_lattice() {
+        // Columns at 178.5, 179.5 and -179.5, -178.5, one degree apart: 180
+        // is half way between 179.5 and -179.5, so the columns are moved to
+        // ..., 179, 180 and -180, -179 (blended from their neighbours).
         let east = gfield(
             FieldQuantity::PressureMsl,
             (178.5, 179.5),
@@ -894,17 +976,66 @@ mod tests {
         );
         let (out, _) = from_grib(&[east, west]);
         assert_eq!(out.len(), 2);
-        // 180 is half way between 20 and 40: 30; and between 2 and 3: 2.5.
+        // South row 10 20 | 40 50, north row 1 2 | 3 4, as a ring.
         assert_eq!(
             (out[0].west, out[0].east, out[0].columns),
-            (178.5, 180.0, 3)
+            (179.0, 180.0, 2)
         );
-        assert_eq!(out[0].values, [1.0, 2.0, 2.5, 10.0, 20.0, 30.0]);
+        assert_eq!(out[0].values, [1.5, 2.5, 15.0, 30.0]);
         assert_eq!(
             (out[1].west, out[1].east, out[1].columns),
-            (-180.0, -178.5, 3)
+            (-180.0, -179.0, 2)
         );
-        assert_eq!(out[1].values, [2.5, 3.0, 4.0, 30.0, 40.0, 50.0]);
+        assert_eq!(out[1].values, [2.5, 3.5, 30.0, 45.0]);
+    }
+
+    #[test]
+    fn every_output_has_the_even_spacing_the_store_assumes() {
+        // (east - west) / (columns - 1) is the source step, for each way a
+        // field can meet 180°: plain, split on a column, split between two,
+        // a world grid from -180 and one offset from it.
+        let rain = |w: f64, e: f64, cols: u32| {
+            gfield(
+                FieldQuantity::Rain,
+                (w, e),
+                cols,
+                2,
+                vec![(0..2 * cols).map(|i| i as f32).collect()],
+            )
+        };
+        let cases: Vec<(Vec<Field>, f64)> = vec![
+            (vec![rain(10.0, 14.0, 5)], 1.0),
+            (vec![rain(170.0, 175.0, 2), rain(-180.0, -170.0, 3)], 5.0),
+            (vec![rain(177.5, 179.5, 3), rain(-179.5, -177.5, 3)], 1.0),
+            (vec![rain(-180.0, 90.0, 4)], 90.0),
+            (vec![rain(-135.0, 135.0, 4)], 90.0),
+            (vec![rain(-179.875, 179.875, 1440)], 0.25),
+        ];
+        for (fields, step) in cases {
+            let (out, skipped) = from_grib(&fields);
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert!(!out.is_empty());
+            for p in &out {
+                let got = (p.east - p.west) / f64::from(p.columns - 1);
+                assert!((got - step).abs() < 1e-9, "step {got}, want {step}: {p:?}");
+                assert!(p.west >= -180.0 && p.east <= 180.0 && p.west < p.east);
+            }
+            let reaches = out.iter().any(|p| p.east == 180.0);
+            let crossing = fields.len() > 1 || fields[0].lon_east - fields[0].lon_west >= 270.0;
+            assert_eq!(reaches, crossing, "part 0 ends at 180 when it crosses");
+        }
+    }
+
+    #[test]
+    fn a_second_grid_of_one_kind_is_named_and_left_out() {
+        let a = gfield(FieldQuantity::Rain, (0.0, 1.0), 2, 2, vec![vec![1.0; 4]]);
+        let b = gfield(FieldQuantity::Rain, (50.0, 52.0), 3, 2, vec![vec![2.0; 6]]);
+        let (out, skipped) = from_grib(&[a, b]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].values, [1.0; 4], "the first one is kept");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].what, "Rain");
+        assert!(skipped[0].reason.contains("second grid"), "{skipped:?}");
     }
 
     #[test]
@@ -927,8 +1058,8 @@ mod tests {
     }
 
     #[test]
-    fn a_world_grid_offset_from_the_seam_is_split_in_two_parts() {
-        // Columns at -135, -45, 45, 135: 180 is half way between 135 and -135.
+    fn a_world_grid_offset_from_the_seam_is_one_closed_part() {
+        // Columns at -135, -45, 45, 135: moved to -180, -90, 0, 90, 180.
         let g = gfield(
             FieldQuantity::PressureMsl,
             (-135.0, 135.0),
@@ -938,17 +1069,17 @@ mod tests {
         );
         let (out, skipped) = from_grib(&[g]);
         assert!(skipped.is_empty());
-        assert_eq!(out.len(), 2);
-        // Seam value: half way between 30 and 0 is 15 (north: 130 and 100).
-        assert_eq!((out[0].part, out[0].west, out[0].east), (0, -135.0, 180.0));
+        assert_eq!(out.len(), 1);
+        let p = &out[0];
+        assert_eq!((p.part, p.west, p.east, p.columns), (0, -180.0, 180.0, 5));
+        // North row first. Each is half way between two source columns; the
+        // ends join 135 and -135 across the seam.
         assert_eq!(
-            out[0].values,
+            p.values,
             [
-                100.0, 110.0, 120.0, 130.0, 115.0, 0.0, 10.0, 20.0, 30.0, 15.0
+                115.0, 105.0, 115.0, 125.0, 115.0, 15.0, 5.0, 15.0, 25.0, 15.0
             ]
         );
-        assert_eq!((out[1].part, out[1].west, out[1].east), (1, -180.0, -135.0));
-        assert_eq!(out[1].values, [115.0, 100.0, 15.0, 0.0]);
     }
 
     #[test]
@@ -968,8 +1099,10 @@ mod tests {
             vec![vec![10.0; 4]],
         );
         let (out, _) = from_grib(&[east, west]);
-        // Half way between 350 and 10 is 0 (360), not 180.
-        let seam = out[0].values[2];
+        // Half way between 350 and 10 is 0 (360), not 180. Part 0 has two
+        // columns, 179 and 180; the north row comes first.
+        assert_eq!(out[0].columns, 2);
+        let seam = out[0].values[1];
         assert!(seam.abs() < 1e-3 || (seam - 360.0).abs() < 1e-3, "{seam}");
     }
 
