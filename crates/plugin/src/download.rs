@@ -47,7 +47,7 @@ const HEAD_BYTES: u32 = 2048;
 /// The model the panel offers when a community server fails.
 pub const GFS_MODEL: &str = "gfs";
 
-fn catalogue() -> &'static Catalogue {
+pub fn catalogue() -> &'static Catalogue {
     static CAT: OnceLock<Catalogue> = OnceLock::new();
     CAT.get_or_init(Catalogue::builtin)
 }
@@ -438,6 +438,38 @@ pub fn simple_failure(reason: impl Into<String>) -> DownloadResult {
 
 // ---------------------------------------------------------------- the download
 
+/// The request a set of choices makes. The job and the panel both use it, so
+/// they size the same download.
+pub fn make_request(
+    model: &Model,
+    area: GeoBox,
+    days: u32,
+    step_h: u32,
+    params: ParamSet,
+) -> Request {
+    Request {
+        model: model.id.clone(),
+        area,
+        hours: days.saturating_mul(24),
+        step_h,
+        params,
+    }
+}
+
+/// The size in MB to ask the person about before the job starts: `Some` when
+/// the job would answer `needs-confirm`. A request the job refuses (the
+/// planner, or too big to keep) is `None`: the job gives the reason.
+pub fn ask_size_mb(req: &Request, ask_above_mb: f64, wall_ms: i64) -> Option<f64> {
+    let cat = catalogue();
+    let probe = RunInfo {
+        run_ms: wall_ms,
+        max_hours: None,
+    };
+    plan(req, cat, probe, None).ok()?;
+    let bytes = estimate_bytes(req, cat);
+    (bytes <= MAX_FILE_BYTES && bytes as f64 > ask_above_mb * MB).then(|| bytes as f64 / MB)
+}
+
 /// What is being downloaded, worked out once.
 struct Task<'a> {
     model: &'a Model,
@@ -548,13 +580,7 @@ fn run<S: Store, F: FieldSink>(
     let Some(area) = args.area else {
         return simple_failure("No area");
     };
-    let req = Request {
-        model: model.id.clone(),
-        area,
-        hours: args.days.saturating_mul(24),
-        step_h: args.step_h,
-        params: args.params,
-    };
+    let req = make_request(model, area, args.days, args.step_h, args.params);
     let per_step = match model.server {
         Server::Nomads => {
             (1 + usize::from(req.params.waves)) * if area.crosses_180() { 2 } else { 1 }
@@ -624,7 +650,7 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
         ReplyError::NotGrib { title: None } => format!("{who}: not a GRIB file"),
         ReplyError::ServerSaid(t) if !t.is_empty() => format!("{who}: {t}"),
         ReplyError::ServerSaid(_) => format!("{who}: request refused"),
-        ReplyError::Refused(_) => format!("{who}: too many requests"),
+        ReplyError::Refused(_) => format!("{who}: too many requests. Try later."),
         ReplyError::Http(404) => format!("{who}: not posted yet"),
         ReplyError::Http(c) => format!("{who}: HTTP {c}"),
         ReplyError::BadModelsReply(_) => format!("{who}: model list unreadable"),
@@ -1537,6 +1563,49 @@ mod tests {
         assert_ne!(r.status, Status::NeedsConfirm);
     }
 
+    #[test]
+    fn the_panel_asks_exactly_when_the_job_does() {
+        let cat = catalogue();
+        let big = GeoBox {
+            south: 15.0,
+            north: 65.0,
+            west: -70.0,
+            east: -20.0,
+        };
+        let small = GeoBox {
+            south: 44.0,
+            north: 46.0,
+            west: -6.0,
+            east: -4.0,
+        };
+        let cases = [
+            ("ecmwf0p25", big, 5),
+            ("ecmwf0p25", small, 1),
+            ("gfs", big, 5),
+            ("gfs", small, 3),
+        ];
+        for (model, area, days) in cases {
+            let rig = Rig::new();
+            let mut a = bosun_args();
+            a.model = model.to_string();
+            a.area = Some(area);
+            a.days = days;
+            let req = make_request(cat.get(model).unwrap(), area, days, 3, a.params);
+            let ask = ask_size_mb(&req, 10.0, 0);
+            let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(
+                ask.is_some(),
+                r.status == Status::NeedsConfirm,
+                "{model} {days} d: ask {ask:?}, job {:?}",
+                r.status
+            );
+            if let Some(mb_asked) = ask {
+                assert_eq!(Some(mb((mb_asked * MB) as u64)), r.size_mb);
+            }
+        }
+    }
+
     /// Run A fully, so there is a forecast on the chart.
     fn with_old_forecast(rig: &Rig) -> String {
         let mut old = args("gfs");
@@ -1922,7 +1991,7 @@ mod tests {
             (Reply::Ok(503, b"busy".to_vec()), "grib.bosun.io: HTTP 503"),
             (
                 Reply::Ok(429, Vec::new()),
-                "grib.bosun.io: too many requests",
+                "grib.bosun.io: too many requests. Try later.",
             ),
         ] {
             let rig = Rig::new();
@@ -2004,7 +2073,7 @@ mod tests {
             } else {
                 "grib.bosun.io"
             };
-            assert_eq!(reason(&r), format!("{who}: too many requests"));
+            assert_eq!(reason(&r), format!("{who}: too many requests. Try later."));
             assert_eq!(r.offer_gfs, model != "gfs");
             assert_eq!(
                 r.source.as_deref(),

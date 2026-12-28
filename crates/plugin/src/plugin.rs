@@ -8,6 +8,7 @@ use crate::area;
 use crate::datasets::{self, OpenCtx, OpenResult, PickedSource};
 use crate::download::{self, Deps, DownloadCtx, GapPacer, NoticeLevel};
 use crate::offers::{self, PANEL};
+use crate::panel::{self, Effect, Inputs, PanelState, SavedView};
 use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
 use crate::settings::Settings;
 use crate::store::{Store, StoreError};
@@ -157,6 +158,10 @@ struct State {
     /// When the last NOAA request started (on `Mono`): a job that follows a
     /// stop keeps the gap.
     last_nomads_ms: Option<u64>,
+    /// What the panel shows and what the person chose in it.
+    panel: PanelState,
+    /// When the progress bar was last sent (on `Mono`), at most ten a second.
+    last_bar_ms: Option<u64>,
 }
 
 thread_local! {
@@ -198,23 +203,34 @@ fn publish_saved() {
 
 /// Puts a little more of what is waiting on the chart. Called from every
 /// call the plugin gets; does nothing when nothing waits.
-fn drain() {
+/// True if something went on the chart (the panel's "on chart" may change).
+fn drain() -> bool {
     STATE.with(|s| {
         let Ok(mut st) = s.try_borrow_mut() else {
-            return;
+            return false;
         };
         let p = &mut st.publisher;
         if p.remaining() == 0 {
-            return;
+            return false;
         }
         let report = p.step(&HostStore, &mut HostSink, &Mono, publish::CALL_BUDGET_MS);
         warn_bad(&report);
-    });
+        !report.published.is_empty()
+    })
+}
+
+/// Drains the backlog; the panel follows if the chart changed.
+fn drain_and_show() {
+    if drain() {
+        refresh_saved();
+        show_panel();
+    }
 }
 
 /// The store dropped one of our fields to make room (or it was removed):
 /// forget that it is on the chart.
-fn field_dropped(id: &str) {
+/// True if a forecast went off the chart.
+fn field_dropped(id: &str) -> bool {
     STATE.with(|s| {
         if let Ok(mut st) = s.try_borrow_mut()
             && let Some(dataset) = st.publisher.dropped(id)
@@ -222,8 +238,10 @@ fn field_dropped(id: &str) {
             warn(format!(
                 "The forecast {dataset} was taken off the chart to make room."
             ));
+            return true;
         }
-    });
+        false
+    })
 }
 
 fn open_file(job: u64) -> Result<Value, String> {
@@ -245,9 +263,7 @@ fn open_file(job: u64) -> Result<Value, String> {
         on_chart: &on_chart,
         wall_ms: wall_ms(),
     };
-    let progress = |t: &str| {
-        let _ = jobs::progress(job, None, t);
-    };
+    let progress = |t: &str| report_progress(job, None, t);
     let result = datasets::open_file(
         &HostStore,
         &mut HostSink,
@@ -312,7 +328,7 @@ impl download::Job for HostJob {
         jobs::is_cancelled(self.0)
     }
     fn progress(&self, fraction: Option<f32>, text: &str) {
-        let _ = jobs::progress(self.0, fraction, text);
+        report_progress(self.0, fraction, text);
     }
     fn notify(&self, level: NoticeLevel, title: &str, text: &str) {
         // One a minute: a refusal is only logged.
@@ -343,6 +359,109 @@ fn route_box() -> Result<sources::Area, String> {
         .map(|p| (p.lat_deg, p.lon_deg))
         .collect();
     area::route_area(&points, area::ROUTE_MARGIN_DEG).ok_or_else(|| "No active route".to_string())
+}
+
+/// The panel's view of the active route: its box, or none.
+fn refresh_route() {
+    let r = route_box().ok();
+    STATE.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.panel.set_route(r);
+        }
+    });
+}
+
+/// What is saved, read again (after a job, a drop, a start).
+fn refresh_saved() {
+    let keep_mb = Settings::parse(&settings::get()).keep_mb;
+    let listing = match datasets::list_datasets(&HostStore) {
+        Ok(l) => l,
+        Err(e) => return warn(format!("Cannot list the saved forecasts: {e}")),
+    };
+    STATE.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            let shown = st.publisher.shown_datasets();
+            st.panel
+                .set_saved(SavedView::from_listing(&listing, &shown, keep_mb));
+        }
+    });
+}
+
+/// Sets the panel from the state.
+fn show_panel() {
+    let settings = Settings::parse(&settings::get());
+    let tree = STATE.with(|s| {
+        let st = s.borrow();
+        panel::render(&st.panel, &Inputs::new(&settings, wall_ms())).flatten()
+    });
+    if let Err(e) = ui::set_panel(PANEL, &tree) {
+        warn(format!("Cannot set the panel: {e:?}"));
+    }
+}
+
+/// A job says how far it is: to the engine, and to the bar in the panel (at
+/// most ten a second).
+fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
+    let _ = jobs::progress(job, fraction, text);
+    let node = STATE.with(|s| {
+        let Ok(mut st) = s.try_borrow_mut() else {
+            return None;
+        };
+        if !st.panel.set_progress(job, fraction, text) {
+            return None;
+        }
+        let now = Mono.now_ms();
+        if st.last_bar_ms.is_some_and(|t| now.saturating_sub(t) < 100) {
+            return None;
+        }
+        st.last_bar_ms = Some(now);
+        panel::progress_node(&st.panel)
+    });
+    if let Some(n) = node
+        && let Err(e) = ui::update_node(PANEL, &n.flatten())
+    {
+        warn(format!("Cannot update the progress bar: {e:?}"));
+    }
+}
+
+/// A job ended: what it said goes to the panel.
+fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
+    let text = match result {
+        Ok(Value::Text(t)) => Ok(t.as_str()),
+        Ok(_) => Ok(""),
+        Err(e) => Err(e.as_str()),
+    };
+    STATE.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.panel
+                .job_ended(job, name, text, crate::download::catalogue());
+        }
+    });
+    refresh_saved();
+    refresh_route();
+    show_panel();
+}
+
+/// A press in the panel.
+fn panel_press(node: &str, action: UiAction) {
+    refresh_route();
+    let settings = Settings::parse(&settings::get());
+    let effect = STATE.with(|s| {
+        s.borrow_mut()
+            .panel
+            .handle(node, action, &Inputs::new(&settings, wall_ms()))
+    });
+    if let Effect::Start { name, args } = effect {
+        match jobs::start(name, &args) {
+            Ok(job) => STATE.with(|s| s.borrow_mut().panel.started(job, name, args)),
+            Err(e) => {
+                warn(format!("Cannot start {name}: {e:?}"));
+                let busy = matches!(e, HostError::Busy);
+                STATE.with(|s| s.borrow_mut().panel.start_failed(busy));
+            }
+        }
+    }
+    show_panel();
 }
 
 fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
@@ -404,20 +523,23 @@ struct Weather;
 
 impl Guest for Weather {
     fn init(_ctx: InitContext) -> Result<Offers, String> {
-        // Best effort: a refusal is only logged.
-        if let Err(e) = ui::set_panel(PANEL, &offers::placeholder_panel()) {
-            warn(format!("Cannot set the panel: {e:?}"));
-        }
         publish_saved();
+        // Best effort: a refusal is only logged.
+        refresh_saved();
+        refresh_route();
+        show_panel();
         Ok(offers::offers())
     }
 
     fn on_event(_e: Event) {
-        drain();
+        drain_and_show();
     }
 
-    fn on_ui(_panel: String, _node: String, _action: UiAction) {
+    fn on_ui(panel: String, node: String, action: UiAction) {
         drain();
+        if panel == PANEL {
+            panel_press(&node, action);
+        }
     }
 
     fn run_command(name: String, _args: Vec<Arg>) -> Result<Value, String> {
@@ -425,12 +547,14 @@ impl Guest for Weather {
     }
 
     fn run_job(job: u64, name: String, args: Vec<Arg>) -> Result<Value, String> {
-        match name.as_str() {
+        let result = match name.as_str() {
             offers::JOB_OPEN_FILE => open_file(job),
             offers::JOB_DELETE_DATASET => delete_dataset(&args),
             offers::JOB_DOWNLOAD => download_job(job, &args),
-            other => Err(format!("unknown job {other}")),
-        }
+            other => return Err(format!("unknown job {other}")),
+        };
+        job_ended(job, &name, &result);
+        result
     }
 }
 
@@ -439,10 +563,12 @@ impl TimeGuest for Weather {
     // was removed) is forgotten; a replace needs nothing. Either way the
     // call is a chance to put more of the backlog on the chart.
     fn on_time_event(e: TimeEvent) {
-        if let TimeEvent::FieldDropped(id) = &e {
-            field_dropped(id);
+        let dropped = matches!(&e, TimeEvent::FieldDropped(id) if field_dropped(id));
+        let drained = drain();
+        if dropped || drained {
+            refresh_saved();
+            show_panel();
         }
-        drain();
     }
 }
 

@@ -14,9 +14,6 @@ pub const JOB_OPEN_FILE: &str = "open-file";
 /// Delete a stored forecast (works on the plugin's own data).
 pub const JOB_DELETE_DATASET: &str = "delete-dataset";
 
-/// Text of the placeholder panel, until the real one (task C1b).
-pub const PANEL_PLACEHOLDER: &str = "Weather panel coming soon.";
-
 fn job(name: &str, title: &str, effect: EffectClass) -> CommandInfo {
     CommandInfo {
         name: name.to_string(),
@@ -48,17 +45,4 @@ pub fn offers() -> Offers {
         // Told when another plugin or the user drops or replaces a field.
         wants: vec![EventKind::FieldsChanged],
     }
-}
-
-/// The panel until task C1b: one line of text.
-pub fn placeholder_panel() -> UiTree {
-    Node::new(
-        "root",
-        UiKind::Text(UiText {
-            text: PANEL_PLACEHOLDER.to_string(),
-            style: TextStyle::Body,
-        }),
-        vec![],
-    )
-    .flatten()
 }

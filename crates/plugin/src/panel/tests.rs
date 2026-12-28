@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The panel's words and flows, natively: the wording table of the approved
+//! design, the presses and the ids.
+
+use super::*;
+use crate::datasets::{DatasetIndex, Listing};
+use std::collections::HashSet;
+
+const NOW: i64 = 1_800_000_000_000; // a Thursday, UTC
+const HOUR: i64 = 3_600_000;
+
+fn inp() -> Inputs<'static> {
+    Inputs {
+        cat: download::catalogue(),
+        ask_above_mb: 10.0,
+        now_ms: NOW,
+    }
+}
+
+fn find<'a>(n: &'a Node, id: &str) -> Option<&'a Node> {
+    if n.id == id {
+        return Some(n);
+    }
+    n.children.iter().find_map(|c| find(c, id))
+}
+
+fn all<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    out.push(n);
+    for c in &n.children {
+        all(c, out);
+    }
+}
+
+fn nodes(n: &Node) -> Vec<&Node> {
+    let mut v = Vec::new();
+    all(n, &mut v);
+    v
+}
+
+/// Every piece of text on the tree: labels, texts, statuses, buttons,
+/// options and section titles.
+fn words(n: &Node) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes(n) {
+        match &n.kind {
+            UiKind::Text(t) => out.push(t.text.clone()),
+            UiKind::Status(s) => out.push(s.text.clone()),
+            UiKind::Button(b) => out.push(b.label.clone()),
+            UiKind::Toggle(t) => out.push(t.label.clone()),
+            UiKind::Choice(c) => {
+                out.push(c.label.clone());
+                out.extend(c.options.iter().cloned());
+            }
+            UiKind::Number(x) => out.push(x.label.clone()),
+            UiKind::Area(a) => out.push(a.label.clone()),
+            UiKind::Section(t) => out.push(t.clone()),
+            UiKind::Progress(p) => out.push(p.text.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn text_of(n: &Node, id: &str) -> String {
+    match &find(n, id).unwrap_or_else(|| panic!("no node {id}")).kind {
+        UiKind::Text(t) => t.text.clone(),
+        UiKind::Status(s) => s.text.clone(),
+        UiKind::Button(b) => b.label.clone(),
+        UiKind::Toggle(t) => t.label.clone(),
+        UiKind::Number(x) => x.label.clone(),
+        UiKind::Area(a) => a.label.clone(),
+        UiKind::Choice(c) => c.options[c.selected as usize].clone(),
+        UiKind::Section(t) => t.clone(),
+        other => panic!("{id} has no text: {:?}", std::mem::discriminant(other)),
+    }
+}
+
+fn has(n: &Node, id: &str) -> bool {
+    find(n, id).is_some()
+}
+
+fn tree(st: &PanelState) -> Node {
+    render(st, &inp())
+}
+
+fn drawn(st: &mut PanelState, s: f64, n: f64, w: f64, e: f64) {
+    let b = GeoBox {
+        south_deg: s,
+        west_deg: w,
+        north_deg: n,
+        east_deg: e,
+    };
+    st.handle(ids::AREA, UiAction::SetArea(b), &inp());
+}
+
+fn region(s: f64, n: f64, w: f64, e: f64) -> Region {
+    Region {
+        south: s,
+        north: n,
+        west: w,
+        east: e,
+    }
+}
+
+fn arg<'a>(args: &'a [Arg], name: &str) -> Option<&'a Value> {
+    args.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+fn start(e: Effect) -> (&'static str, Vec<Arg>) {
+    match e {
+        Effect::Start { name, args } => (name, args),
+        Effect::None => panic!("no job was started"),
+    }
+}
+
+fn index(id: &str, name: &str, model: Option<&str>, run_ms: i64, saved_ms: i64) -> DatasetIndex {
+    DatasetIndex {
+        version: 1,
+        id: id.to_string(),
+        name: name.to_string(),
+        source: String::new(),
+        model: model.map(str::to_string),
+        run_ms,
+        area: None,
+        size_bytes: 0,
+        hash: String::new(),
+        saved_ms,
+        skipped: Vec::new(),
+        not_shown: Vec::new(),
+        fields: Vec::new(),
+    }
+}
+
+fn saved(idx: DatasetIndex, bytes: u64) -> Saved {
+    Saved { index: idx, bytes }
+}
+
+fn gfs_saved() -> Saved {
+    // Run 06Z, saved 3 h ago, 8.4 MB.
+    let run = (NOW / (24 * HOUR)) * 24 * HOUR + 6 * HOUR;
+    saved(
+        index(
+            "gfs-2026122106-aaaaaaaa",
+            "GFS 0.25° (NOAA)",
+            Some("gfs"),
+            run,
+            NOW - 3 * HOUR,
+        ),
+        8_400_000,
+    )
+}
+
+fn ecmwf_saved(mb: u64) -> Saved {
+    let run = (NOW / (24 * HOUR)) * 24 * HOUR - 3 * 24 * HOUR;
+    saved(
+        index(
+            "ecmwf0p25-2026121800-bbbbbbbb",
+            "ECMWF IFS 0.25°",
+            Some("ecmwf0p25"),
+            run,
+            NOW - 72 * HOUR,
+        ),
+        mb * 1_000_000,
+    )
+}
+
+fn view(rows: Vec<Saved>, on_chart: &[&str], keep_mb: f64) -> SavedView {
+    let l = Listing {
+        datasets: rows,
+        ..Listing::default()
+    };
+    let on: BTreeSet<String> = on_chart.iter().map(|s| s.to_string()).collect();
+    SavedView::from_listing(&l, &on, keep_mb)
+}
+
+fn json(j: serde_json::Value) -> String {
+    j.to_string()
+}
+
+fn ended(st: &mut PanelState, name: &str, j: serde_json::Value) {
+    st.job_ended(1, name, Ok(&json(j)), download::catalogue());
+}
+
+// ---------------------------------------------------------------- the wording table
+
+#[test]
+fn headings_and_defaults_use_the_table_words() {
+    let st = PanelState::default();
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::GET), "Get forecast");
+    assert_eq!(text_of(&t, ids::SAVED), "Saved");
+    assert_eq!(text_of(&t, ids::AREA), "Area");
+    assert_eq!(text_of(&t, ids::MODEL), "GFS 0.25° (NOAA)");
+    assert_eq!(text_of(&t, ids::MODEL_NOTE), "0.25° · 16 days · NOAA");
+    assert_eq!(text_of(&t, ids::LENGTH), "Length: 3 days");
+    assert_eq!(text_of(&t, ids::MORE), "More");
+    assert_eq!(text_of(&t, ids::DOWNLOAD), "Download");
+    assert_eq!(text_of(&t, ids::OPEN_FILE), "Open file…");
+    // No area: no size yet, and the area widget says "Not set" itself.
+    assert!(!has(&t, ids::SIZE));
+    match &find(&t, ids::AREA).unwrap().kind {
+        UiKind::Area(a) => assert!(a.at.is_none()),
+        _ => panic!("an area widget"),
+    }
+}
+
+#[test]
+fn one_day_is_singular() {
+    let mut st = PanelState::default();
+    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
+    assert_eq!(text_of(&tree(&st), ids::LENGTH), "Length: 1 day");
+}
+
+#[test]
+fn size_and_privacy_lines() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let t = tree(&st);
+    let size = text_of(&t, ids::SIZE);
+    assert!(
+        size.starts_with("About ") && size.ends_with(" MB"),
+        "{size}"
+    );
+    assert_eq!(text_of(&t, ids::PRIVACY), "NOAA sees the area");
+    // A community server's model names its server.
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::PRIVACY), "grib.bosun.io sees the area");
+    assert_eq!(
+        text_of(&t, ids::MODEL_NOTE),
+        "0.25° · 15 days · ECMWF IFS, CC BY 4.0 · community server"
+    );
+}
+
+#[test]
+fn more_opens_step_and_parameters_for_noaa_only() {
+    let mut st = PanelState::default();
+    let t = tree(&st);
+    for id in [ids::STEP, ids::GUST, ids::PRESSURE, ids::WAVES, ids::RAIN] {
+        assert!(!has(&t, id), "{id} is closed");
+    }
+    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::STEP), "Every 3 h");
+    assert_eq!(text_of(&t, ids::GUST), "Gusts");
+    assert_eq!(text_of(&t, ids::PRESSURE), "Pressure");
+    assert_eq!(text_of(&t, ids::WAVES), "Waves");
+    assert_eq!(text_of(&t, ids::RAIN), "Rain");
+    // Bosun sends its whole set: no More at all.
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    let t = tree(&st);
+    for id in [ids::MORE, ids::STEP, ids::GUST, ids::RAIN] {
+        assert!(!has(&t, id), "{id} is NOAA only");
+    }
+}
+
+#[test]
+fn models_wind_first_then_currents_and_gfs_is_chosen() {
+    let st = PanelState::default();
+    let t = tree(&st);
+    let UiKind::Choice(c) = &find(&t, ids::MODEL).unwrap().kind else {
+        panic!("a choice");
+    };
+    let cat = download::catalogue();
+    let models = ordered_models(cat);
+    assert_eq!(c.options.len(), cat.models().len());
+    let first_current = models
+        .iter()
+        .position(|m| m.group == Group::Currents)
+        .unwrap();
+    assert!(
+        models[..first_current]
+            .iter()
+            .all(|m| m.group == Group::Wind)
+    );
+    assert!(
+        models[first_current..]
+            .iter()
+            .all(|m| m.group == Group::Currents)
+    );
+    assert_eq!(models[c.selected as usize].id, "gfs");
+    assert_eq!(c.options[c.selected as usize], "GFS 0.25° (NOAA)");
+}
+
+#[test]
+fn the_ask_says_the_size_and_offers_download_or_cancel() {
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None), "nothing starts before the yes");
+    let t = tree(&st);
+    let ask = text_of(&t, ids::ASK);
+    assert!(ask.ends_with(" MB. Download?"), "{ask}");
+    assert!(!ask.contains("About"), "{ask}");
+    assert_eq!(text_of(&t, ids::ASK_YES), "Download");
+    assert_eq!(text_of(&t, ids::ASK_NO), "Cancel");
+    assert!(
+        !has(&t, ids::ACTIONS),
+        "the ask takes the place of the buttons"
+    );
+}
+
+#[test]
+fn progress_and_cancel_are_the_engines_progress_node() {
+    let mut st = PanelState::default();
+    st.started(7, "download", Vec::new());
+    assert!(st.set_progress(7, Some(0.3), "12 of 41 steps"));
+    assert!(!st.set_progress(8, Some(0.9), "other job"));
+    let t = tree(&st);
+    let UiKind::Progress(p) = &find(&t, ids::PROGRESS).unwrap().kind else {
+        panic!("progress");
+    };
+    assert_eq!(p.job, Some(7));
+    assert_eq!(p.text, "12 of 41 steps");
+    assert_eq!(p.fraction, Some(0.3));
+    // Nothing else can be started meanwhile.
+    assert!(!has(&t, ids::ACTIONS) && !has(&t, ids::ASK));
+    drawn(&mut st, 40.0, 41.0, 1.0, 2.0);
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+}
+
+#[test]
+fn done_stopped_and_up_to_date() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
+            "on_chart":[{"label":"Wind"}]}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Forecast ready: GFS 06Z");
+
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"up-to-date"}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Up to date");
+
+    st.started(
+        2,
+        "download",
+        vec![("model".into(), Value::Text("gfs".into()))],
+    );
+    st.job_ended(
+        2,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":12,"of":41,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Stopped. 12 of 41 steps kept.");
+    assert_eq!(text_of(&t, ids::RESUME), "Resume");
+}
+
+#[test]
+fn stopped_with_nothing_kept_has_no_resume() {
+    let mut st = PanelState::default();
+    st.started(2, "download", vec![]);
+    st.job_ended(
+        2,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":0,"of":5,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Stopped.");
+    assert!(!has(&t, ids::RESUME));
+}
+
+#[test]
+fn failures_say_the_reason_as_given() {
+    let mut st = PanelState::default();
+    let cases = [
+        ("grib.bosun.io: requested area is too large", true),
+        ("No answer from grib.bosun.io", true),
+        ("NOAA: too many requests. Try later.", false),
+        ("Storage full", false),
+    ];
+    for (reason, gfs) in cases {
+        ended(
+            &mut st,
+            "download",
+            serde_json::json!({"status":"failed","reason":reason,"offer_gfs":gfs,
+                "source":"grib.bosun.io","name":"ECMWF IFS 0.25°"}),
+        );
+        let t = tree(&st);
+        assert_eq!(text_of(&t, "msg-0"), reason);
+        assert_eq!(has(&t, ids::USE_GFS), gfs, "{reason}");
+        if gfs {
+            assert_eq!(text_of(&t, ids::USE_GFS), "Use NOAA GFS");
+        }
+        assert!(!has(&t, "msg-1"), "{reason}: one line only");
+    }
+}
+
+#[test]
+fn currents_with_no_answer_say_there_is_no_other_source() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"No answer from grib.bosun.io",
+            "offer_gfs":false,"source":"grib.bosun.io","name":"NOAA RTOFS 0.25°"}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "No answer from grib.bosun.io");
+    assert_eq!(text_of(&t, "msg-1"), "No other source");
+    assert!(!has(&t, ids::USE_GFS), "no button");
+}
+
+#[test]
+fn an_opened_file_names_what_is_shown_not_shown_and_unreadable() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened",
+            "on_chart":[{"label":"Wind"},{"label":"Pressure"},{"label":"Wave height"},
+                        {"label":"Wave period"},{"label":"Wind"}],
+            "not_shown":["air temp","humidity"],
+            "bad":[{"name":"message 14","reason":"PNG"},{"name":"message 15","reason":"damaged"}]}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Opened: wind, pressure, waves");
+    assert_eq!(text_of(&t, "msg-1"), "Not shown: air temp, humidity");
+    assert_eq!(text_of(&t, "msg-2"), "Unreadable: messages 14, 15");
+}
+
+#[test]
+fn a_file_that_is_saved_but_not_drawn_says_so() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[],
+            "not_on_chart":[{"unit":{"label":"Wind"},"reason":"x"}]}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Saved, not on chart");
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
+            "on_chart":[],"not_on_chart":[{"unit":{"label":"Wind"},"reason":"x"}]}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Saved, not on chart");
+}
+
+#[test]
+fn a_cancelled_pick_says_nothing() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"cancelled"}),
+    );
+    assert!(!has(&tree(&st), "msg-0"));
+}
+
+#[test]
+fn a_job_that_fails_outright_shows_its_text() {
+    let mut st = PanelState::default();
+    st.job_ended(
+        1,
+        "delete-dataset",
+        Err("Forecast needed"),
+        download::catalogue(),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Forecast needed");
+}
+
+#[test]
+fn saved_rows_footer_and_marks() {
+    let mut st = PanelState::default();
+    let g = gfs_saved();
+    let e = ecmwf_saved(41);
+    let id_g = g.index.id.clone();
+    st.set_saved(view(vec![e, g], &[&id_g], 200.0));
+    let t = tree(&st);
+    let row = format!("{}{id_g}", ids::DS);
+    assert_eq!(text_of(&t, &format!("{row}-title")), "GFS 0.25°");
+    assert_eq!(
+        text_of(&t, &format!("{row}-info")),
+        "06Z · 3 h ago · 8.4 MB · on chart"
+    );
+    let other = "ds-ecmwf0p25-2026121800-bbbbbbbb";
+    assert_eq!(text_of(&t, &format!("{other}-title")), "ECMWF IFS 0.25°");
+    assert_eq!(
+        text_of(&t, &format!("{other}-info")),
+        "00Z · 3 d ago · 41 MB"
+    );
+    assert_eq!(text_of(&t, ids::FOOTER), "49 of 200 MB");
+    assert_eq!(text_of(&t, &format!("del-{id_g}")), "Delete");
+    assert!(!has(&t, ids::OFFER), "under the limit: no offer");
+}
+
+#[test]
+fn over_the_limit_offers_the_oldest_one_that_is_not_shown() {
+    let mut st = PanelState::default();
+    let g = gfs_saved();
+    let id_g = g.index.id.clone();
+    st.set_saved(view(vec![g, ecmwf_saved(41)], &[&id_g], 40.0));
+    let t = tree(&st);
+    assert_eq!(
+        text_of(&t, ids::OFFER),
+        "Over 40 MB. Delete oldest (ECMWF IFS 00Z, 41 MB)?"
+    );
+    assert_eq!(text_of(&t, ids::OFFER_DELETE), "Delete");
+    let (name, args) = start(st.handle(ids::OFFER_DELETE, UiAction::Press, &inp()));
+    assert_eq!(name, "delete-dataset");
+    assert!(
+        matches!(arg(&args, "dataset"), Some(Value::Text(t)) if t == "ecmwf0p25-2026121800-bbbbbbbb")
+    );
+}
+
+#[test]
+fn delete_asks_in_place_then_starts_the_job_or_keeps() {
+    let mut st = PanelState::default();
+    let g = gfs_saved();
+    let id = g.index.id.clone();
+    st.set_saved(view(vec![g], &[], 200.0));
+    // One tap on Delete: the row asks, nothing starts.
+    let e = st.handle(&format!("del-{id}"), UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+    let t = tree(&st);
+    assert_eq!(text_of(&t, &format!("ds-{id}-ask")), "Delete?");
+    assert_eq!(text_of(&t, &format!("del-yes-{id}")), "Delete");
+    assert_eq!(text_of(&t, &format!("del-no-{id}")), "Keep");
+    assert!(!has(&t, &format!("del-{id}")));
+    // Keep: back to the plain row.
+    st.handle(&format!("del-no-{id}"), UiAction::Press, &inp());
+    let t = tree(&st);
+    assert!(has(&t, &format!("del-{id}")) && !has(&t, &format!("del-yes-{id}")));
+    // Delete, then Delete again: the job.
+    st.handle(&format!("del-{id}"), UiAction::Press, &inp());
+    let (name, args) = start(st.handle(&format!("del-yes-{id}"), UiAction::Press, &inp()));
+    assert_eq!(name, "delete-dataset");
+    assert!(matches!(arg(&args, "dataset"), Some(Value::Text(t)) if *t == id));
+}
+
+#[test]
+fn an_empty_store_still_has_its_footer() {
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![], &[], 200.0));
+    assert_eq!(text_of(&tree(&st), ids::FOOTER), "0 of 200 MB");
+}
+
+// ---------------------------------------------------------------- flows
+
+#[test]
+fn the_area_is_the_route_when_there_is_one_else_the_widget() {
+    let mut st = PanelState::default();
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::AREA), "Area · around route");
+    match &find(&t, ids::AREA).unwrap().kind {
+        UiKind::Area(a) => {
+            let b = a.at.as_ref().expect("the route's box");
+            assert_eq!(
+                (b.south_deg, b.north_deg, b.west_deg, b.east_deg),
+                (38.0, 46.0, -12.0, -4.0)
+            );
+        }
+        _ => panic!("area"),
+    }
+    // The download asks for the route, not for corners.
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert!(matches!(
+        arg(&args, "around_route"),
+        Some(Value::Bool(true))
+    ));
+    assert!(arg(&args, "west").is_none());
+    // Drawing an area replaces the route.
+    drawn(&mut st, 10.0, 12.0, 20.0, 22.0);
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    // The same route again keeps the drawn area; a different one replaces it.
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area · around route");
+    // No route and nothing drawn: not set.
+    let mut st = PanelState::default();
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    st.set_route(None);
+    assert!(
+        matches!(&find(&tree(&st), ids::AREA).unwrap().kind, UiKind::Area(a) if a.at.is_none())
+    );
+}
+
+#[test]
+fn an_area_over_180_goes_to_the_job_as_it_is() {
+    let mut st = PanelState::default();
+    drawn(&mut st, -20.0, -12.0, 176.0, -170.0);
+    let (name, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    assert!(matches!(arg(&args, "west"), Some(Value::Float(w)) if *w == 176.0));
+    assert!(matches!(arg(&args, "east"), Some(Value::Float(e)) if *e == -170.0));
+}
+
+#[test]
+fn download_without_an_area_says_so_and_starts_nothing() {
+    let mut st = PanelState::default();
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Set the area");
+}
+
+#[test]
+fn a_small_download_starts_at_once_with_the_choices() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+    st.handle(ids::RAIN, UiAction::SetBool(false), &inp());
+    st.handle(ids::STEP, UiAction::SetChoice(2), &inp());
+    st.handle(ids::LENGTH, UiAction::SetNumber(2.0), &inp());
+    let (name, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    assert!(matches!(arg(&args, "model"), Some(Value::Text(m)) if m == "gfs"));
+    assert!(matches!(arg(&args, "days"), Some(Value::Int(2))));
+    assert!(matches!(arg(&args, "step_h"), Some(Value::Int(6))));
+    assert!(matches!(arg(&args, "params"), Some(Value::Text(p)) if p == "gust,pressure,waves"));
+    assert!(arg(&args, "confirmed").is_none());
+}
+
+#[test]
+fn the_yes_starts_the_confirmed_download_and_cancel_drops_the_ask() {
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    st.handle(ids::ASK_NO, UiAction::Press, &inp());
+    let t = tree(&st);
+    assert!(!has(&t, ids::ASK) && has(&t, ids::ACTIONS));
+    st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    let (name, args) = start(st.handle(ids::ASK_YES, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    assert!(matches!(arg(&args, "confirmed"), Some(Value::Bool(true))));
+    // A community server sends its own set at its own step.
+    assert!(matches!(arg(&args, "step_h"), Some(Value::Int(3))));
+    assert!(arg(&args, "params").is_none());
+}
+
+#[test]
+fn a_job_that_asks_for_the_yes_shows_the_ask() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"needs-confirm","size_mb":34.2}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::ASK), "34 MB. Download?");
+}
+
+#[test]
+fn open_file_starts_its_job() {
+    let mut st = PanelState::default();
+    let (name, args) = start(st.handle(ids::OPEN_FILE, UiAction::Press, &inp()));
+    assert_eq!((name, args.len()), ("open-file", 0));
+}
+
+#[test]
+fn a_new_model_keeps_length_and_step_inside_what_it_can_do() {
+    let mut st = PanelState::default();
+    st.handle(ids::LENGTH, UiAction::SetNumber(16.0), &inp());
+    assert!(text_of(&tree(&st), ids::LENGTH).starts_with("Length: 16 days"));
+    // ARPEGE goes four days.
+    let models = ordered_models(download::catalogue());
+    let i = models.iter().position(|m| m.id == "arpege0p25").unwrap();
+    st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
+    assert_eq!(text_of(&tree(&st), ids::LENGTH), "Length: 4 days");
+    // AIFS has only 6 h.
+    let i = models.iter().position(|m| m.id == "ecmwfaifs0p25").unwrap();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
+    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert!(matches!(arg(&args, "step_h"), Some(Value::Int(6))));
+}
+
+#[test]
+fn use_gfs_chooses_gfs_and_clears_the_failure() {
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"grib.bosun.io: model out of date",
+            "offer_gfs":true,"source":"grib.bosun.io","name":"ECMWF IFS 0.25°"}),
+    );
+    assert!(has(&tree(&st), ids::USE_GFS));
+    let e = st.handle(ids::USE_GFS, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None), "it chooses; Download starts");
+    assert_eq!(st.model_id(), "gfs");
+    let t = tree(&st);
+    assert!(!has(&t, ids::USE_GFS) && !has(&t, "msg-0"));
+    assert_eq!(text_of(&t, ids::MODEL), "GFS 0.25° (NOAA)");
+}
+
+#[test]
+fn resume_asks_for_the_rest_of_that_run() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    st.started(4, "download", args);
+    st.job_ended(
+        4,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":12,"of":41,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    let (name, args) = start(st.handle(ids::RESUME, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    assert!(matches!(arg(&args, "run"), Some(Value::Text(r)) if r == "2026122106"));
+    assert!(matches!(arg(&args, "confirmed"), Some(Value::Bool(true))));
+    assert!(matches!(arg(&args, "model"), Some(Value::Text(m)) if m == "gfs"));
+    assert_eq!(args.iter().filter(|(n, _)| n == "run").count(), 1);
+    assert!(!has(&tree(&st), ids::RESUME), "one press, one job");
+}
+
+#[test]
+fn busy_is_said_in_the_panel() {
+    let mut st = PanelState::default();
+    st.start_failed(true);
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Busy");
+}
+
+#[test]
+fn a_press_does_nothing_while_a_job_runs() {
+    let mut st = PanelState::default();
+    st.started(1, "download", vec![]);
+    for id in [ids::OPEN_FILE, ids::OFFER_DELETE, "del-x", "del-yes-x"] {
+        assert!(
+            matches!(st.handle(id, UiAction::Press, &inp()), Effect::None),
+            "{id}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- ids and limits
+
+fn assert_unique(n: &Node, what: &str) {
+    let mut seen = HashSet::new();
+    for x in nodes(n) {
+        assert!(seen.insert(x.id.clone()), "{what}: {} twice", x.id);
+        assert!(x.id.len() <= 128, "{what}: {} is too long", x.id);
+    }
+    assert!(seen.len() <= 2000, "{what}: too many nodes");
+}
+
+#[test]
+fn ids_stay_unique_and_short_in_every_state() {
+    let g = gfs_saved();
+    let id_g = g.index.id.clone();
+    let rows = vec![g, ecmwf_saved(41)];
+    let mut states: Vec<(String, PanelState)> = Vec::new();
+
+    let mut st = PanelState::default();
+    states.push(("fresh".into(), st.clone()));
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    states.push(("route".into(), st.clone()));
+    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+    states.push(("more".into(), st.clone()));
+    st.set_saved(view(rows.clone(), &[&id_g], 40.0));
+    states.push(("saved and offer".into(), st.clone()));
+    st.handle(&format!("del-{id_g}"), UiAction::Press, &inp());
+    states.push(("delete ask".into(), st.clone()));
+    let mut ask = PanelState::default();
+    ask.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    drawn(&mut ask, 15.0, 65.0, -70.0, -20.0);
+    ask.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    ask.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    states.push(("ask".into(), ask));
+    let mut run = PanelState::default();
+    run.started(3, "download", vec![]);
+    states.push(("running".into(), run));
+    for (i, j) in [
+        serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106","on_chart":[{"label":"Wind"}],
+            "not_shown":["a"],"bad":[{"name":"message 1","reason":"x"}]}),
+        serde_json::json!({"status":"stopped","steps_kept":1,"of":4,"run":"2026122106"}),
+        serde_json::json!({"status":"failed","reason":"x","offer_gfs":true}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut s = PanelState::default();
+        s.started(1, "download", vec![]);
+        s.set_saved(view(rows.clone(), &[], 200.0));
+        s.job_ended(1, "download", Ok(&json(j)), download::catalogue());
+        states.push((format!("report {i}"), s));
+    }
+    // Many saved forecasts.
+    let many: Vec<Saved> = (0..60)
+        .map(|i| {
+            saved(
+                index(
+                    &format!("file-{i:08x}"),
+                    &format!("f{i}.grb"),
+                    None,
+                    0,
+                    NOW - i * HOUR,
+                ),
+                1_000_000,
+            )
+        })
+        .collect();
+    let mut s = PanelState::default();
+    s.set_saved(view(many, &[], 20.0));
+    states.push(("many".into(), s));
+
+    for (name, st) in &states {
+        assert_unique(&tree(st), name);
+    }
+}
+
+#[test]
+fn files_without_a_model_keep_their_name() {
+    let mut st = PanelState::default();
+    st.set_saved(view(
+        vec![saved(
+            index("file-0123abcd", "club.grb2", None, 5 * HOUR, NOW - HOUR),
+            1_200_000,
+        )],
+        &[],
+        200.0,
+    ));
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "ds-file-0123abcd-title"), "club.grb2");
+    assert_eq!(text_of(&t, "ds-file-0123abcd-info"), "1 h ago · 1.2 MB");
+}
+
+/// No sentence is a sentence: the table's words, no more.
+#[test]
+fn no_text_is_longer_than_the_table_needs() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+    for w in words(&tree(&st)) {
+        assert!(w.split(' ').count() <= 6, "{w:?} is long");
+        assert!(!w.contains("Please") && !w.ends_with('.'), "{w:?}");
+    }
+}

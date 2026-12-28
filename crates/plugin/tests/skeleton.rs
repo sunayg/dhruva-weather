@@ -127,13 +127,11 @@ fn offers_jobs_and_settings() {
         assert!(p["description"].as_str().is_some_and(|t| !t.is_empty()));
     }
 
-    // The panel is a placeholder until C1b.
-    let panel = kit.panel("weather").expect("a placeholder panel");
-    match &panel.kind {
-        UiKind::Text { text, .. } => assert_eq!(text, "Weather panel coming soon."),
-        other => panic!("a single text node, not {other:?}"),
-    }
-    assert!(panel.children.is_empty());
+    // The panel is the real one (its tests are in `panel.rs`).
+    let panel = kit.panel("weather").expect("a panel");
+    assert_eq!(panel.id, "root");
+    assert!(matches!(panel.kind, UiKind::Column));
+    assert_eq!(panel.children.len(), 2);
 
     // A download with no arguments is a plain error, never a crash.
     match kit.job(1, "download", &[]) {

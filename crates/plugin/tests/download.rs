@@ -389,7 +389,7 @@ fn _429_stops_no_retry() {
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
     assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "NOAA: too many requests");
+    assert_eq!(r["reason"], "NOAA: too many requests. Try later.");
     assert_eq!(r["source"], "nomads.ncep.noaa.gov");
     // The last step is fetched first, then 1 and 2; step 3 is refused.
     assert_eq!(r["steps_kept"], 3);

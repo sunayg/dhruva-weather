@@ -10,6 +10,7 @@ pub mod datasets;
 pub mod download;
 pub mod grids;
 pub mod offers;
+pub mod panel;
 pub mod publish;
 pub mod settings;
 pub mod store;
