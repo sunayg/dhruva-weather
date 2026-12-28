@@ -408,7 +408,7 @@ fn delete_asks_in_place() {
 
 #[test]
 fn no_duplicate_node_ids() {
-    // A press that starts a job within a second of one that ended is
+    // A press that starts a job within a moment of one that ended is
     // ignored (a queued double tap), so each job here comes last in its step.
     let mut kit = plugin()
         .route("r1", "Cadiz to Madeira", &ROUTE)

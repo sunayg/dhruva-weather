@@ -96,7 +96,7 @@ pub mod text {
 
 /// What the panel needs from outside, each time it is built.
 /// A job-starting press this soon after a job ended (ms) is ignored.
-pub const QUIET_MS: i64 = 1000;
+pub const QUIET_MS: i64 = 400;
 
 pub struct Inputs<'a> {
     pub cat: &'a Catalogue,
@@ -428,19 +428,17 @@ impl PanelState {
             ("model".to_string(), Value::Text(m.id.clone())),
             ("days".to_string(), Value::Int(i64::from(self.days))),
         ];
-        match (self.around_route(), self.area()) {
-            (true, _) => a.push(("around_route".to_string(), Value::Bool(true))),
-            (false, Some(r)) => {
-                for (n, v) in [
-                    ("west", r.west),
-                    ("south", r.south),
-                    ("east", r.east),
-                    ("north", r.north),
-                ] {
-                    a.push((n.to_string(), Value::Float(v)));
-                }
+        // Always the box itself, never "around the route": the job reads the
+        // route again when it runs, so a Resume could download another area.
+        if let Some(r) = self.area() {
+            for (n, v) in [
+                ("west", r.west),
+                ("south", r.south),
+                ("east", r.east),
+                ("north", r.north),
+            ] {
+                a.push((n.to_string(), Value::Float(v)));
             }
-            (false, None) => {}
         }
         if m.server == Server::Nomads {
             a.push(("step_h".to_string(), Value::Int(i64::from(self.step_h))));

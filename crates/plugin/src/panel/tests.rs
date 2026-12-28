@@ -630,13 +630,12 @@ fn the_area_is_the_route_when_there_is_one_else_the_widget() {
         }
         _ => panic!("area"),
     }
-    // The download asks for the route, not for corners.
+    // The download asks for the route's box.
     let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
-    assert!(matches!(
-        arg(&args, "around_route"),
-        Some(Value::Bool(true))
-    ));
-    assert!(arg(&args, "west").is_none());
+    // ...as the box the panel shows, so the job and the size agree.
+    assert!(arg(&args, "around_route").is_none());
+    assert!(matches!(arg(&args, "west"), Some(Value::Float(w)) if *w == -12.0));
+    assert!(matches!(arg(&args, "north"), Some(Value::Float(n)) if *n == 46.0));
     // Drawing an area replaces the route, and a route never replaces it.
     drawn(&mut st, 10.0, 12.0, 20.0, 22.0);
     assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
@@ -884,6 +883,21 @@ fn ids_stay_unique_and_short_in_every_state() {
     let mut s = PanelState::default();
     s.set_saved(view(many, &[], 20.0));
     states.push(("many".into(), s));
+    // "Use route" (a route and a drawn area), and a failed delete's line.
+    let mut s = PanelState::default();
+    s.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    drawn(&mut s, 10.0, 12.0, 20.0, 22.0);
+    assert!(has(&tree(&s), ids::USE_ROUTE));
+    states.push(("use route".into(), s.clone()));
+    s.set_saved(view(rows.clone(), &[], 200.0));
+    s.job_ended(
+        1,
+        "delete-dataset",
+        Err("Storage busy"),
+        download::catalogue(),
+    );
+    assert!(has(&tree(&s), ids::SAVED_MSG));
+    states.push(("saved msg".into(), s));
 
     for (name, st) in &states {
         assert_unique(&tree(st), name);
@@ -1005,7 +1019,7 @@ fn a_press_that_waited_for_a_job_starts_nothing() {
         st.report.resume = Some(vec![]);
         st.set_ended(NOW);
         let soon = Inputs {
-            now_ms: NOW + 500,
+            now_ms: NOW + 200,
             ..inp()
         };
         assert!(
@@ -1030,7 +1044,7 @@ fn a_press_that_waited_for_a_job_starts_nothing() {
     st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     st.set_ended(NOW);
     let soon = Inputs {
-        now_ms: NOW + 500,
+        now_ms: NOW + 200,
         ..inp()
     };
     assert!(matches!(
@@ -1039,4 +1053,38 @@ fn a_press_that_waited_for_a_job_starts_nothing() {
     ));
     st.handle(ids::LENGTH, UiAction::SetNumber(2.0), &soon);
     assert_eq!(length(&tree(&st)).0, 2.0);
+}
+
+#[test]
+fn resume_is_the_same_request_even_if_the_route_changed() {
+    let mut st = PanelState::default();
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    st.started(4, "download", args);
+    st.job_ended(
+        4,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":2,"of":9,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    // The route moves somewhere else, and bigger, before Resume.
+    st.set_route(Some(region(-60.0, 60.0, -170.0, 170.0)));
+    st.mark_shown();
+    let (_, args) = start(st.handle(ids::RESUME, UiAction::Press, &inp()));
+    assert!(
+        arg(&args, "around_route").is_none(),
+        "no route is read again"
+    );
+    let f = |n: &str| match arg(&args, n) {
+        Some(Value::Float(v)) => *v,
+        other => panic!("{n}: {other:?}"),
+    };
+    assert_eq!(
+        (f("south"), f("north"), f("west"), f("east")),
+        (38.0, 46.0, -12.0, -4.0)
+    );
+    // The yes covers that request and no other: same model, days, step.
+    assert!(matches!(arg(&args, "days"), Some(Value::Int(3))));
 }
