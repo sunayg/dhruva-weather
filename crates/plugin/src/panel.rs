@@ -45,6 +45,8 @@ pub mod ids {
     pub const OPEN_FILE: &str = "open-file";
     pub const RESUME: &str = "resume";
     pub const USE_GFS: &str = "use-gfs";
+    pub const USE_ROUTE: &str = "use-route";
+    pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
     pub const SAVED: &str = "saved";
@@ -66,6 +68,8 @@ pub mod text {
     pub const AREA: &str = "Area";
     pub const AREA_ROUTE: &str = "Area · around route";
     pub const MODEL: &str = "Model";
+    pub const LENGTH: &str = "Length (days)";
+    pub const USE_ROUTE: &str = "Use route";
     pub const MORE: &str = "More";
     pub const STEP: &str = "Step";
     pub const GUSTS: &str = "Gusts";
@@ -91,6 +95,9 @@ pub mod text {
 }
 
 /// What the panel needs from outside, each time it is built.
+/// A job-starting press this soon after a job ended (ms) is ignored.
+pub const QUIET_MS: i64 = 1000;
+
 pub struct Inputs<'a> {
     pub cat: &'a Catalogue,
     /// Ask before a download above this (MB).
@@ -274,6 +281,14 @@ pub struct PanelState {
     /// The arguments of the download last started from here.
     started: Option<Vec<Arg>>,
     saved: SavedView,
+    /// When the last job ended (UTC ms): a press queued during it is not a
+    /// new request.
+    ended_ms: Option<i64>,
+    /// The area and its kind as last shown: a press on another one starts
+    /// nothing.
+    shown: Option<(Option<Region>, bool)>,
+    /// What a failed delete said, shown beside the saved list.
+    saved_msg: Option<String>,
 }
 
 impl Default for PanelState {
@@ -292,6 +307,9 @@ impl Default for PanelState {
             delete_ask: None,
             started: None,
             saved: SavedView::default(),
+            ended_ms: None,
+            shown: None,
+            saved_msg: None,
         }
     }
 }
@@ -346,13 +364,25 @@ impl PanelState {
         }
     }
 
-    /// The active route's box changed (or there is none). A new route
-    /// replaces the area the person drew.
+    /// The active route's box changed (or there is none). A drawn area is
+    /// never dropped for it: "Use route" goes back.
     pub fn set_route(&mut self, route: Option<Region>) {
-        if route.is_some() && route != self.route {
-            self.drawn = None;
-        }
         self.route = route;
+    }
+
+    fn area_key(&self) -> (Option<Region>, bool) {
+        (self.area(), self.around_route())
+    }
+
+    /// The panel was set from this state: what the person sees is the area
+    /// in it.
+    pub fn mark_shown(&mut self) {
+        self.shown = Some(self.area_key());
+    }
+
+    /// A job ended at this time.
+    pub fn set_ended(&mut self, now_ms: i64) {
+        self.ended_ms = Some(now_ms);
     }
 
     /// The area in use: the one drawn, else the route's.
@@ -496,12 +526,36 @@ impl PanelState {
                     self.ask = None;
                 }
             }
-            (ids::GUST, UiAction::SetBool(on)) => self.params.gust = *on,
-            (ids::PRESSURE, UiAction::SetBool(on)) => self.params.pressure = *on,
-            (ids::WAVES, UiAction::SetBool(on)) => self.params.waves = *on,
-            (ids::RAIN, UiAction::SetBool(on)) => self.params.rain = *on,
+            (ids::GUST, UiAction::SetBool(on)) => {
+                self.params.gust = *on;
+                self.ask = None;
+            }
+            (ids::PRESSURE, UiAction::SetBool(on)) => {
+                self.params.pressure = *on;
+                self.ask = None;
+            }
+            (ids::WAVES, UiAction::SetBool(on)) => {
+                self.params.waves = *on;
+                self.ask = None;
+            }
+            (ids::RAIN, UiAction::SetBool(on)) => {
+                self.params.rain = *on;
+                self.ask = None;
+            }
             _ if !press => {}
             _ if self.running.is_some() => {}
+            // A press that was waiting while a job ran is not a new request.
+            (ids::DOWNLOAD | ids::ASK_YES | ids::RESUME | ids::OPEN_FILE, _)
+                if self
+                    .ended_ms
+                    .is_some_and(|t| (0..QUIET_MS).contains(&(inp.now_ms - t))) => {}
+            // The area changed (the route) since it was shown: show it first.
+            (ids::DOWNLOAD | ids::ASK_YES, _)
+                if self.shown.is_some_and(|k| k != self.area_key()) => {}
+            (ids::USE_ROUTE, _) => {
+                self.drawn = None;
+                self.ask = None;
+            }
             (ids::DOWNLOAD, _) => {
                 self.report = Report::default();
                 if self.area().is_none() {
@@ -517,8 +571,15 @@ impl PanelState {
                 }
             }
             (ids::ASK_YES, _) if self.ask.is_some() => {
-                self.ask = None;
-                return self.start_download(cat, true);
+                let asked = self.ask.take().unwrap_or(0.0);
+                // What is chosen now may be bigger than what was asked.
+                let now = self
+                    .request(cat)
+                    .and_then(|r| download::ask_size_mb(&r, inp.ask_above_mb, inp.now_ms));
+                match now {
+                    Some(mb) if mb > asked + 0.05 => self.ask = Some(mb),
+                    _ => return self.start_download(cat, true),
+                }
             }
             (ids::ASK_NO, _) => self.ask = None,
             (ids::OPEN_FILE, _) => {
@@ -549,6 +610,7 @@ impl PanelState {
             _ => {
                 if let Some(id) = node.strip_prefix(ids::DEL_YES) {
                     self.delete_ask = None;
+                    self.saved_msg = None;
                     return delete_job(id);
                 } else if node.strip_prefix(ids::DEL_NO).is_some() {
                     self.delete_ask = None;
@@ -607,8 +669,15 @@ impl PanelState {
             self.running = None;
         }
         self.ask = None;
+        if name == "delete-dataset" {
+            self.saved_msg = None;
+        }
         let json = result.map(|t| serde_json::from_str::<Json>(t).unwrap_or(Json::Null));
         self.report = match (name, json) {
+            ("delete-dataset", Err(why)) => {
+                self.saved_msg = Some(why.to_string());
+                Report::default()
+            }
             (_, Err(why)) => Report::line(Tone::Warn, why),
             ("download", Ok(j)) => {
                 if j["status"] == "needs-confirm" {
@@ -953,6 +1022,10 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         vec![],
     ));
 
+    if st.route.is_some() && st.drawn.is_some() {
+        kids.push(button(ids::USE_ROUTE, text::USE_ROUTE, ButtonStyle::Normal));
+    }
+
     kids.push(node(
         ids::MODEL,
         UiKind::Choice(UiChoice {
@@ -968,13 +1041,13 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     kids.push(node(
         ids::LENGTH,
         UiKind::Number(UiNumber {
-            label: format!("Length: {days} {}", if days == 1 { "day" } else { "days" }),
+            label: text::LENGTH.to_string(),
             value: f64::from(days),
             min: 1.0,
-            max: f64::from(max_days(m).max(2)),
+            max: f64::from(max_days(m)),
             step: 1.0,
             quantity: Quantity::Count,
-            slider: true,
+            slider: max_days(m) > 1,
         }),
         vec![],
     ));
@@ -1055,6 +1128,9 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
 
 fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
     let mut kids = Vec::new();
+    if let Some(m) = &st.saved_msg {
+        kids.push(status(ids::SAVED_MSG, Tone::Warn, m));
+    }
     if let Some(o) = &st.saved.offer {
         kids.push(status(ids::OFFER, Tone::Warn, &o.text));
         kids.push(button(ids::OFFER_DELETE, text::DELETE, ButtonStyle::Danger));

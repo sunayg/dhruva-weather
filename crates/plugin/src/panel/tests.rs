@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::datasets::{DatasetIndex, Listing};
+use sources::Catalogue;
 use std::collections::HashSet;
 
 const NOW: i64 = 1_800_000_000_000; // a Thursday, UTC
@@ -192,7 +193,8 @@ fn headings_and_defaults_use_the_table_words() {
     assert_eq!(text_of(&t, ids::AREA), "Area");
     assert_eq!(text_of(&t, ids::MODEL), "GFS 0.25° (NOAA)");
     assert_eq!(text_of(&t, ids::MODEL_NOTE), "0.25° · 16 days · NOAA");
-    assert_eq!(text_of(&t, ids::LENGTH), "Length: 3 days");
+    assert_eq!(text_of(&t, ids::LENGTH), "Length (days)");
+    assert_eq!(length(&t), (3.0, 16.0));
     assert_eq!(text_of(&t, ids::MORE), "More");
     assert_eq!(text_of(&t, ids::DOWNLOAD), "Download");
     assert_eq!(text_of(&t, ids::OPEN_FILE), "Open file…");
@@ -204,11 +206,49 @@ fn headings_and_defaults_use_the_table_words() {
     }
 }
 
+/// The length slider's value and top.
+fn length(n: &Node) -> (f64, f64) {
+    match &find(n, ids::LENGTH).unwrap().kind {
+        UiKind::Number(x) => (x.value, x.max),
+        _ => panic!("a number"),
+    }
+}
+
 #[test]
-fn one_day_is_singular() {
+fn the_length_shows_its_value_once_and_never_offers_more_than_the_model() {
     let mut st = PanelState::default();
     st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
-    assert_eq!(text_of(&tree(&st), ids::LENGTH), "Length: 1 day");
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::LENGTH), "Length (days)");
+    assert_eq!(length(&t).0, 1.0);
+    // A model that goes one day offers one day, and no slider.
+    let one = Catalogue::parse(
+        r#"[[model]]
+id = "x"
+server = "bosun"
+title = "X"
+resolution_deg = 0.25
+max_hours = 24
+steps_h = [3]
+fields = 5
+licence_text = "X"
+group = "wind"
+community = true
+"#,
+    )
+    .unwrap();
+    let inp1 = Inputs {
+        cat: &one,
+        ask_above_mb: 10.0,
+        now_ms: NOW,
+    };
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp1);
+    let t = render(&st, &inp1);
+    match &find(&t, ids::LENGTH).unwrap().kind {
+        UiKind::Number(x) => assert_eq!((x.max, x.slider), (1.0, false)),
+        _ => panic!("a number"),
+    }
 }
 
 #[test]
@@ -469,11 +509,30 @@ fn a_job_that_fails_outright_shows_its_text() {
     let mut st = PanelState::default();
     st.job_ended(
         1,
-        "delete-dataset",
+        "open-file",
         Err("Forecast needed"),
         download::catalogue(),
     );
     assert_eq!(text_of(&tree(&st), "msg-0"), "Forecast needed");
+}
+
+#[test]
+fn a_failed_delete_speaks_beside_the_saved_list() {
+    let mut st = PanelState::default();
+    st.job_ended(
+        1,
+        "delete-dataset",
+        Err("Storage busy"),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::SAVED_MSG), "Storage busy");
+    assert!(!has(&t, "msg-0"), "not in Get forecast");
+    let saved = find(&t, ids::SAVED).unwrap();
+    assert!(find(saved, ids::SAVED_MSG).is_some());
+    // The next delete clears it.
+    st.job_ended(2, "delete-dataset", Ok("{}"), download::catalogue());
+    assert!(!has(&tree(&st), ids::SAVED_MSG));
 }
 
 #[test]
@@ -578,14 +637,21 @@ fn the_area_is_the_route_when_there_is_one_else_the_widget() {
         Some(Value::Bool(true))
     ));
     assert!(arg(&args, "west").is_none());
-    // Drawing an area replaces the route.
+    // Drawing an area replaces the route, and a route never replaces it.
     drawn(&mut st, 10.0, 12.0, 20.0, 22.0);
     assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
-    // The same route again keeps the drawn area; a different one replaces it.
-    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
-    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
     st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
-    assert_eq!(text_of(&tree(&st), ids::AREA), "Area · around route");
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    st.set_route(None);
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    assert!(!has(&tree(&st), ids::USE_ROUTE));
+    // "Use route" goes back, only while a route is active.
+    st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
+    assert_eq!(text_of(&tree(&st), ids::USE_ROUTE), "Use route");
+    st.handle(ids::USE_ROUTE, UiAction::Press, &inp());
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::AREA), "Area · around route");
+    assert!(!has(&t, ids::USE_ROUTE), "nothing to go back from");
     // No route and nothing drawn: not set.
     let mut st = PanelState::default();
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
@@ -672,12 +738,12 @@ fn open_file_starts_its_job() {
 fn a_new_model_keeps_length_and_step_inside_what_it_can_do() {
     let mut st = PanelState::default();
     st.handle(ids::LENGTH, UiAction::SetNumber(16.0), &inp());
-    assert!(text_of(&tree(&st), ids::LENGTH).starts_with("Length: 16 days"));
+    assert_eq!(length(&tree(&st)).0, 16.0);
     // ARPEGE goes four days.
     let models = ordered_models(download::catalogue());
     let i = models.iter().position(|m| m.id == "arpege0p25").unwrap();
     st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
-    assert_eq!(text_of(&tree(&st), ids::LENGTH), "Length: 4 days");
+    assert_eq!(length(&tree(&st)).0, 4.0);
     // AIFS has only 6 h.
     let i = models.iter().position(|m| m.id == "ecmwfaifs0p25").unwrap();
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
@@ -850,4 +916,127 @@ fn no_text_is_longer_than_the_table_needs() {
         assert!(w.split(' ').count() <= 6, "{w:?} is long");
         assert!(!w.contains("Please") && !w.ends_with('.'), "{w:?}");
     }
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+fn big_ecmwf() -> PanelState {
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    st
+}
+
+fn low() -> Inputs<'static> {
+    Inputs {
+        ask_above_mb: 1.0,
+        ..inp()
+    }
+}
+
+#[test]
+fn the_ask_goes_when_a_choice_changes_and_a_bigger_download_is_asked_again() {
+    // The parameters change the size: every toggle drops the ask.
+    for toggle in [ids::GUST, ids::PRESSURE, ids::WAVES, ids::RAIN] {
+        let mut st = PanelState::default();
+        drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+        st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
+        st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+        st.handle(ids::DOWNLOAD, UiAction::Press, &low());
+        assert!(has(&tree(&st), ids::ASK), "{toggle}: asked");
+        st.handle(toggle, UiAction::SetBool(false), &inp());
+        assert!(!has(&tree(&st), ids::ASK), "{toggle}: the ask is gone");
+    }
+    // A change the panel did not see is sized again on the yes: a bigger
+    // download is asked again, never started on the old yes.
+    let mut st = PanelState::default();
+    drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
+    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
+    st.handle(ids::WAVES, UiAction::SetBool(false), &inp());
+    st.handle(ids::DOWNLOAD, UiAction::Press, &low());
+    let asked = text_of(&tree(&st), ids::ASK);
+    st.params.waves = true;
+    let e = st.handle(ids::ASK_YES, UiAction::Press, &low());
+    assert!(matches!(e, Effect::None), "bigger: asked again");
+    assert_ne!(text_of(&tree(&st), ids::ASK), asked);
+    let (_, args) = start(st.handle(ids::ASK_YES, UiAction::Press, &low()));
+    assert!(matches!(arg(&args, "confirmed"), Some(Value::Bool(true))));
+}
+
+#[test]
+fn a_changed_route_never_swaps_the_area_under_a_press() {
+    // A drawn area stays what is sent, whatever the route does.
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.mark_shown();
+    st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert!(arg(&args, "around_route").is_none());
+    // The route clears after the panel showed "around route": nothing starts,
+    // the panel shows the new area first.
+    let mut st = PanelState::default();
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    st.mark_shown();
+    st.set_route(None);
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
+    assert!(!has(&tree(&st), "msg-0"), "no message: it only shows");
+    st.mark_shown();
+    st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Set the area");
+    // The yes of an ask, too.
+    let mut st = big_ecmwf();
+    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
+    st.handle(ids::USE_ROUTE, UiAction::Press, &inp());
+    st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    st.mark_shown();
+    st.set_route(Some(region(10.0, 14.0, 0.0, 4.0)));
+    let e = st.handle(ids::ASK_YES, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+}
+
+#[test]
+fn a_press_that_waited_for_a_job_starts_nothing() {
+    for id in [ids::DOWNLOAD, ids::OPEN_FILE, ids::RESUME] {
+        let mut st = big_ecmwf();
+        st.report.resume = Some(vec![]);
+        st.set_ended(NOW);
+        let soon = Inputs {
+            now_ms: NOW + 500,
+            ..inp()
+        };
+        assert!(
+            matches!(st.handle(id, UiAction::Press, &soon), Effect::None),
+            "{id}"
+        );
+        assert!(!has(&tree(&st), ids::ASK), "{id}: not even the ask");
+    }
+    // After the second, a press is a new request.
+    let mut st = big_ecmwf();
+    st.set_ended(NOW);
+    let later = Inputs {
+        now_ms: NOW + 1500,
+        ..inp()
+    };
+    assert!(matches!(
+        st.handle(ids::OPEN_FILE, UiAction::Press, &later),
+        Effect::Start { .. }
+    ));
+    // The yes waits too; choices do not.
+    let mut st = big_ecmwf();
+    st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    st.set_ended(NOW);
+    let soon = Inputs {
+        now_ms: NOW + 500,
+        ..inp()
+    };
+    assert!(matches!(
+        st.handle(ids::ASK_YES, UiAction::Press, &soon),
+        Effect::None
+    ));
+    st.handle(ids::LENGTH, UiAction::SetNumber(2.0), &soon);
+    assert_eq!(length(&tree(&st)).0, 2.0);
 }

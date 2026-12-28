@@ -162,6 +162,8 @@ struct State {
     panel: PanelState,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
     last_bar_ms: Option<u64>,
+    /// The text the bar last showed: a new text is always sent.
+    last_bar_text: String,
 }
 
 thread_local! {
@@ -394,6 +396,7 @@ fn show_panel() {
         let st = s.borrow();
         panel::render(&st.panel, &Inputs::new(&settings, wall_ms())).flatten()
     });
+    STATE.with(|s| s.borrow_mut().panel.mark_shown());
     if let Err(e) = ui::set_panel(PANEL, &tree) {
         warn(format!("Cannot set the panel: {e:?}"));
     }
@@ -411,10 +414,12 @@ fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
             return None;
         }
         let now = Mono.now_ms();
-        if st.last_bar_ms.is_some_and(|t| now.saturating_sub(t) < 100) {
+        let same = st.last_bar_text == text;
+        if same && st.last_bar_ms.is_some_and(|t| now.saturating_sub(t) < 100) {
             return None;
         }
         st.last_bar_ms = Some(now);
+        st.last_bar_text = text.to_string();
         panel::progress_node(&st.panel)
     });
     if let Some(n) = node
@@ -435,6 +440,7 @@ fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
         if let Ok(mut st) = s.try_borrow_mut() {
             st.panel
                 .job_ended(job, name, text, crate::download::catalogue());
+            st.panel.set_ended(wall_ms());
         }
     });
     refresh_saved();

@@ -408,33 +408,32 @@ fn delete_asks_in_place() {
 
 #[test]
 fn no_duplicate_node_ids() {
+    // A press that starts a job within a second of one that ended is
+    // ignored (a queued double tap), so each job here comes last in its step.
     let mut kit = plugin()
         .route("r1", "Cadiz to Madeira", &ROUTE)
         .active_route("r1", None)
         .picked_file("a.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
-        .picked_file("b.grb", testdata("irish-sea-uniform-wind.grb"))
-        .recorded_replies(&bosun_too_large().to_string())
         .start()
         .unwrap();
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     act(&mut kit, "more", UiAction::SetBool(true));
     act(&mut kit, "gust", UiAction::SetBool(false));
-    press(&mut kit, "open-file");
+    act(&mut kit, "model", UiAction::SetChoice(0));
+    act(&mut kit, "length", UiAction::SetNumber(5.0));
+    act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
+    assert!(has(&kit, "use-route"));
+    press(&mut kit, "download");
+    assert!(has(&kit, "ask"));
+    press(&mut kit, "ask-no");
+    press(&mut kit, "use-route");
+    assert!(!has(&kit, "use-route"));
     press(&mut kit, "open-file");
     let id = result(&kit.started_jobs()[0].result)["dataset"]
         .as_str()
         .unwrap()
         .to_string();
     press(&mut kit, &format!("del-{id}"));
-    act(&mut kit, "model", UiAction::SetChoice(0));
-    set_spain(&mut kit);
-    act(&mut kit, "length", UiAction::SetNumber(1.0));
-    press(&mut kit, "download");
-    press(&mut kit, "use-gfs");
-    act(&mut kit, "model", UiAction::SetChoice(0));
-    act(&mut kit, "length", UiAction::SetNumber(5.0));
-    act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
-    press(&mut kit, "download");
-    assert!(has(&kit, "ask"));
+    assert!(has(&kit, &format!("del-yes-{id}")));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
