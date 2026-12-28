@@ -10,3 +10,4 @@ dhruva-nav. Licence: GPL-3.0-or-later.
 
 - `crates/grib`: the GRIB1/GRIB2 reader.
 - `crates/sources`: forecast sources, request plans, size estimates.
+- `crates/plugin`: the plugin itself (a WebAssembly component). `plugin.toml` is its manifest. `scripts/build-plugin.sh` builds it; the kit tests need that first.

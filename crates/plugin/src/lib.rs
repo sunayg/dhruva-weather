@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The weather plugin: downloads forecasts or opens GRIB files and gives the
+//! engine its wind, pressure, wave and rain fields.
+//!
+//! Offers and settings build on the host too, so they have native tests. The
+//! plugin itself (the guest exports) only builds for the component target.
+
+pub mod offers;
+pub mod settings;
+
+#[cfg(target_arch = "wasm32")]
+mod plugin;
