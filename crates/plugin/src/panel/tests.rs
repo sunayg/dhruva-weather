@@ -451,6 +451,64 @@ fn failures_say_the_reason_as_given() {
 }
 
 #[test]
+fn a_failure_part_way_says_what_is_kept_and_can_resume() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    st.started(4, "download", args);
+    st.job_ended(
+        4,
+        "download",
+        Ok(&json(serde_json::json!({"status":"failed",
+            "reason":"NOAA: too many requests. Try later.","offer_gfs":false,
+            "steps_kept":3,"of":8,"run":"2026122106"}))),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "NOAA: too many requests. Try later.");
+    assert_eq!(text_of(&t, "msg-1"), "3 of 8 steps kept");
+    assert_eq!(text_of(&t, ids::RESUME), "Resume");
+    let (name, args) = start(st.handle(ids::RESUME, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    assert!(matches!(arg(&args, "run"), Some(Value::Text(r)) if r == "2026122106"));
+    // Nothing kept: the reason alone, no Resume.
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"x","steps_kept":0,"of":8,
+            "run":"2026122106"}),
+    );
+    let t = tree(&st);
+    assert!(!has(&t, "msg-1") && !has(&t, ids::RESUME));
+}
+
+#[test]
+fn storage_full_shows_the_offer_to_delete_the_oldest() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"Storage full",
+            "offer":{"dataset":"d1","name":"GFS 0.25° (NOAA)","size_mb":12.0,
+                "on_chart":false}}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Storage full");
+    assert_eq!(text_of(&t, ids::FULL_OFFER), "Delete oldest (GFS, 12 MB)?");
+    assert_eq!(text_of(&t, ids::FULL_DELETE), "Delete");
+    let (name, args) = start(st.handle(ids::FULL_DELETE, UiAction::Press, &inp()));
+    assert_eq!(name, "delete-dataset");
+    assert!(matches!(arg(&args, "dataset"), Some(Value::Text(d)) if d == "d1"));
+    // Without an offer there is no button.
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"Storage full"}),
+    );
+    assert!(!has(&tree(&st), ids::FULL_OFFER));
+}
+
+#[test]
 fn currents_with_no_answer_say_there_is_no_other_source() {
     let mut st = PanelState::default();
     ended(
@@ -805,6 +863,26 @@ fn resume_asks_for_the_rest_of_that_run() {
     assert!(matches!(arg(&args, "model"), Some(Value::Text(m)) if m == "gfs"));
     assert_eq!(args.iter().filter(|(n, _)| n == "run").count(), 1);
     assert!(!has(&tree(&st), ids::RESUME), "one press, one job");
+}
+
+#[test]
+fn a_job_that_never_ran_is_stopped_not_busy() {
+    // A job cancelled before it ran never ends: the next call that is not a
+    // job finds it still "running" and says Stopped.
+    let mut st = PanelState::default();
+    assert!(!st.lose_job(), "nothing was running");
+    st.started(7, "download", vec![]);
+    assert_eq!(off_of(&tree(&st), ids::ACTIONS).as_deref(), Some("Busy"));
+    assert!(st.lose_job());
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Stopped");
+    assert_eq!(off_of(&t, ids::ACTIONS), None);
+    assert!(!has(&t, ids::PROGRESS));
+    assert!(!st.lose_job(), "once");
+    // A press works again.
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::Start { .. }));
 }
 
 #[test]
@@ -1200,6 +1278,31 @@ fn a_size_over_the_limit_says_too_big_and_download_is_off() {
 }
 
 #[test]
+fn a_request_the_planner_refuses_turns_download_off_with_a_short_phrase() {
+    // grib.bosun.io takes no area over 20 000 square degrees for 3 days or
+    // more: Download is off, and the planner's long sentence never shows.
+    let mut st = PanelState::default();
+    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
+    drawn(&mut st, -60.0, 60.0, -90.0, 90.0);
+    st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
+    let t = tree(&st);
+    assert_eq!(
+        off_of(&t, ids::DOWNLOAD).as_deref(),
+        Some("Area too big for 3+ days")
+    );
+    assert!(
+        words(&t).iter().all(|w| !w.contains("square degrees")),
+        "{:?}",
+        words(&t)
+    );
+    let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+    // A shorter forecast is taken.
+    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
+    assert_eq!(off_of(&tree(&st), ids::DOWNLOAD), None);
+}
+
+#[test]
 fn a_size_the_job_would_take_still_shows_its_megabytes() {
     let st = big_ecmwf();
     let t = tree(&st);
@@ -1260,7 +1363,7 @@ fn a_saved_row_says_loaded_never_on_chart() {
 // What the job says when it ends: the line the app shows on the chip.
 
 fn line(name: &str, j: serde_json::Value) -> Result<String, String> {
-    job_line(name, Ok(&json(j)), download::catalogue())
+    job_line(name, Ok(&json(j)))
 }
 
 #[test]
@@ -1366,7 +1469,7 @@ fn file_and_delete_lines() {
         Ok("Deleted".to_string())
     );
     assert_eq!(
-        job_line("delete-dataset", Err("Storage busy"), download::catalogue()),
+        job_line("delete-dataset", Err("Storage busy")),
         Err("Storage busy".to_string())
     );
 }

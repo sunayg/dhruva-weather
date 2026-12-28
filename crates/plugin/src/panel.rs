@@ -52,6 +52,9 @@ pub mod ids {
     pub const SAVED: &str = "saved";
     pub const OFFER: &str = "offer";
     pub const OFFER_DELETE: &str = "offer-delete";
+    /// "Storage full" after a download: the oldest forecast to delete.
+    pub const FULL_OFFER: &str = "full-offer";
+    pub const FULL_DELETE: &str = "full-delete";
     pub const FOOTER: &str = "footer";
     /// `ds-<id>`: one saved forecast (its parts add `-title`, `-info`, `-row`).
     pub const DS: &str = "ds-";
@@ -94,12 +97,13 @@ pub mod text {
     /// Not "on chart": the app does not tell the plugin if a layer is shown.
     pub const LOADED: &str = "loaded";
     pub const CANT_START: &str = "Can't start";
+    pub const STOPPED: &str = "Stopped";
 }
 
-/// What the panel needs from outside, each time it is built.
 /// A job-starting press this soon after a job ended (ms) is ignored.
 pub const QUIET_MS: i64 = 400;
 
+/// What the panel needs from outside, each time it is built.
 pub struct Inputs<'a> {
     pub cat: &'a Catalogue,
     /// Ask before a download above this (MB).
@@ -142,6 +146,8 @@ pub struct Report {
     pub resume: Option<Vec<Arg>>,
     /// GFS from NOAA is one tap away.
     pub use_gfs: bool,
+    /// "Storage full": the oldest forecast the person may delete.
+    pub offer: Option<OfferView>,
 }
 
 impl Report {
@@ -498,12 +504,13 @@ impl PanelState {
     /// Why Download cannot work now, when it cannot (a running job is the
     /// whole row's reason, not this one's).
     fn download_off(&self, inp: &Inputs) -> Option<&'static str> {
-        let req = self.request(inp.cat);
-        match req {
-            None => Some(text::SET_AREA),
-            Some(r) if download::too_big(&r, inp.now_ms) => Some(text::TOO_BIG),
-            Some(_) => None,
+        let Some(r) = self.request(inp.cat) else {
+            return Some(text::SET_AREA);
+        };
+        if let Some(why) = download::plan_refusal(&r, inp.now_ms) {
+            return Some(why);
         }
+        download::too_big(&r, inp.now_ms).then_some(text::TOO_BIG)
     }
 
     // ------------------------------------------------------------ presses
@@ -616,6 +623,11 @@ impl PanelState {
                     return delete_job(&o.id);
                 }
             }
+            (ids::FULL_DELETE, _) => {
+                if let Some(o) = self.report.offer.take() {
+                    return delete_job(&o.id);
+                }
+            }
             _ => {
                 if let Some(id) = node.strip_prefix(ids::DEL_YES) {
                     self.delete_ask = None;
@@ -652,6 +664,18 @@ impl PanelState {
         if name == "download" {
             self.started = Some(args);
         }
+    }
+
+    /// A call that is not a job found the job still shown as running. Calls
+    /// come one at a time, so that job is gone (it was cancelled before it
+    /// ran, and never ended): show it stopped. True if it was shown.
+    pub fn lose_job(&mut self) -> bool {
+        if self.running.take().is_none() {
+            return false;
+        }
+        self.ask = None;
+        self.report = Report::line(Tone::Info, text::STOPPED);
+        true
     }
 
     /// The engine would not start the job.
@@ -894,31 +918,53 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                     .push((Tone::Info, format!("Stopped. {k} of {n} steps kept."))),
                 _ => r.lines.push((Tone::Info, "Stopped.".to_string())),
             }
-            // The rest of a cut download: the same request, that run, yes.
-            if let (true, Some(run), Some(args)) = (kept > 0, s(j, "run"), started) {
-                let mut a: Vec<Arg> = args
-                    .iter()
-                    .filter(|(n, _)| n != "run" && n != "confirmed")
-                    .cloned()
-                    .collect();
-                a.push(("run".to_string(), Value::Text(run)));
-                a.push(("confirmed".to_string(), Value::Bool(true)));
-                r.resume = Some(a);
-            }
+            r.resume = resume_args(j, started);
         }
         Some("failed") => {
             let why = s(j, "reason").unwrap_or_else(|| "Failed".to_string());
             r.lines.push((Tone::Warn, why.clone()));
+            // Part of it was kept: say so, and the rest can be fetched.
+            if let (k @ 1.., Some(n)) = (j["steps_kept"].as_u64().unwrap_or(0), j["of"].as_u64()) {
+                r.lines.push((Tone::Info, format!("{k} of {n} steps kept")));
+                r.resume = resume_args(j, started);
+            }
             if j["offer_gfs"].as_bool() == Some(true) {
                 r.use_gfs = true;
             } else if no_other_source(j, &why, cat) {
                 r.lines
                     .push((Tone::Warn, text::NO_OTHER_SOURCE.to_string()));
             }
+            if let (Some(id), Some(name)) = (s(&j["offer"], "dataset"), s(&j["offer"], "name")) {
+                r.offer = Some(OfferView {
+                    id,
+                    text: format!(
+                        "Delete oldest ({}, {} MB)?",
+                        base_name(&name),
+                        fmt_mb(j["offer"]["size_mb"].as_f64().unwrap_or(0.0))
+                    ),
+                });
+            }
         }
         _ => {}
     }
     r
+}
+
+/// The rest of a cut download: the same request, that run, yes. `None` when
+/// nothing was kept or the run is not known.
+fn resume_args(j: &Json, started: Option<&[Arg]>) -> Option<Vec<Arg>> {
+    let kept = j["steps_kept"].as_u64().unwrap_or(0);
+    let (true, Some(run), Some(args)) = (kept > 0, s(j, "run"), started) else {
+        return None;
+    };
+    let mut a: Vec<Arg> = args
+        .iter()
+        .filter(|(n, _)| n != "run" && n != "confirmed")
+        .cloned()
+        .collect();
+    a.push(("run".to_string(), Value::Text(run)));
+    a.push(("confirmed".to_string(), Value::Bool(true)));
+    Some(a)
 }
 
 /// A currents model that did not answer: GFS has no currents.
@@ -946,8 +992,7 @@ fn cut(t: &str) -> String {
 /// chip when the panel is closed: a short phrase, or the reason it failed.
 /// `result` is the job's own JSON answer (what the panel reads), or its
 /// error.
-pub fn job_line(name: &str, result: Result<&str, &str>, cat: &Catalogue) -> Result<String, String> {
-    let _ = cat;
+pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String> {
     let j = match result {
         Ok(t) => serde_json::from_str::<Json>(t).unwrap_or(Json::Null),
         Err(why) => return Err(cut(why)),
@@ -1221,6 +1266,10 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         }
         if st.report.use_gfs {
             kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));
+        }
+        if let Some(o) = &st.report.offer {
+            kids.push(status(ids::FULL_OFFER, Tone::Warn, &o.text));
+            kids.push(button(ids::FULL_DELETE, text::DELETE, ButtonStyle::Danger));
         }
     }
     match st.ask {

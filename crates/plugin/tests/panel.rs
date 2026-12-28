@@ -15,7 +15,6 @@ const ALL: &[Permission] = &[
     Permission::Network,
     Permission::Files,
     Permission::RoutesRead,
-    Permission::Notices,
 ];
 const PANEL: &str = "weather";
 const RUN: &str = "2026122100";

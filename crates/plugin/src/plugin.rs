@@ -6,7 +6,7 @@
 
 use crate::area;
 use crate::datasets::{self, OpenCtx, OpenResult, PickedSource};
-use crate::download::{self, Deps, DownloadCtx, GapPacer, NoticeLevel};
+use crate::download::{self, Deps, DownloadCtx, GapPacer};
 use crate::offers::{self, PANEL};
 use crate::panel::{self, Effect, Inputs, PanelState, SavedView};
 use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
@@ -221,9 +221,16 @@ fn drain() -> bool {
     })
 }
 
+/// A call that is not a job: a job still shown as running never ended (it
+/// was cancelled before it ran). True if the panel changed.
+fn lose_job() -> bool {
+    STATE.with(|s| s.borrow_mut().panel.lose_job())
+}
+
 /// Drains the backlog; the panel follows if the chart changed.
 fn drain_and_show() {
-    if drain() {
+    let lost = lose_job();
+    if drain() || lost {
         refresh_saved();
         show_panel();
     }
@@ -279,24 +286,6 @@ fn open_file(job: u64) -> Result<Value, String> {
     Ok(result.to_value())
 }
 
-/// A net failure, named as it is. Into a file, "too large" is the storage
-/// quota; into memory it is the reply.
-fn net_error(e: HostError, to_file: bool) -> download::NetError {
-    match e {
-        HostError::TooLarge if to_file => download::NetError::NoRoom,
-        HostError::TooLarge => download::NetError::TooLarge,
-        HostError::NotAllowed => download::NetError::NotAllowed,
-        other => {
-            let text = format!("{other:?}");
-            if text.to_lowercase().contains("no room") {
-                download::NetError::NoRoom
-            } else {
-                download::NetError::Failed(text)
-            }
-        }
-    }
-}
-
 /// The network, through the host.
 struct HostNet;
 
@@ -309,7 +298,7 @@ impl HostNet {
             body: Vec::new(),
             to_file: to_file.map(str::to_string),
         })
-        .map_err(|e| net_error(e, to_file.is_some()))
+        .map_err(|e| download::net_error(e, to_file.is_some()))
     }
 }
 
@@ -331,21 +320,6 @@ impl download::Job for HostJob {
     }
     fn progress(&self, fraction: Option<f32>, text: &str) {
         report_progress(self.0, fraction, text);
-    }
-    fn notify(&self, level: NoticeLevel, title: &str, text: &str) {
-        // One a minute: a refusal is only logged.
-        let n = Notice {
-            title: title.to_string(),
-            text: text.to_string(),
-            level: match level {
-                NoticeLevel::Info => Level::Info,
-                NoticeLevel::Warning => Level::Warning,
-            },
-            sound: false,
-        };
-        if let Err(e) = notices::raise(&n) {
-            warn(format!("Cannot raise a notice: {e:?}"));
-        }
     }
 }
 
@@ -450,6 +424,7 @@ fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
 
 /// A press in the panel.
 fn panel_press(node: &str, action: UiAction) {
+    lose_job();
     refresh_route();
     let settings = Settings::parse(&settings::get());
     let effect = STATE.with(|s| {
@@ -563,11 +538,10 @@ impl Guest for Weather {
         // to the engine is one short line, which the app shows on the job
         // chip when the panel is closed (or the reason, if it failed).
         job_ended(job, &name, &result);
-        let cat = download::catalogue();
         match &result {
-            Ok(Value::Text(t)) => panel::job_line(&name, Ok(t), cat),
+            Ok(Value::Text(t)) => panel::job_line(&name, Ok(t)),
             Ok(_) => Ok("Done".to_string()),
-            Err(e) => panel::job_line(&name, Err(e), cat),
+            Err(e) => panel::job_line(&name, Err(e)),
         }
         .map(Value::Text)
     }
@@ -578,9 +552,10 @@ impl TimeGuest for Weather {
     // was removed) is forgotten; a replace needs nothing. Either way the
     // call is a chance to put more of the backlog on the chart.
     fn on_time_event(e: TimeEvent) {
+        let lost = lose_job();
         let dropped = matches!(&e, TimeEvent::FieldDropped(id) if field_dropped(id));
         let drained = drain();
-        if dropped || drained {
+        if lost || dropped || drained {
             refresh_saved();
             show_panel();
         }

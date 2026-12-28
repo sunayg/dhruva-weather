@@ -16,7 +16,6 @@ storage_mib = 256
 network = "download forecasts"
 files = "open a GRIB file"
 routes_read = "area around the active route"
-notices = "say when a download finishes while the panel is closed"
 
 [network]
 hosts = ["grib.bosun.io", "nomads.ncep.noaa.gov"]

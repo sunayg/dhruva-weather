@@ -31,12 +31,13 @@ use crate::datasets::{
 use crate::grids;
 use crate::publish::{Clock, FieldSink, Publisher, UnitInfo, Unplaced};
 use crate::store::{self, Appender, Store, StoreError};
-use dhruva_plugin_sdk::prelude::Value;
+use dhruva_plugin_sdk::prelude::{HostError, Value};
 use serde::Serialize;
 use sources::{
-    Area as GeoBox, Catalogue, Fetch, Group, Model, ParamSet, ReplyError, Request, RunInfo, Server,
-    check_reply, estimate_bytes, latest_run, nomads_cycle, plan,
+    Area as GeoBox, Catalogue, Fetch, Group, Model, ParamSet, PlanError, ReplyError, Request,
+    RunInfo, Server, check_reply, estimate_bytes, latest_run, nomads_cycle, plan,
 };
+
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -73,6 +74,28 @@ pub enum NetError {
     NotAllowed,
     /// No answer, or the engine refused.
     Failed(String),
+}
+
+/// A net failure, named as it is. Into a file, "too large" is the storage
+/// quota; into memory it is the reply. The engine says in words when the
+/// plugin may not use the internet or the disk is nearly full.
+pub fn net_error(e: HostError, to_file: bool) -> NetError {
+    match e {
+        HostError::TooLarge if to_file => NetError::NoRoom,
+        HostError::TooLarge => NetError::TooLarge,
+        HostError::NotAllowed => NetError::NotAllowed,
+        other => {
+            let text = format!("{other:?}");
+            let low = text.to_lowercase();
+            if low.contains("internet") {
+                NetError::NotAllowed
+            } else if low.contains("no room") || low.contains("disk is nearly full") {
+                NetError::NoRoom
+            } else {
+                NetError::Failed(text)
+            }
+        }
+    }
 }
 
 /// The network, as far as downloads use it.
@@ -138,19 +161,10 @@ impl Pacer for GapPacer<'_> {
     }
 }
 
-/// How loud a notice is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeLevel {
-    Info,
-    Warning,
-}
-
 /// The job this download runs in.
 pub trait Job {
     fn is_cancelled(&self) -> bool;
     fn progress(&self, fraction: Option<f32>, text: &str);
-    /// Tells the person (the engine allows one a minute and drops the rest).
-    fn notify(&self, level: NoticeLevel, title: &str, text: &str);
 }
 
 /// Everything a download works with.
@@ -481,6 +495,29 @@ pub fn ask_size_mb(req: &Request, ask_above_mb: f64, wall_ms: i64) -> Option<f64
     (bytes <= MAX_FILE_BYTES && bytes as f64 > ask_above_mb * MB).then(|| bytes as f64 / MB)
 }
 
+/// Why the planner refuses a request, in a short phrase (never its sentence).
+pub fn refusal_phrase(e: &PlanError, hours: u32) -> &'static str {
+    match e {
+        PlanError::UnknownModel(_) => "Unknown model",
+        PlanError::BadArea(_) => "Bad area",
+        PlanError::BadStep(_) => "Step not offered",
+        PlanError::TooLong { .. } => "Too long: fewer days",
+        PlanError::AreaTooLarge { .. } if hours >= 72 => "Area too big for 3+ days",
+        PlanError::AreaTooLarge { .. } => TOO_BIG,
+    }
+}
+
+/// The short phrase for why the planner refuses the request, if it does.
+pub fn plan_refusal(req: &Request, wall_ms: i64) -> Option<&'static str> {
+    let probe = RunInfo {
+        run_ms: wall_ms,
+        max_hours: None,
+    };
+    plan(req, catalogue(), probe, None)
+        .err()
+        .map(|e| refusal_phrase(&e, req.hours))
+}
+
 /// What is being downloaded, worked out once.
 struct Task<'a> {
     model: &'a Model,
@@ -544,40 +581,13 @@ const NET_OFF: &str = "Internet off for plugins";
 pub const TOO_BIG: &str = "Too big: smaller area";
 
 /// Runs a download. Always answers with a result; a problem is in `reason`.
-/// A notice goes out when a download ends, finished or failed.
+/// The job chip says how it ended when the panel is closed.
 pub fn download<S: Store, F: FieldSink>(
     d: &mut Deps<S, F>,
     ctx: &DownloadCtx,
     args: &DownloadArgs,
 ) -> DownloadResult {
-    let r = run(d, ctx, args);
-    match r.status {
-        Status::Done => {
-            let what = catalogue()
-                .get(&args.model)
-                .map_or("Forecast", |m| short_title(m));
-            let at = r
-                .run
-                .as_deref()
-                .and_then(|t| t.get(8..10))
-                .map(|h| format!(" {h}Z"))
-                .unwrap_or_default();
-            d.job
-                .notify(NoticeLevel::Info, "Forecast ready", &format!("{what}{at}"));
-        }
-        Status::Failed => d.job.notify(
-            NoticeLevel::Warning,
-            "Download failed",
-            &r.reason
-                .clone()
-                .unwrap_or_default()
-                .chars()
-                .take(280)
-                .collect::<String>(),
-        ),
-        _ => {}
-    }
-    r
+    run(d, ctx, args)
 }
 
 fn run<S: Store, F: FieldSink>(
@@ -611,7 +621,7 @@ fn run<S: Store, F: FieldSink>(
         max_hours: None,
     };
     if let Err(e) = plan(&task.req, cat, probe, None) {
-        return task.failed(e.to_string());
+        return task.failed(refusal_phrase(&e, task.req.hours));
     }
     let bytes = estimate_bytes(&task.req, cat);
     // Too big to keep, however it is asked: refused before any download
@@ -734,7 +744,7 @@ fn attempt<S: Store, F: FieldSink>(
     let cat = catalogue();
     let fetches = match plan(&task.req, cat, *run, None) {
         Ok(f) => f,
-        Err(e) => return Attempt::Finished(task.failed(e.to_string())),
+        Err(e) => return Attempt::Finished(task.failed(refusal_phrase(&e, task.req.hours))),
     };
     let id = dataset_id(task.model, run, &task.req);
     let mut base = task.base(Status::Failed);
@@ -1222,7 +1232,6 @@ mod tests {
     struct FakeJob {
         cancelled: Rc<Cell<bool>>,
         progress: RefCell<Vec<String>>,
-        notices: RefCell<Vec<(NoticeLevel, String, String)>>,
     }
     impl Job for FakeJob {
         fn is_cancelled(&self) -> bool {
@@ -1230,11 +1239,6 @@ mod tests {
         }
         fn progress(&self, _f: Option<f32>, text: &str) {
             self.progress.borrow_mut().push(text.to_string());
-        }
-        fn notify(&self, level: NoticeLevel, title: &str, text: &str) {
-            self.notices
-                .borrow_mut()
-                .push((level, title.to_string(), text.to_string()));
         }
     }
 
@@ -1436,10 +1440,6 @@ mod tests {
         let progress = rig.job.progress.borrow();
         let last_steps = progress.iter().rfind(|t| t.ends_with("steps")).unwrap();
         assert_eq!(last_steps.as_str(), "41 of 41 steps");
-        // One notice, at the end.
-        let n = rig.job.notices.borrow();
-        assert_eq!(n.len(), 1);
-        assert_eq!(n[0].2, "GFS 0.25° 00Z");
     }
 
     #[test]
@@ -1559,7 +1559,6 @@ mod tests {
         assert!(reason(&r).starts_with("About "), "{}", reason(&r));
         assert!(rig.requests().is_empty(), "nothing is asked before the yes");
         assert!(rig.names().is_empty());
-        assert!(rig.job.notices.borrow().is_empty());
 
         // The same with the yes goes ahead (the recorded file is small).
         a.confirmed = true;
@@ -1626,7 +1625,6 @@ mod tests {
         let r = rig.run(&mut net, &old, 10.0);
         assert_eq!(r.status, Status::Done, "{r:?}");
         rig.log.borrow_mut().clear();
-        rig.job.notices.borrow_mut().clear();
         rig.sink.borrow_mut().calls.clear();
         r.dataset.unwrap()
     }
@@ -1676,8 +1674,6 @@ mod tests {
             datasets::saved_state(&rig.store, &old),
             SavedState::Complete(_)
         ));
-        // A stop is the person's own doing: no notice.
-        assert!(rig.job.notices.borrow().is_empty());
     }
 
     #[test]
@@ -1855,6 +1851,27 @@ mod tests {
     }
 
     #[test]
+    fn the_planners_refusal_is_a_short_phrase() {
+        let rig = Rig::new();
+        let mut a = bosun_args();
+        a.area = Some(GeoBox {
+            south: -60.0,
+            north: 60.0,
+            west: -90.0,
+            east: 90.0,
+        });
+        a.days = 3;
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(reason(&r), "Area too big for 3+ days", "{r:?}");
+        assert!(rig.requests().is_empty());
+        let mut bad = bosun_args();
+        bad.step_h = 4;
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        assert_eq!(reason(&rig.run(&mut net, &bad, 10.0)), "Step not offered");
+    }
+
+    #[test]
     fn a_net_error_is_named_as_it_is() {
         for (e, want, offer) in [
             (NetError::TooLarge, "grib.bosun.io: reply too large", true),
@@ -1883,6 +1900,30 @@ mod tests {
             reason(&rig.run(&mut net, &a, 10.0)),
             "Internet off for plugins"
         );
+    }
+
+    #[test]
+    fn the_engines_own_words_are_mapped() {
+        use dhruva_plugin_sdk::prelude::HostError;
+        let un = |t: &str| HostError::Unavailable(t.to_string());
+        for to_file in [false, true] {
+            assert_eq!(
+                net_error(un("Plugins may not use the internet"), to_file),
+                NetError::NotAllowed
+            );
+            assert_eq!(
+                net_error(un("The disk is nearly full"), to_file),
+                NetError::NoRoom
+            );
+            assert_eq!(net_error(un("no room"), to_file), NetError::NoRoom);
+            assert!(matches!(
+                net_error(un("Connection reset"), to_file),
+                NetError::Failed(_)
+            ));
+        }
+        assert_eq!(net_error(HostError::TooLarge, true), NetError::NoRoom);
+        assert_eq!(net_error(HostError::TooLarge, false), NetError::TooLarge);
+        assert_eq!(net_error(HostError::NotAllowed, true), NetError::NotAllowed);
     }
 
     #[test]
@@ -1983,10 +2024,6 @@ mod tests {
         );
         assert_eq!(rig.sink.borrow().datasets(), [old]);
         assert!(rig.sink.borrow().calls.iter().all(|c| c == "list"));
-        // A notice says it failed.
-        let n = rig.job.notices.borrow();
-        assert_eq!(n.len(), 1);
-        assert_eq!(n[0].0, NoticeLevel::Warning);
     }
 
     #[test]
@@ -2125,8 +2162,6 @@ mod tests {
             ["GET https://grib.bosun.io/models".to_string()]
         );
         assert!(rig.sink.borrow().calls.is_empty());
-        // No notice for nothing.
-        assert_eq!(rig.job.notices.borrow().len(), 1);
 
         // A newer run is fetched.
         let newer = MODELS.replace("2026122100", "2026122112");

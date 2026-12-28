@@ -24,7 +24,6 @@ const ALL: &[Permission] = &[
     Permission::Network,
     Permission::Files,
     Permission::RoutesRead,
-    Permission::Notices,
 ];
 const RUN: &str = "2026122100";
 const MODELS: &str =
@@ -247,10 +246,9 @@ fn bosun_download_single_file_published() {
         );
     }
     assert!(files.iter().all(|n| !n.contains("dl-")), "{files:?}");
-    // One notice, and nothing was asked that was not recorded.
-    let n = kit.notices();
-    assert_eq!(n.len(), 1, "{n:?}");
-    assert!(n[0].value.text.starts_with("ECMWF IFS 0.25°"));
+    // No notice (the job chip says it), and nothing was asked that was not
+    // recorded.
+    assert!(kit.notices().is_empty(), "{:?}", kit.notices());
     assert!(kit.unrecorded_fetches().is_empty());
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     // The same download again is a no-op, with only `/models` asked for.
@@ -303,7 +301,7 @@ fn nomads_download_publishes_every_step() {
         progress.contains(&"5 of 5 steps".to_string()),
         "{progress:?}"
     );
-    assert_eq!(kit.notices().len(), 1);
+    assert!(kit.notices().is_empty());
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
 
@@ -326,9 +324,7 @@ fn bosun_400_reason_shown_and_gfs_offered() {
     );
     assert!(kit.published_fields().is_empty());
     assert!(files_in(&kit).is_empty(), "{:?}", files_in(&kit));
-    let n = kit.notices();
-    assert_eq!(n.len(), 1);
-    assert_eq!(n[0].value.title, "Download failed");
+    assert!(kit.notices().is_empty(), "{:?}", kit.notices());
 }
 
 #[test]
@@ -485,8 +481,7 @@ fn cancel_keeps_finished_steps_and_old_forecast() {
             .iter()
             .any(|n| n.ends_with(&format!("{old_id}/index.json")))
     );
-    // A stop is no news: only the first download raised a notice.
-    assert_eq!(kit.notices().len(), 1);
+    assert!(kit.notices().is_empty());
 }
 
 #[test]

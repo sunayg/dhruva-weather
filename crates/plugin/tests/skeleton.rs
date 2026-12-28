@@ -10,7 +10,6 @@ const ALL: &[Permission] = &[
     Permission::Network,
     Permission::Files,
     Permission::RoutesRead,
-    Permission::Notices,
 ];
 
 fn wasm_path() -> PathBuf {
@@ -55,7 +54,7 @@ fn manifest_has_no_position_permission() {
     );
     let mut names: Vec<_> = perms.keys().map(String::as_str).collect();
     names.sort();
-    assert_eq!(names, ["files", "network", "notices", "routes_read"]);
+    assert_eq!(names, ["files", "network", "routes_read"]);
     for (name, why) in perms {
         let why = why.as_str().expect("a reason is text");
         assert!(why.len() > 10, "{name}: give a plain reason");
