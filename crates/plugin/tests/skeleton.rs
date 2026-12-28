@@ -135,12 +135,10 @@ fn offers_jobs_and_settings() {
     }
     assert!(panel.children.is_empty());
 
-    // Jobs are stubs: a plain error, never a crash.
-    for name in ["download", "open-file", "delete-dataset"] {
-        match kit.job(1, name, &[]) {
-            Err(CallError::Failed(t)) => assert!(t.contains("not built yet"), "{name}: {t}"),
-            other => panic!("{name}: want a plain error, got {other:?}"),
-        }
+    // Download is still a stub: a plain error, never a crash.
+    match kit.job(1, "download", &[]) {
+        Err(CallError::Failed(t)) => assert!(t.contains("not built yet"), "download: {t}"),
+        other => panic!("download: want a plain error, got {other:?}"),
     }
     // Field events are accepted and ignored for now.
     kit.field_dropped("x").expect("field-dropped is accepted");

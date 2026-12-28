@@ -5,8 +5,15 @@
 //! Offers and settings build on the host too, so they have native tests. The
 //! plugin itself (the guest exports) only builds for the component target.
 
+pub mod datasets;
+pub mod grids;
 pub mod offers;
+pub mod publish;
 pub mod settings;
+pub mod store;
+
+#[cfg(test)]
+mod testing;
 
 #[cfg(target_arch = "wasm32")]
 mod plugin;

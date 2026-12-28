@@ -1,16 +1,269 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The plugin: glue between the host API and the rest of the crate.
+//!
+//! The logic is in `datasets.rs` and `publish.rs` and runs natively in tests.
+//! Here the host's calls are made to fit their small traits.
 
+use crate::datasets::{self, OpenCtx, OpenResult, PickedSource};
 use crate::offers::{self, PANEL};
+use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
+use crate::settings::Settings;
+use crate::store::{Store, StoreError};
+use dhruva_plugin_sdk::dhruva::plugin::fields::FieldMeta;
+use dhruva_plugin_sdk::dhruva::plugin::storage as raw;
 use dhruva_plugin_sdk::prelude::*;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const NOT_BUILT: &str = "Weather cannot do this yet: it is not built yet.";
+/// File types the picker offers.
+const EXTENSIONS: [&str; 6] = ["grb", "grb2", "grib", "grib2", "gz", "bz2"];
 
 fn warn(text: String) {
     log::log(&LogLine {
         level: LogLevel::Warn,
         text,
     });
+}
+
+/// Tries a storage call again while the engine says `busy`.
+fn retry<T>(mut f: impl FnMut() -> Result<T, HostError>) -> Result<T, HostError> {
+    let mut wait = Duration::from_millis(10);
+    for _ in 0..5 {
+        match f() {
+            Err(HostError::Busy) => {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+    f()
+}
+
+fn store_error(e: HostError) -> StoreError {
+    match e {
+        HostError::TooLarge => StoreError::NoRoom,
+        HostError::Unavailable(m) if m.starts_with("no room") => StoreError::NoRoom,
+        HostError::Busy => StoreError::Busy,
+        HostError::InvalidInput(m) if m.contains("no such file") => StoreError::Missing(m),
+        other => StoreError::Other(format!("{other:?}")),
+    }
+}
+
+/// The plugin's data folder, through the host.
+struct HostStore;
+
+impl Store for HostStore {
+    fn read(&self, name: &str, offset: u64, len: u32) -> Result<Vec<u8>, StoreError> {
+        retry(|| raw::read(name, offset, len)).map_err(store_error)
+    }
+    fn write(&self, name: &str, offset: u64, data: &[u8]) -> Result<(), StoreError> {
+        retry(|| raw::write(name, offset, data)).map_err(store_error)
+    }
+    fn size(&self, name: &str) -> Result<Option<u64>, StoreError> {
+        retry(|| raw::size(name)).map_err(store_error)
+    }
+    fn list(&self) -> Result<Vec<(String, u64)>, StoreError> {
+        retry(raw::list)
+            .map(|v| v.into_iter().map(|f| (f.name, f.size_bytes)).collect())
+            .map_err(store_error)
+    }
+    fn remove(&self, name: &str) -> Result<(), StoreError> {
+        retry(|| raw::remove(name)).map_err(store_error)
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<(), StoreError> {
+        retry(|| raw::rename(from, to)).map_err(store_error)
+    }
+    fn set_size(&self, name: &str, size: u64) -> Result<(), StoreError> {
+        retry(|| raw::set_size(name, size)).map_err(store_error)
+    }
+}
+
+fn sink_error(e: HostError) -> SinkError {
+    match e {
+        HostError::TooLarge => SinkError::TooLarge,
+        HostError::Busy | HostError::RateLimited => SinkError::Busy,
+        HostError::InvalidInput(m) => SinkError::Invalid(m),
+        other => SinkError::Other(format!("{other:?}")),
+    }
+}
+
+/// The engine's field store, through the host.
+struct HostSink;
+
+impl FieldSink for HostSink {
+    fn list(&mut self) -> Result<Vec<(String, FieldMeta)>, SinkError> {
+        fields::list_fields()
+            .map(|v| v.into_iter().map(|f| (f.id, f.meta)).collect())
+            .map_err(sink_error)
+    }
+    fn publish(&mut self, meta: FieldMeta, grids: Vec<fields::Grid>) -> Result<String, SinkError> {
+        fields::publish(&meta, &grids).map_err(sink_error)
+    }
+    fn replace(
+        &mut self,
+        id: &str,
+        meta: FieldMeta,
+        grids: Vec<fields::Grid>,
+    ) -> Result<(), SinkError> {
+        fields::replace(id, &meta, &grids).map_err(sink_error)
+    }
+    fn remove(&mut self, id: &str) -> Result<(), SinkError> {
+        fields::remove(id).map_err(sink_error)
+    }
+    fn remove_dataset(&mut self, dataset: &str) -> Result<(), SinkError> {
+        fields::remove_dataset(dataset).map_err(sink_error)
+    }
+}
+
+/// Milliseconds on a clock that only goes forward.
+struct Mono;
+
+impl Clock for Mono {
+    fn now_ms(&self) -> u64 {
+        thread_local! { static START: Instant = Instant::now(); }
+        START.with(|s| s.elapsed().as_millis() as u64)
+    }
+}
+
+fn wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+struct Picked(files::PickedFile);
+
+impl PickedSource for Picked {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+    fn size(&self) -> u64 {
+        self.0.size_bytes()
+    }
+    fn read(&self, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+        self.0.read(offset, len).map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// What the plugin remembers between calls.
+#[derive(Default)]
+struct State {
+    /// Fields still waiting to go on the chart (start-up ran out of time).
+    publisher: Option<Publisher>,
+    /// Datasets with fields on the chart.
+    shown: BTreeSet<String>,
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+/// Puts the saved forecasts on the chart, within the time `init` has.
+fn publish_saved() {
+    let store = HostStore;
+    let listing = match datasets::list_datasets(&store) {
+        Ok(l) => l,
+        Err(e) => return warn(format!("Cannot list the saved forecasts: {e}")),
+    };
+    for b in &listing.bad {
+        warn(format!(
+            "Saved forecast {} cannot be used: {}",
+            b.name, b.reason
+        ));
+    }
+    let index: Vec<_> = listing.datasets.iter().map(|s| s.index.clone()).collect();
+    let mut p = Publisher::new(publish::plan_units(&index));
+    let report = p.step(&store, &mut HostSink, &Mono, publish::INIT_BUDGET_MS);
+    for b in &report.bad {
+        warn(format!(
+            "Saved forecast {} cannot be used: {}",
+            b.name, b.reason
+        ));
+    }
+    STATE.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut() {
+            st.shown.extend(p.shown_datasets());
+            st.publisher = Some(p);
+        }
+    });
+}
+
+/// Puts a little more of what is waiting on the chart. Called from every
+/// call the plugin gets; does nothing when nothing waits.
+fn drain() {
+    STATE.with(|s| {
+        let Ok(mut st) = s.try_borrow_mut() else {
+            return;
+        };
+        let st = &mut *st;
+        let Some(p) = st.publisher.as_mut() else {
+            return;
+        };
+        if p.remaining() == 0 {
+            return;
+        }
+        let report = p.step(&HostStore, &mut HostSink, &Mono, publish::CALL_BUDGET_MS);
+        for b in &report.bad {
+            warn(format!(
+                "Saved forecast {} cannot be used: {}",
+                b.name, b.reason
+            ));
+        }
+        st.shown
+            .extend(report.published.iter().map(|u| u.dataset.clone()));
+    });
+}
+
+fn open_file(job: u64) -> Result<Value, String> {
+    let exts: Vec<String> = EXTENSIONS.iter().map(|e| (*e).to_string()).collect();
+    let picked = match files::pick_file("Open GRIB file", &exts) {
+        Ok(Some(f)) => Picked(f),
+        Ok(None) => return Ok(OpenResult::cancelled().to_value()),
+        Err(e) => {
+            return Ok(
+                OpenResult::failed(None, format!("Cannot open the file picker: {e:?}")).to_value(),
+            );
+        }
+    };
+    let keep_mb = Settings::parse(&settings::get()).keep_mb;
+    let on_chart = STATE.with(|s| s.borrow().shown.clone());
+    let ctx = OpenCtx {
+        keep_mb,
+        on_chart: &on_chart,
+        wall_ms: wall_ms(),
+    };
+    let progress = |t: &str| {
+        let _ = jobs::progress(job, None, t);
+    };
+    let result = datasets::open_file(&HostStore, &mut HostSink, &Mono, &picked, &ctx, &progress);
+    if let Some(id) = result.dataset.as_ref()
+        && !result.on_chart.is_empty()
+    {
+        STATE.with(|s| s.borrow_mut().shown.insert(id.clone()));
+    }
+    Ok(result.to_value())
+}
+
+fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
+    let id = args
+        .iter()
+        .find_map(|(n, v)| match v {
+            Value::Text(t) if n == "dataset" => Some(t.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "Say which forecast to delete (argument \"dataset\").".to_string())?;
+    let r = datasets::delete_dataset(&HostStore, &mut HostSink, &id)?;
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.shown.remove(&id);
+        if let Some(p) = st.publisher.as_mut() {
+            p.forget(&id);
+        }
+    });
+    Ok(r.to_value())
 }
 
 struct Weather;
@@ -21,30 +274,39 @@ impl Guest for Weather {
         if let Err(e) = ui::set_panel(PANEL, &offers::placeholder_panel()) {
             warn(format!("Cannot set the panel: {e:?}"));
         }
+        publish_saved();
         Ok(offers::offers())
     }
 
-    fn on_event(_e: Event) {}
+    fn on_event(_e: Event) {
+        drain();
+    }
 
-    fn on_ui(_panel: String, _node: String, _action: UiAction) {}
+    fn on_ui(_panel: String, _node: String, _action: UiAction) {
+        drain();
+    }
 
     fn run_command(name: String, _args: Vec<Arg>) -> Result<Value, String> {
         Err(format!("unknown command {name}"))
     }
 
-    fn run_job(_job: u64, name: String, _args: Vec<Arg>) -> Result<Value, String> {
+    fn run_job(job: u64, name: String, args: Vec<Arg>) -> Result<Value, String> {
         match name.as_str() {
-            offers::JOB_DOWNLOAD | offers::JOB_OPEN_FILE | offers::JOB_DELETE_DATASET => {
-                Err(NOT_BUILT.to_string())
-            }
+            offers::JOB_OPEN_FILE => open_file(job),
+            offers::JOB_DELETE_DATASET => delete_dataset(&args),
+            offers::JOB_DOWNLOAD => Err(NOT_BUILT.to_string()),
             other => Err(format!("unknown job {other}")),
         }
     }
 }
 
 impl TimeGuest for Weather {
-    // Field events arrive here. Nothing to do until the field list exists.
-    fn on_time_event(_e: TimeEvent) {}
+    // Field events arrive here. A drop or a replace needs nothing from the
+    // plugin yet; the call is a chance to put more of the backlog on the
+    // chart.
+    fn on_time_event(_e: TimeEvent) {
+        drain();
+    }
 }
 
 dhruva_plugin_sdk::export_plugin_with_time!(Weather);
