@@ -223,7 +223,7 @@ fn bosun_download_single_file_published() {
     assert_eq!(wind.dataset, id);
     assert_eq!(
         wind.source,
-        "ECMWF IFS 0.25° · ECMWF IFS, CC BY 4.0 · via grib.bosun.io"
+        "ECMWF IFS 0.25° · ECMWF, CC BY 4.0 · via grib.bosun.io"
     );
     assert!(fields.iter().any(|f| q(f) == "PressureMslPa"));
     // The download is the saved file; its fields are saved with it.
@@ -238,11 +238,7 @@ fn bosun_download_single_file_published() {
     // One notice, and nothing was asked that was not recorded.
     let n = kit.notices();
     assert_eq!(n.len(), 1, "{n:?}");
-    assert!(
-        n[0].value
-            .text
-            .starts_with("Forecast ready: ECMWF IFS 0.25°")
-    );
+    assert!(n[0].value.text.starts_with("ECMWF IFS 0.25°"));
     assert!(kit.unrecorded_fetches().is_empty());
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     // The same download again is a no-op, with only `/models` asked for.
@@ -370,7 +366,8 @@ fn html_reply_refused() {
     assert_eq!(r["offer_gfs"], false);
     assert_eq!(
         (r["steps_kept"].as_u64(), r["of"].as_u64()),
-        (Some(1), Some(5))
+        (Some(2), Some(5)),
+        "the last step, fetched first, and step 1"
     );
     let files = files_in(&kit);
     assert!(files.iter().all(|n| !n.contains("dl-")), "{files:?}");
@@ -392,9 +389,10 @@ fn _429_stops_no_retry() {
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
     assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["reason"], "NOAA: too many requests. Try later.");
+    assert_eq!(r["reason"], "NOAA: too many requests");
     assert_eq!(r["source"], "nomads.ncep.noaa.gov");
-    assert_eq!(r["steps_kept"], 2);
+    // The last step is fetched first, then 1 and 2; step 3 is refused.
+    assert_eq!(r["steps_kept"], 3);
     assert!(kit.published_fields().is_empty());
 }
 
@@ -416,7 +414,7 @@ fn resume_fetches_only_missing() {
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = result(kit.job(1, "download", &gfs_args(&[])).unwrap());
     assert_eq!(r["status"], "failed", "{r}");
-    assert_eq!(r["steps_kept"], 2);
+    assert_eq!(r["steps_kept"], 3, "the last step, then 1 and 2");
     assert!(kit.published_fields().is_empty());
     // Resume: same request, and the run the failure named.
     let run = r["run"].as_str().unwrap().to_string();
@@ -474,7 +472,7 @@ fn cancel_keeps_finished_steps_and_old_forecast() {
         (r["steps_kept"].as_u64(), r["of"].as_u64()),
         (Some(0), Some(5))
     );
-    assert_eq!(r["reason"], "Stopped. 0 of 5 kept.");
+    assert_eq!(r["reason"], "Stopped: 0 of 5 steps kept");
     // The old forecast is still published, whole, and still saved.
     let fields = kit.published_fields();
     assert_eq!(fields.len(), shown);

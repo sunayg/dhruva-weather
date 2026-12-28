@@ -154,6 +154,9 @@ impl PickedSource for Picked {
 #[derive(Default)]
 struct State {
     publisher: Publisher,
+    /// When the last NOAA request started (on `Mono`): a job that follows a
+    /// stop keeps the gap.
+    last_nomads_ms: Option<u64>,
 }
 
 thread_local! {
@@ -229,7 +232,8 @@ fn open_file(job: u64) -> Result<Value, String> {
         Ok(Some(f)) => Picked(f),
         Ok(None) => return Ok(OpenResult::cancelled().to_value()),
         Err(e) => {
-            return Ok(OpenResult::failed(None, format!("No file picker: {e:?}")).to_value());
+            warn(format!("File picker: {e:?}"));
+            return Ok(OpenResult::failed(None, "Can't open file picker".to_string()).to_value());
         }
     };
     let keep_mb = Settings::parse(&settings::get()).keep_mb;
@@ -257,12 +261,21 @@ fn open_file(job: u64) -> Result<Value, String> {
     Ok(result.to_value())
 }
 
-fn net_error(e: HostError) -> download::NetError {
-    let text = format!("{e:?}");
-    if matches!(e, HostError::TooLarge) || text.to_lowercase().contains("no room") {
-        download::NetError::NoRoom
-    } else {
-        download::NetError::Failed(text)
+/// A net failure, named as it is. Into a file, "too large" is the storage
+/// quota; into memory it is the reply.
+fn net_error(e: HostError, to_file: bool) -> download::NetError {
+    match e {
+        HostError::TooLarge if to_file => download::NetError::NoRoom,
+        HostError::TooLarge => download::NetError::TooLarge,
+        HostError::NotAllowed => download::NetError::NotAllowed,
+        other => {
+            let text = format!("{other:?}");
+            if text.to_lowercase().contains("no room") {
+                download::NetError::NoRoom
+            } else {
+                download::NetError::Failed(text)
+            }
+        }
     }
 }
 
@@ -278,7 +291,7 @@ impl HostNet {
             body: Vec::new(),
             to_file: to_file.map(str::to_string),
         })
-        .map_err(net_error)
+        .map_err(|e| net_error(e, to_file.is_some()))
     }
 }
 
@@ -350,7 +363,8 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
         on_chart: &on_chart,
     };
     let sleep = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
-    let mut pacer = GapPacer::new(&Mono, &sleep, download::NOMADS_GAP_MS);
+    let mut pacer = GapPacer::new(&Mono, &sleep, download::NOMADS_GAP_MS)
+        .after(STATE.with(|s| s.borrow().last_nomads_ms));
     let result = download::download(
         &mut Deps {
             store: &HostStore,
@@ -364,7 +378,12 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
         &ctx,
         &a,
     );
-    STATE.with(|s| s.borrow_mut().publisher = backlog);
+    let last = pacer.last_start_ms();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.publisher = backlog;
+        s.last_nomads_ms = last.or(s.last_nomads_ms);
+    });
     Ok(result.to_value())
 }
 

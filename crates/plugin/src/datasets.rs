@@ -761,7 +761,7 @@ pub fn open_file<S: Store, F: FieldSink>(
                 break;
             }
             SavedState::Unreadable(_) => {
-                return OpenResult::failed(some_name, "Storage busy. Try again.".to_string());
+                return OpenResult::failed(some_name, "Storage busy".to_string());
             }
         }
     }
@@ -771,7 +771,7 @@ pub fn open_file<S: Store, F: FieldSink>(
     let had_files = match files_of(store, &id) {
         Ok(f) => !f.is_empty(),
         Err(_) => {
-            return OpenResult::failed(some_name, "Storage busy. Try again.");
+            return OpenResult::failed(some_name, "Storage busy");
         }
     };
 
@@ -947,7 +947,7 @@ pub fn put_on_chart<S: Store, F: FieldSink>(
         ..PutOnChart::default()
     };
     if report.full {
-        r.reason = Some("Chart full. Saved, not shown.".to_string());
+        r.reason = Some("Saved, not on chart".to_string());
     } else if !r.not_on_chart.is_empty() {
         r.reason = Some("Some not shown".to_string());
     } else if !r.waiting.is_empty() {
@@ -1372,7 +1372,10 @@ mod tests {
             200.0,
         );
         assert_eq!(b.status, Status::Failed, "{b:?}");
-        assert!(b.reason.as_deref().unwrap().contains("Try again"), "{b:?}");
+        assert!(
+            b.reason.as_deref().unwrap().contains("Storage busy"),
+            "{b:?}"
+        );
         *store.fail_size.borrow_mut() = None;
         assert_eq!(snapshot(&store), before, "nothing was touched");
     }
@@ -1733,7 +1736,7 @@ mod tests {
         assert!(r.on_chart.is_empty());
         assert!(!r.not_on_chart.is_empty());
         assert!(
-            r.reason.as_deref().unwrap().contains("full"),
+            r.reason.as_deref().unwrap().contains("not on chart"),
             "{:?}",
             r.reason
         );
