@@ -148,17 +148,24 @@ impl PickedSource for Picked {
     }
 }
 
-/// What the plugin remembers between calls.
+/// What the plugin remembers between calls: the fields still waiting to go
+/// on the chart, and which datasets are on it.
 #[derive(Default)]
 struct State {
-    /// Fields still waiting to go on the chart (start-up ran out of time).
-    publisher: Option<Publisher>,
-    /// Datasets with fields on the chart.
-    shown: BTreeSet<String>,
+    publisher: Publisher,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn warn_bad(report: &publish::Report) {
+    for b in &report.bad {
+        warn(format!(
+            "Saved forecast {} cannot be used: {}",
+            b.name, b.reason
+        ));
+    }
 }
 
 /// Puts the saved forecasts on the chart, within the time `init` has.
@@ -177,16 +184,10 @@ fn publish_saved() {
     let index: Vec<_> = listing.datasets.iter().map(|s| s.index.clone()).collect();
     let mut p = Publisher::new(publish::plan_units(&index));
     let report = p.step(&store, &mut HostSink, &Mono, publish::INIT_BUDGET_MS);
-    for b in &report.bad {
-        warn(format!(
-            "Saved forecast {} cannot be used: {}",
-            b.name, b.reason
-        ));
-    }
+    warn_bad(&report);
     STATE.with(|s| {
         if let Ok(mut st) = s.try_borrow_mut() {
-            st.shown.extend(p.shown_datasets());
-            st.publisher = Some(p);
+            st.publisher = p;
         }
     });
 }
@@ -198,22 +199,26 @@ fn drain() {
         let Ok(mut st) = s.try_borrow_mut() else {
             return;
         };
-        let st = &mut *st;
-        let Some(p) = st.publisher.as_mut() else {
-            return;
-        };
+        let p = &mut st.publisher;
         if p.remaining() == 0 {
             return;
         }
         let report = p.step(&HostStore, &mut HostSink, &Mono, publish::CALL_BUDGET_MS);
-        for b in &report.bad {
+        warn_bad(&report);
+    });
+}
+
+/// The store dropped one of our fields to make room (or it was removed):
+/// forget that it is on the chart.
+fn field_dropped(id: &str) {
+    STATE.with(|s| {
+        if let Ok(mut st) = s.try_borrow_mut()
+            && let Some(dataset) = st.publisher.dropped(id)
+        {
             warn(format!(
-                "Saved forecast {} cannot be used: {}",
-                b.name, b.reason
+                "The forecast {dataset} was taken off the chart to make room."
             ));
         }
-        st.shown
-            .extend(report.published.iter().map(|u| u.dataset.clone()));
     });
 }
 
@@ -229,7 +234,9 @@ fn open_file(job: u64) -> Result<Value, String> {
         }
     };
     let keep_mb = Settings::parse(&settings::get()).keep_mb;
-    let on_chart = STATE.with(|s| s.borrow().shown.clone());
+    // The backlog is taken out while the file opens, and put back after.
+    let mut backlog = STATE.with(|s| std::mem::take(&mut s.borrow_mut().publisher));
+    let on_chart: BTreeSet<String> = backlog.shown_datasets();
     let ctx = OpenCtx {
         keep_mb,
         on_chart: &on_chart,
@@ -238,12 +245,16 @@ fn open_file(job: u64) -> Result<Value, String> {
     let progress = |t: &str| {
         let _ = jobs::progress(job, None, t);
     };
-    let result = datasets::open_file(&HostStore, &mut HostSink, &Mono, &picked, &ctx, &progress);
-    if let Some(id) = result.dataset.as_ref()
-        && !result.on_chart.is_empty()
-    {
-        STATE.with(|s| s.borrow_mut().shown.insert(id.clone()));
-    }
+    let result = datasets::open_file(
+        &HostStore,
+        &mut HostSink,
+        &Mono,
+        &picked,
+        &ctx,
+        &mut backlog,
+        &progress,
+    );
+    STATE.with(|s| s.borrow_mut().publisher = backlog);
     Ok(result.to_value())
 }
 
@@ -256,13 +267,7 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
         })
         .ok_or_else(|| "Say which forecast to delete (argument \"dataset\").".to_string())?;
     let r = datasets::delete_dataset(&HostStore, &mut HostSink, &id)?;
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        st.shown.remove(&id);
-        if let Some(p) = st.publisher.as_mut() {
-            p.forget(&id);
-        }
-    });
+    STATE.with(|s| s.borrow_mut().publisher.forget(&id));
     Ok(r.to_value())
 }
 
@@ -301,10 +306,13 @@ impl Guest for Weather {
 }
 
 impl TimeGuest for Weather {
-    // Field events arrive here. A drop or a replace needs nothing from the
-    // plugin yet; the call is a chance to put more of the backlog on the
-    // chart.
-    fn on_time_event(_e: TimeEvent) {
+    // Field events arrive here. A dropped field (the store made room, or it
+    // was removed) is forgotten; a replace needs nothing. Either way the
+    // call is a chance to put more of the backlog on the chart.
+    fn on_time_event(e: TimeEvent) {
+        if let TimeEvent::FieldDropped(id) = &e {
+            field_dropped(id);
+        }
         drain();
     }
 }

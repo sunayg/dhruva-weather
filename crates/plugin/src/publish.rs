@@ -63,24 +63,15 @@ fn sdk_quantity(q: Quantity) -> Sdk {
 /// What `fields.publish` takes for one stored field. Grids are cut from the
 /// stored values; nothing else is changed.
 pub fn request(dataset: &str, source: &str, run_ms: i64, f: &PubField) -> (FieldMeta, Vec<Grid>) {
-    // A file that does not say when its run was: use its first time.
-    let run = if run_ms > 0 {
-        run_ms
-    } else {
-        f.valid_ms.first().copied().unwrap_or(0)
-    };
-    let meta = FieldMeta {
-        dataset: dataset.to_string(),
-        quantity: sdk_quantity(f.quantity),
-        level: match f.height_m {
-            Some(h) => FieldLevel::HeightM(f64::from(h)),
-            None => FieldLevel::Surface,
-        },
-        part: f.part,
-        run_time_ms: run,
-        valid_times_ms: f.valid_ms.clone(),
-        source: source.to_string(),
-    };
+    let meta = meta_for(
+        dataset,
+        source,
+        run_ms,
+        f.quantity,
+        f.height_m,
+        f.part,
+        f.valid_ms.clone(),
+    );
     let area = Bbox {
         south_deg: f.south,
         west_deg: f.west,
@@ -100,6 +91,120 @@ pub fn request(dataset: &str, source: &str, run_ms: i64, f: &PubField) -> (Field
     (meta, grids)
 }
 
+/// The meta of a stored field. A file that does not say when its run was
+/// uses its first time.
+fn meta_for(
+    dataset: &str,
+    source: &str,
+    run_ms: i64,
+    quantity: Quantity,
+    height_m: Option<f32>,
+    part: u8,
+    valid_ms: Vec<i64>,
+) -> FieldMeta {
+    let run = if run_ms > 0 {
+        run_ms
+    } else {
+        valid_ms.first().copied().unwrap_or(0)
+    };
+    FieldMeta {
+        dataset: dataset.to_string(),
+        quantity: sdk_quantity(quantity),
+        level: match height_m {
+            Some(h) => FieldLevel::HeightM(f64::from(h)),
+            None => FieldLevel::Surface,
+        },
+        part,
+        run_time_ms: run,
+        valid_times_ms: valid_ms,
+        source: source.to_string(),
+    }
+}
+
+/// Why a stored field could not be read.
+enum ReadError {
+    /// The saved data is damaged.
+    Bad(String),
+    /// It is more than the plugin will hold.
+    TooBig(String),
+}
+
+/// One stored field, as the grids the store takes. The head is read first;
+/// then each step's values go straight from storage into a vector of
+/// exactly their size, so the field is in memory once (and a part of a MiB
+/// besides), never as bytes, as values and as grids together.
+fn read_field<S: Store>(
+    store: &S,
+    path: &str,
+    entry: &FieldEntry,
+) -> Result<(grids::RecordHead, Vec<Grid>), ReadError> {
+    let comps: u64 = if entry.quantity.is_vector() { 2 } else { 1 };
+    let bytes =
+        4 * comps * u64::from(entry.columns) * u64::from(entry.rows) * u64::from(entry.steps);
+    if bytes > grids::MAX_FIELD_BYTES || entry.len > grids::MAX_FIELD_BYTES + grids::MAX_HEAD as u64
+    {
+        return Err(ReadError::TooBig(format!(
+            "is too big to keep ({} MB; the most is {} MB)",
+            bytes.max(entry.len) / 1_000_000,
+            grids::MAX_FIELD_BYTES / 1_000_000
+        )));
+    }
+    if entry.steps as usize > grids::MAX_STEPS {
+        return Err(ReadError::Bad("the saved field has too many steps".into()));
+    }
+    let head_len = (grids::RECORD_FIXED as u64 + 8 * u64::from(entry.steps)).min(entry.len);
+    let head_bytes = store::read_range(store, path, entry.offset, head_len)
+        .map_err(|e| ReadError::Bad(e.to_string()))?;
+    let head = grids::decode_head(&head_bytes, entry.len).map_err(|e| ReadError::Bad(e.0))?;
+    if head.quantity != entry.quantity
+        || head.part != entry.part
+        || head.columns != entry.columns
+        || head.rows != entry.rows
+        || head.steps() as u32 != entry.steps
+    {
+        return Err(ReadError::Bad(
+            "the saved fields do not match their index".to_string(),
+        ));
+    }
+    let area = Bbox {
+        south_deg: head.south,
+        west_deg: head.west,
+        north_deg: head.north,
+        east_deg: head.east,
+    };
+    let per = head.per_grid();
+    let mut grids = Vec::with_capacity(head.steps());
+    for step in 0..head.steps() {
+        let mut values: Vec<f32> = Vec::with_capacity(per);
+        let from = entry.offset + head.values_at + 4 * (step * per) as u64;
+        let mut got = 0u64;
+        let total = 4 * per as u64;
+        while got < total {
+            let want = (total - got).min(store::PART as u64) as u32;
+            let part = store
+                .read(path, from + got, want)
+                .map_err(|e| ReadError::Bad(e.to_string()))?;
+            if part.is_empty() || part.len() > want as usize || part.len() % 4 != 0 {
+                return Err(ReadError::Bad("the saved fields are cut short".into()));
+            }
+            values.extend(
+                part.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
+            );
+            got += part.len() as u64;
+        }
+        grids.push(Grid {
+            area,
+            columns: head.columns,
+            rows: head.rows,
+            values,
+        });
+    }
+    Ok((head, grids))
+}
+
 /// What a field is, in the store: dataset, quantity, level and part.
 fn identity(m: &FieldMeta) -> String {
     format!("{}|{:?}|{:?}|{}", m.dataset, m.quantity, m.level, m.part)
@@ -116,6 +221,8 @@ pub struct Unit {
     pub height_m: Option<f32>,
     /// Part 0 first, then part 1 if there is one.
     pub entries: Vec<FieldEntry>,
+    /// An older run, kept only for the times the newest does not cover.
+    pub fill_in: bool,
 }
 
 impl Unit {
@@ -207,6 +314,7 @@ pub fn plan_units(datasets: &[DatasetIndex]) -> Vec<Unit> {
                     quantity: q,
                     height_m: entries[0].height_m,
                     entries,
+                    fill_in: false,
                 });
         }
     }
@@ -227,7 +335,7 @@ pub fn plan_units(datasets: &[DatasetIndex]) -> Vec<Unit> {
             if u.first_ms() < lo || u.last_ms() > hi {
                 lo = lo.min(u.first_ms());
                 hi = hi.max(u.last_ms());
-                later.push(u);
+                later.push(Unit { fill_in: true, ..u });
             }
         }
     }
@@ -257,10 +365,17 @@ enum Placed {
 }
 
 /// What is waiting to go on the chart, and what has been done so far.
+#[derive(Default)]
 pub struct Publisher {
     queue: VecDeque<Unit>,
-    /// Identity of each field the store has -> its id. Read once.
+    /// Identity of each field the store has -> its id. Read once, and again
+    /// after [`Publisher::refresh`].
     existing: Option<HashMap<String, String>>,
+    /// Every field of ours the store has, by id -> dataset (for the store
+    /// telling us a field was dropped).
+    ids: HashMap<String, String>,
+    /// Datasets with a newest run on the chart.
+    newest: BTreeSet<String>,
     bad_datasets: BTreeSet<String>,
     total: Report,
 }
@@ -269,9 +384,7 @@ impl Publisher {
     pub fn new(units: Vec<Unit>) -> Publisher {
         Publisher {
             queue: units.into(),
-            existing: None,
-            bad_datasets: BTreeSet::new(),
-            total: Report::default(),
+            ..Publisher::default()
         }
     }
 
@@ -280,9 +393,78 @@ impl Publisher {
         self.queue.len()
     }
 
-    /// Drops the waiting units of a dataset (it was deleted).
+    /// Puts units at the front of the queue (a file just opened goes first).
+    pub fn prepend(&mut self, units: Vec<Unit>) {
+        for u in units.into_iter().rev() {
+            self.queue.push_front(u);
+        }
+    }
+
+    /// Makes the next call read the store's list of fields again (another
+    /// publisher worked on it).
+    pub fn refresh(&mut self) {
+        self.existing = None;
+    }
+
+    /// Takes over what another publisher still has to do and has done. Its
+    /// waiting units go first, whole (both parts of a field stay together).
+    pub fn absorb(&mut self, other: Publisher) {
+        self.prepend(other.queue.into_iter().collect());
+        self.total.merge(&other.total);
+        self.ids.extend(other.ids);
+        self.newest.extend(other.newest);
+        self.refresh();
+    }
+
+    /// Takes the waiting units out.
+    pub fn take_queue(&mut self) -> Vec<Unit> {
+        self.queue.drain(..).collect()
+    }
+
+    /// The units waiting that belong to `dataset`.
+    pub fn waiting_of(&self, dataset: &str) -> Vec<UnitInfo> {
+        self.queue
+            .iter()
+            .filter(|u| u.dataset == dataset)
+            .map(Unit::info)
+            .collect()
+    }
+
+    /// Drops a dataset (it was deleted): its waiting units, and what is
+    /// remembered of it being on the chart.
     pub fn forget(&mut self, dataset: &str) {
         self.queue.retain(|u| u.dataset != dataset);
+        self.forget_published(dataset);
+    }
+
+    fn forget_published(&mut self, dataset: &str) {
+        self.total.published.retain(|u| u.dataset != dataset);
+        self.newest.remove(dataset);
+        let gone: BTreeSet<String> = self
+            .ids
+            .iter()
+            .filter(|(_, d)| d.as_str() == dataset)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.ids.retain(|id, _| !gone.contains(id));
+        if let Some(e) = self.existing.as_mut() {
+            e.retain(|_, id| !gone.contains(id));
+        }
+    }
+
+    /// The field store dropped one of our fields (it made room for another,
+    /// or someone removed it). The store drops a dataset whole, so the
+    /// dataset is no longer on the chart. If it was a newest run, the older
+    /// runs still waiting are not put on: they would take more room from
+    /// others. Returns the dataset, if the field was ours.
+    pub fn dropped(&mut self, field_id: &str) -> Option<String> {
+        let dataset = self.ids.get(field_id)?.clone();
+        let was_newest = self.newest.contains(&dataset);
+        self.forget_published(&dataset);
+        if was_newest {
+            self.queue.retain(|u| !u.fill_in);
+        }
+        Some(dataset)
     }
 
     /// Everything done so far.
@@ -315,6 +497,9 @@ impl Publisher {
         if self.existing.is_none() {
             match sink.list() {
                 Ok(v) => {
+                    for (id, m) in &v {
+                        self.ids.insert(id.clone(), m.dataset.clone());
+                    }
                     self.existing = Some(v.into_iter().map(|(id, m)| (identity(&m), id)).collect());
                 }
                 Err(SinkError::Busy) => return r,
@@ -328,7 +513,12 @@ impl Publisher {
                 continue;
             }
             match self.place(store, sink, &unit) {
-                Placed::Done => r.published.push(unit.info()),
+                Placed::Done => {
+                    if !unit.fill_in {
+                        self.newest.insert(unit.dataset.clone());
+                    }
+                    r.published.push(unit.info());
+                }
                 Placed::Bad(reason) => {
                     self.bad_datasets.insert(unit.dataset.clone());
                     r.bad.push(Bad {
@@ -376,43 +566,36 @@ impl Publisher {
         fn undo<F: FieldSink>(
             sink: &mut F,
             existing: &mut HashMap<String, String>,
+            ids: &mut HashMap<String, String>,
             made: Vec<(String, String)>,
         ) {
             for (key, id) in made {
                 let _ = sink.remove(&id);
                 existing.remove(&key);
+                ids.remove(&id);
             }
         }
         for entry in &unit.entries {
-            let rec = match store::read_range(
-                store,
-                &datasets::grids_path(&unit.dataset),
-                entry.offset,
-                entry.len,
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    undo(sink, existing, made);
-                    return Placed::Bad(e.to_string());
-                }
-            };
-            let f = match grids::decode_record(&rec) {
-                Ok(f) => f,
-                Err(e) => {
-                    undo(sink, existing, made);
-                    return Placed::Bad(e.0);
-                }
-            };
-            if f.quantity != entry.quantity
-                || f.part != entry.part
-                || f.columns != entry.columns
-                || f.rows != entry.rows
-                || f.steps() as u32 != entry.steps
+            let (head, grids) = match read_field(store, &datasets::grids_path(&unit.dataset), entry)
             {
-                undo(sink, existing, made);
-                return Placed::Bad("the saved fields do not match their index".to_string());
-            }
-            let (meta, grids) = request(&unit.dataset, &unit.source, unit.run_ms, &f);
+                Ok(v) => v,
+                Err(e) => {
+                    undo(sink, existing, &mut self.ids, made);
+                    return match e {
+                        ReadError::Bad(m) => Placed::Bad(m),
+                        ReadError::TooBig(m) => Placed::Refused(m),
+                    };
+                }
+            };
+            let meta = meta_for(
+                &unit.dataset,
+                &unit.source,
+                unit.run_ms,
+                head.quantity,
+                head.height_m,
+                head.part,
+                head.valid_ms,
+            );
             let key = identity(&meta);
             let result = match existing.get(&key).cloned() {
                 Some(id) => sink.replace(&id, meta, grids).map(|()| None),
@@ -421,17 +604,18 @@ impl Publisher {
             match result {
                 Ok(Some(id)) => {
                     existing.insert(key.clone(), id.clone());
+                    self.ids.insert(id.clone(), unit.dataset.clone());
                     made.push((key, id));
                 }
                 Ok(None) => {}
-                // Parts already there are replaced on the next call.
-                Err(SinkError::Busy) => return Placed::Busy,
                 Err(e) => {
-                    undo(sink, existing, made);
+                    // A pair goes on the chart whole or not at all; what was
+                    // put on is taken back, and a busy store is tried again.
+                    undo(sink, existing, &mut self.ids, made);
                     return match e {
+                        SinkError::Busy => Placed::Busy,
                         SinkError::TooLarge => Placed::Full,
                         SinkError::Invalid(m) | SinkError::Other(m) => Placed::Refused(m),
-                        SinkError::Busy => Placed::Busy,
                     };
                 }
             }
@@ -876,5 +1060,192 @@ mod tests {
         assert_eq!(r.not_on_chart[0].unit.dataset, "a");
         assert!(r.not_on_chart[0].reason.contains("exists"));
         assert!(!r.full);
+    }
+
+    #[test]
+    fn a_field_is_handed_over_whole_and_exact_without_extra_room() {
+        let store = MemStore::default();
+        let f = pub_field(Quantity::Wind, 30, 20, 5, T0);
+        let want = f.values.clone();
+        put(&store, "d", "GFS", T0, vec![f]);
+        let mut sink = FakeSink::default();
+        let mut p = Publisher::new(units(&store));
+        p.step(&store, &mut sink, &FakeClock::default(), u64::MAX);
+        assert_eq!(sink.fields.len(), 1);
+        assert_eq!(sink.slack, 0, "no grid has room it does not use");
+        assert_eq!(
+            sink.values_of("d").concat(),
+            want,
+            "the values are as saved"
+        );
+    }
+
+    #[test]
+    fn a_saved_field_over_the_byte_cap_is_named_and_never_read() {
+        let store = MemStore::default();
+        let mut idx = put(
+            &store,
+            "big",
+            "GFS",
+            T0,
+            vec![pub_field(Quantity::Wind, 4, 4, 2, T0)],
+        );
+        put(
+            &store,
+            "ok",
+            "ECMWF",
+            T0 - H,
+            vec![pub_field(Quantity::PressureMsl, 4, 4, 2, T0)],
+        );
+        // The index of "big" says its field is 86 MB (as a file saved by an
+        // older version could).
+        let e = &mut idx.fields[0];
+        e.columns = 1400;
+        e.rows = 700;
+        e.steps = 11;
+        e.len = 56 + 8 * 11 + 4 * 2 * 1400 * 700 * 11;
+        store::write_new(
+            &store,
+            "datasets/big/index.json",
+            &serde_json::to_vec(&idx).unwrap(),
+        )
+        .unwrap();
+        let mut sink = FakeSink::default();
+        let mut p = Publisher::new(units(&store));
+        store.grids_read_bytes.set(0);
+        let r = p.step(&store, &mut sink, &FakeClock::default(), u64::MAX);
+        assert_eq!(names(&r), ["ok:Pressure"], "the other one still goes");
+        assert_eq!(r.not_on_chart.len(), 1);
+        assert_eq!(r.not_on_chart[0].unit.dataset, "big");
+        assert!(r.not_on_chart[0].reason.contains("too big"), "{r:?}");
+        assert_eq!(
+            store.grids_read_bytes.get(),
+            4 * 4 * 2 * 4 + 56 + 16_u64,
+            "only the other dataset's record was read"
+        );
+    }
+
+    #[test]
+    fn a_busy_store_between_parts_takes_the_first_part_back() {
+        let store = MemStore::default();
+        let mut a = pub_field(Quantity::Wind, 3, 2, 2, T0);
+        a.west = 170.0;
+        a.east = 180.0;
+        let mut b = pub_field(Quantity::Wind, 3, 2, 2, T0);
+        b.part = 1;
+        b.west = -180.0;
+        b.east = -170.0;
+        put(&store, "d", "GFS", T0, vec![a, b]);
+        let mut sink = FakeSink {
+            busy_after: Some(1),
+            ..FakeSink::default()
+        };
+        let mut p = Publisher::new(units(&store));
+        let r = p.step(&store, &mut sink, &FakeClock::default(), u64::MAX);
+        assert!(r.published.is_empty());
+        assert!(
+            sink.fields.is_empty(),
+            "no lone part 0 is left on the chart"
+        );
+        assert_eq!(p.remaining(), 1, "the pair waits for the next call");
+        let r = p.step(&store, &mut sink, &FakeClock::default(), u64::MAX);
+        assert_eq!(names(&r), ["d:Wind"]);
+        assert_eq!(sink.fields.len(), 2);
+    }
+
+    /// Three datasets of one size fit; the fourth makes the store drop the
+    /// one used least recently.
+    fn evicting_setup() -> (MemStore, FakeSink) {
+        let store = MemStore::default();
+        // GFS: the newest run covers +3h..+5h; older runs each add times.
+        put(
+            &store,
+            "a-new",
+            "GFS",
+            T0 + 10 * H,
+            vec![pub_field(Quantity::Wind, 2, 2, 3, T0 + 3 * H)],
+        );
+        put(
+            &store,
+            "b-new",
+            "ECMWF",
+            T0 + 9 * H,
+            vec![pub_field(Quantity::Wind, 2, 2, 3, T0 + 3 * H)],
+        );
+        for (id, run, from) in [("a-old1", 5, 0), ("a-old2", 4, -3), ("a-old3", 3, 6)] {
+            put(
+                &store,
+                id,
+                "GFS",
+                T0 + run * H,
+                vec![pub_field(Quantity::Wind, 2, 2, 3, T0 + from * H)],
+            );
+        }
+        // One field is 3 steps x 8 values x 4 bytes = 96 bytes.
+        let sink = FakeSink {
+            evict: true,
+            ..FakeSink::with_budget(3 * 96)
+        };
+        (store, sink)
+    }
+
+    #[test]
+    fn an_evicted_dataset_is_forgotten_and_the_older_fill_ins_stop() {
+        let (store, mut sink) = evicting_setup();
+        let clock = Rc::new(FakeClock::default());
+        sink.clock = Some(clock.clone());
+        sink.cost_ms = 400;
+        let mut p = Publisher::new(units(&store));
+        assert_eq!(p.remaining(), 5);
+        // The newest runs and the first fill-in fit (3 units in 1 s).
+        let r = p.step(&store, &mut sink, &*clock, 1_000);
+        assert_eq!(names(&r), ["a-new:Wind", "b-new:Wind", "a-old1:Wind"]);
+        // The next fill-in needs room: the store drops the dataset used
+        // least recently, which is the newest GFS run.
+        let r = p.step(&store, &mut sink, &*clock, 0);
+        assert_eq!(names(&r), ["a-old2:Wind"]);
+        assert_eq!(sink.datasets(), ["a-old1", "a-old2", "b-new"]);
+        assert_eq!(sink.notices.len(), 1);
+        for id in std::mem::take(&mut sink.notices) {
+            assert_eq!(p.dropped(&id).as_deref(), Some("a-new"));
+        }
+        assert!(
+            !p.shown_datasets().contains("a-new"),
+            "it is not on the chart any more"
+        );
+        assert_eq!(p.remaining(), 0, "the fill-ins still waiting are dropped");
+        // Opening it again publishes, it does not replace a field that is gone.
+        let again = units(&store)
+            .into_iter()
+            .filter(|u| u.dataset == "a-new")
+            .collect();
+        p.prepend(again);
+        let calls = sink.calls.len();
+        let r = p.step(&store, &mut sink, &*clock, u64::MAX);
+        assert_eq!(names(&r), ["a-new:Wind"], "{r:?}");
+        assert!(
+            sink.calls[calls..]
+                .iter()
+                .all(|c| !c.starts_with("replace")),
+            "{:?}",
+            &sink.calls[calls..]
+        );
+    }
+
+    #[test]
+    fn a_dropped_newest_run_ends_the_fill_ins_but_not_the_other_newest_runs() {
+        let (store, mut sink) = evicting_setup();
+        let mut p = Publisher::new(units(&store));
+        // One unit goes: the newest GFS run.
+        let r = p.step(&store, &mut sink, &FakeClock::default(), 0);
+        assert_eq!(names(&r), ["a-new:Wind"]);
+        assert_eq!(p.remaining(), 4);
+        let id = sink.fields[0].0.clone();
+        assert_eq!(p.dropped(&id).as_deref(), Some("a-new"));
+        // The ECMWF run is a newest run too; only the three older GFS runs go.
+        assert_eq!(p.remaining(), 1);
+        // A field it never heard of changes nothing.
+        assert_eq!(p.dropped("nope"), None);
+        assert_eq!(p.remaining(), 1);
     }
 }

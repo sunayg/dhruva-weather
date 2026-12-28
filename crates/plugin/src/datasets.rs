@@ -25,6 +25,11 @@ pub const ROOT: &str = "datasets";
 /// The biggest file opened at once. The reader needs the file in memory
 /// and a second copy while it unpacks; the plugin has 256 MiB.
 pub const MAX_FILE_BYTES: u64 = 48 << 20;
+/// The most a `.gz` or `.bz2` file may unpack to. The plugin holds the packed
+/// file (up to 48 MiB), the unpacked bytes and the fields it reads from them.
+pub const GRIB_UNPACK_LIMIT: usize = 64 << 20;
+/// How many files may share one short id before the next is refused.
+const MAX_SAME_ID: u32 = 9;
 /// Bytes in a "MB" of the settings page.
 pub const MB: f64 = 1_000_000.0;
 const INDEX_VERSION: u32 = 1;
@@ -68,6 +73,12 @@ impl Fnv {
             self.0 ^= u64::from(b);
             self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
         }
+    }
+
+    /// All 64 bits, as 16 hex digits. Kept in the index, to tell two files
+    /// with the same short id apart.
+    pub fn hex(&self) -> String {
+        format!("{:016x}", self.0)
     }
 
     /// `file-` and 8 hex digits.
@@ -128,6 +139,9 @@ pub struct DatasetIndex {
     pub area: Option<Area>,
     /// The size of `file.grib`.
     pub size_bytes: u64,
+    /// A hash of the file's content (16 hex digits); empty if not known.
+    #[serde(default)]
+    pub hash: String,
     /// When it was saved, UTC ms.
     pub saved_ms: i64,
     /// Messages and fields that could not be used.
@@ -148,6 +162,8 @@ pub struct NewDataset {
     pub saved_ms: i64,
     pub skipped: Vec<Bad>,
     pub not_shown: Vec<String>,
+    /// [`Fnv::hex`] of the file.
+    pub hash: String,
 }
 
 /// A dataset on disk with the space it takes (all its files).
@@ -216,9 +232,7 @@ pub struct DatasetWriter<'a, S: Store> {
 
 impl<'a, S: Store> DatasetWriter<'a, S> {
     pub fn begin(store: &'a S, id: &str) -> Result<Self, StoreError> {
-        // Without its index a dataset is unfinished: a crash from here on
-        // leaves nothing that looks saved.
-        let _ = store.remove(&index_path(id));
+        // A saved copy that is there stays until the new one is complete.
         let tmp = format!("{}/grids.tmp", dir(id));
         let mut ap = Appender::create(store, &tmp)?;
         ap.append(&grids::encode_header(0))?;
@@ -269,13 +283,13 @@ impl<'a, S: Store> DatasetWriter<'a, S> {
         Ok(())
     }
 
-    /// Puts `grids.bin` in place and writes the index, last.
+    /// Writes the index, then puts `grids.bin` and the index in place (the
+    /// only steps that need no room), the old ones going only at the end.
     pub fn finish(self, meta: NewDataset, size_bytes: u64) -> Result<DatasetIndex, StoreError> {
         let id = &self.id;
         // The count at the start of the file was a placeholder.
         let count = (self.entries.len() as u32).to_le_bytes();
         self.store.write(&self.tmp, 6, &count)?;
-        self.store.rename(&self.tmp, &grids_path(id))?;
         let run_ms = if meta.run_ms > 0 {
             meta.run_ms
         } else {
@@ -290,6 +304,7 @@ impl<'a, S: Store> DatasetWriter<'a, S> {
             run_ms,
             area: area_of(&self.entries),
             size_bytes,
+            hash: meta.hash,
             saved_ms: meta.saved_ms,
             skipped: meta.skipped,
             not_shown: meta.not_shown,
@@ -299,13 +314,31 @@ impl<'a, S: Store> DatasetWriter<'a, S> {
             serde_json::to_vec_pretty(&index).map_err(|e| StoreError::Other(e.to_string()))?;
         let tmp = format!("{}/index.tmp", dir(id));
         store::write_new(self.store, &tmp, &text)?;
+        // Without its index a dataset is unfinished: a crash between these
+        // steps leaves nothing that looks saved but wrong.
+        let _ = self.store.remove(&index_path(id));
+        self.store.rename(&self.tmp, &grids_path(id))?;
         self.store.rename(&tmp, &index_path(id))?;
         Ok(index)
     }
 }
 
+/// Takes away what a failed save made. Files that were there before the
+/// save are never removed: only the temporary ones, or all of them when the
+/// folder is new.
+fn discard<S: Store>(store: &S, id: &str, had_files: bool) {
+    if had_files {
+        for n in ["grids.tmp", "index.tmp"] {
+            let _ = store.remove(&format!("{}/{n}", dir(id)));
+        }
+    } else {
+        remove_files(store, id);
+    }
+}
+
 /// Writes a dataset: the file, then its fields, then the index. If it
-/// cannot be finished (no room), what was written is taken away again.
+/// cannot be finished (no room), what it wrote is taken away again; files
+/// that were there before stay.
 pub fn save_dataset<S: Store>(
     store: &S,
     meta: NewDataset,
@@ -313,8 +346,8 @@ pub fn save_dataset<S: Store>(
     fields: &[PubField],
 ) -> Result<DatasetIndex, StoreError> {
     let id = meta.id.clone();
+    let had_files = !files_of(store, &id)?.is_empty();
     let run = || {
-        let _ = store.remove(&index_path(&id));
         store::write_new(store, &file_path(&id), file_bytes)?;
         let mut w = DatasetWriter::begin(store, &id)?;
         for f in fields {
@@ -322,20 +355,62 @@ pub fn save_dataset<S: Store>(
         }
         w.finish(meta, file_bytes.len() as u64)
     };
-    run().inspect_err(|_| remove_files(store, &id))
+    run().inspect_err(|_| discard(store, &id, had_files))
 }
 
-/// The saved index of a dataset, if it is all there: the index parses, and
-/// its file and fields are as long as it says.
-pub fn saved_index<S: Store>(store: &S, id: &str) -> Option<DatasetIndex> {
-    let bytes = store::read_all(store, &index_path(id)).ok()?;
-    let index: DatasetIndex = serde_json::from_slice(&bytes).ok()?;
-    if index.version != INDEX_VERSION || index.id != id || index.fields.is_empty() {
-        return None;
+/// What is saved under an id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SavedState {
+    /// Index, grids and file are all there.
+    Complete(Box<DatasetIndex>),
+    /// Nothing saved under this id.
+    Absent,
+    /// Something is there, but it cannot be used (and why).
+    Damaged(String),
+    /// The store could not say (it is busy, say): nothing is known.
+    Unreadable(StoreError),
+}
+
+/// Looks at what is saved under an id. A store that cannot answer is
+/// `Unreadable`, never taken for "nothing there".
+pub fn saved_state<S: Store>(store: &S, id: &str) -> SavedState {
+    use SavedState::*;
+    match store.size(&index_path(id)) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Absent,
+        Err(e) => return Unreadable(e),
     }
-    let grids_size = store.size(&grids_path(id)).ok()??;
-    let end = index.fields.iter().map(|e| e.offset + e.len).max()?;
-    (end <= grids_size && store.size(&file_path(id)).ok()?.is_some()).then_some(index)
+    let bytes = match store::read_all(store, &index_path(id)) {
+        Ok(b) => b,
+        Err(StoreError::Missing(_)) => return Absent,
+        Err(e) => return Unreadable(e),
+    };
+    let index: DatasetIndex = match serde_json::from_slice(&bytes) {
+        Ok(i) => i,
+        Err(e) => return Damaged(format!("bad index: {e}")),
+    };
+    if index.version != INDEX_VERSION || index.id != id || index.fields.is_empty() {
+        return Damaged("the index cannot be used".to_string());
+    }
+    let grids_size = match store.size(&grids_path(id)) {
+        Ok(Some(n)) => n,
+        Ok(None) => return Damaged("its fields are missing".to_string()),
+        Err(e) => return Unreadable(e),
+    };
+    let end = index
+        .fields
+        .iter()
+        .map(|e| e.offset.saturating_add(e.len))
+        .max()
+        .unwrap_or(0);
+    if end > grids_size {
+        return Damaged("its fields are cut short".to_string());
+    }
+    match store.size(&file_path(id)) {
+        Ok(Some(_)) => Complete(Box::new(index)),
+        Ok(None) => Damaged("the copy of the file is missing".to_string()),
+        Err(e) => Unreadable(e),
+    }
 }
 
 /// Every saved dataset, and the folders that are not usable.
@@ -483,6 +558,9 @@ pub struct OpenResult {
     pub on_chart: Vec<UnitInfo>,
     /// Saved with the file, but not on the chart, each with the reason.
     pub not_on_chart: Vec<Unplaced>,
+    /// Still to go on the chart (the engine was busy); the plugin does it on
+    /// its next calls.
+    pub waiting: Vec<UnitInfo>,
     /// Parameters in the file that are not shown yet.
     pub not_shown: Vec<String>,
     /// Messages and fields that could not be used, each named.
@@ -503,6 +581,7 @@ impl OpenResult {
             name,
             on_chart: Vec::new(),
             not_on_chart: Vec::new(),
+            waiting: Vec::new(),
             not_shown: Vec::new(),
             bad: Vec::new(),
             reason: None,
@@ -564,15 +643,24 @@ fn save_failed<S: Store>(
 /// Opens a GRIB file: keeps a copy, saves its fields and puts them on the
 /// chart. Always answers with a result; a problem is in `reason`.
 ///
-/// Memory: the file is read once, written to a temporary name as it is read,
-/// decoded, and given up; the fields are then converted, written to
-/// `grids.bin` and dropped one group at a time.
+/// Fields that could not go on the chart because the engine was busy are
+/// left in `backlog` (with the datasets put on the chart so far), which the
+/// plugin keeps working on in its later calls.
+///
+/// Memory: the file is read once and held while it is hashed, copied and
+/// decoded, then given up; the fields are converted, written to `grids.bin`
+/// and dropped one group at a time; each is put on the chart straight from
+/// storage (see `publish.rs`).
+///
+/// Nothing that was saved before is removed: a save that fails takes away
+/// only what it wrote itself.
 pub fn open_file<S: Store, F: FieldSink>(
     store: &S,
     sink: &mut F,
     clock: &dyn Clock,
     src: &dyn PickedSource,
     ctx: &OpenCtx,
+    backlog: &mut Publisher,
     progress: &dyn Fn(&str),
 ) -> OpenResult {
     let name = src.name();
@@ -609,14 +697,59 @@ pub fn open_file<S: Store, F: FieldSink>(
         hash.update(&chunk);
         bytes.extend_from_slice(&chunk);
     }
-    let id = hash.file_id();
+    let hash_hex = hash.hex();
 
-    // The same file again: what is saved is all there, so use it.
-    let (index, bad, not_shown) = if let Some(index) = saved_index(store, &id) {
-        cleanup_incoming();
+    // Which id: the short id of the content, or the next free one if another
+    // file has it. The same file again finds its own copy.
+    let base = hash.file_id();
+    let mut chosen: Option<(String, Option<Box<DatasetIndex>>)> = None;
+    for n in 1..=MAX_SAME_ID {
+        let id = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        match saved_state(store, &id) {
+            SavedState::Complete(i) if i.hash == hash_hex && i.size_bytes == size => {
+                chosen = Some((id, Some(i)));
+                break;
+            }
+            SavedState::Complete(_) => continue,
+            SavedState::Absent | SavedState::Damaged(_) => {
+                chosen = Some((id, None));
+                break;
+            }
+            SavedState::Unreadable(e) => {
+                return OpenResult::failed(
+                    some_name,
+                    format!(
+                        "Cannot look at the saved forecasts right now ({e}). Please try again."
+                    ),
+                );
+            }
+        }
+    }
+    let Some((id, saved)) = chosen else {
+        return OpenResult::failed(
+            some_name,
+            "There are too many saved forecasts that look like this one. Delete some.",
+        );
+    };
+    let had_files = match files_of(store, &id) {
+        Ok(f) => !f.is_empty(),
+        Err(e) => {
+            return OpenResult::failed(
+                some_name,
+                format!("Cannot look at the saved forecasts right now ({e}). Please try again."),
+            );
+        }
+    };
+
+    let (index, bad, not_shown) = if let Some(index) = saved {
+        // The same file again: what is saved is all there, so use it.
         drop(bytes);
         let (bad, not_shown) = (index.skipped.clone(), index.not_shown.clone());
-        (index, bad, not_shown)
+        (*index, bad, not_shown)
     } else {
         // A copy of the file, written under a temporary name; it is moved
         // into place once the fields are saved.
@@ -627,7 +760,7 @@ pub fn open_file<S: Store, F: FieldSink>(
             return save_failed(store, &e, &name, None, ctx);
         }
         progress("Reading the forecast");
-        let read = grib::read_file(&bytes);
+        let read = grib::read_file_with_limit(&bytes, GRIB_UNPACK_LIMIT);
         drop(bytes);
         let grib::FileResult {
             fields,
@@ -638,20 +771,33 @@ pub fn open_file<S: Store, F: FieldSink>(
         } = read;
         let mut bad: Vec<Bad> = skipped
             .iter()
-            .map(|e| Bad {
-                name: if e.reason.starts_with("the file cannot be opened") {
-                    name.clone()
+            .map(|e| {
+                if e.reason.starts_with("the file cannot be opened") {
+                    let reason = if e.reason.contains("once unpacked") {
+                        format!(
+                            "the file is larger than {} MB once unpacked",
+                            GRIB_UNPACK_LIMIT >> 20
+                        )
+                    } else {
+                        e.reason.clone()
+                    };
+                    Bad {
+                        name: name.clone(),
+                        reason,
+                    }
                 } else {
-                    format!("message {}", e.index + 1)
-                },
-                reason: e.reason.clone(),
+                    Bad {
+                        name: format!("message {}", e.index + 1),
+                        reason: e.reason.clone(),
+                    }
+                }
             })
             .collect();
 
         progress("Saving a copy");
         let fail_store = |e: StoreError| {
             cleanup_incoming();
-            remove_files(store, &id);
+            discard(store, &id, had_files);
             save_failed(store, &e, &name, Some(&id), ctx)
         };
         let mut writer = match DatasetWriter::begin(store, &id) {
@@ -668,7 +814,7 @@ pub fn open_file<S: Store, F: FieldSink>(
         }));
         if writer.is_empty() {
             cleanup_incoming();
-            remove_files(store, &id);
+            discard(store, &id, had_files);
             if bad.is_empty() && not_shown.is_empty() {
                 bad.push(Bad {
                     name: name.clone(),
@@ -692,11 +838,11 @@ pub fn open_file<S: Store, F: FieldSink>(
             saved_ms: ctx.wall_ms,
             skipped: bad.clone(),
             not_shown: not_shown.clone(),
+            hash: hash_hex,
         };
-        let file_len = size;
         let saved = store
             .rename(&incoming, &file_path(&id))
-            .and_then(|()| writer.finish(meta, file_len));
+            .and_then(|()| writer.finish(meta, size));
         match saved {
             Ok(index) => (index, bad, not_shown),
             Err(e) => return fail_store(e),
@@ -705,12 +851,18 @@ pub fn open_file<S: Store, F: FieldSink>(
 
     progress("Putting it on the chart");
     let units = publish::plan_units(std::slice::from_ref(&index));
-    let report = Publisher::new(units).step(store, sink, clock, u64::MAX);
+    let mut local = Publisher::new(units);
+    let report = local.step(store, sink, clock, u64::MAX);
+    let waiting = local.waiting_of(&id);
+    // What the engine was too busy for stays in the plugin's backlog, and
+    // what went on the chart is remembered there.
+    backlog.absorb(local);
 
     let mut r = OpenResult::new(Status::Opened, some_name);
     r.dataset = Some(id.clone());
     r.on_chart = report.published;
     r.not_on_chart = report.not_on_chart;
+    r.waiting = waiting;
     r.not_shown = not_shown;
     r.bad = bad;
     r.bad.extend(report.bad);
@@ -721,6 +873,8 @@ pub fn open_file<S: Store, F: FieldSink>(
         );
     } else if !r.not_on_chart.is_empty() {
         r.reason = Some("Some of it could not be put on the chart.".to_string());
+    } else if !r.waiting.is_empty() {
+        r.reason = Some("The rest will be on the chart in a moment.".to_string());
     }
     if let Ok(l) = list_datasets(store) {
         let mut shown = ctx.on_chart.clone();
@@ -837,7 +991,15 @@ mod tests {
             on_chart,
             wall_ms: T0 + 99 * H,
         };
-        open_file(store, sink, &FakeClock::default(), s, &ctx, &|_| {})
+        open_file(
+            store,
+            sink,
+            &FakeClock::default(),
+            s,
+            &ctx,
+            &mut Publisher::default(),
+            &|_| {},
+        )
     }
 
     fn labels(r: &OpenResult) -> Vec<String> {
@@ -1103,6 +1265,205 @@ mod tests {
         assert_eq!(b.not_shown, a.not_shown);
     }
 
+    /// The files of the store as they are now, to compare later.
+    fn snapshot(store: &MemStore) -> BTreeMap<String, Vec<u8>> {
+        store.files.borrow().clone()
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_does_not_cost_a_saved_forecast() {
+        let store = MemStore::default();
+        let mut sink = FakeSink::default();
+        let bytes = testdata("nomads_gfs_f024_10x10.grb2");
+        let a = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes.clone()),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(a.status, Status::Opened);
+        let before = snapshot(&store);
+        // A busy answer while its size is looked at, and no room to save again.
+        *store.fail_size.borrow_mut() = Some(("grids.bin".to_string(), StoreError::Busy));
+        store.quota.set(Some(store.used()));
+        let b = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(b.status, Status::Failed, "{b:?}");
+        assert!(b.reason.as_deref().unwrap().contains("try again"), "{b:?}");
+        *store.fail_size.borrow_mut() = None;
+        assert_eq!(snapshot(&store), before, "nothing was touched");
+    }
+
+    #[test]
+    fn a_damaged_saved_forecast_survives_a_save_that_has_no_room() {
+        let store = MemStore::default();
+        let mut sink = FakeSink::default();
+        let bytes = testdata("nomads_gfs_f024_10x10.grb2");
+        let a = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes.clone()),
+            &BTreeSet::new(),
+            200.0,
+        );
+        let id = a.dataset.clone().unwrap();
+        // The grids file is cut short: the saved forecast cannot be used.
+        let grids = grids_path(&id);
+        let n = store.files.borrow()[&grids].len();
+        store.set_size(&grids, (n / 2) as u64).unwrap();
+        let before = snapshot(&store);
+        store.quota.set(Some(store.used()));
+        let b = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes.clone()),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(b.status, Status::Failed, "{b:?}");
+        assert_eq!(
+            snapshot(&store),
+            before,
+            "the old files are all still there"
+        );
+        // With room it is made good again.
+        store.quota.set(None);
+        let c = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(c.status, Status::Opened, "{c:?}");
+        assert_eq!(c.dataset.as_deref(), Some(id.as_str()));
+        assert!(matches!(saved_state(&store, &id), SavedState::Complete(_)));
+    }
+
+    #[test]
+    fn a_file_with_the_same_short_id_but_other_content_gets_its_own_copy() {
+        let store = MemStore::default();
+        let mut sink = FakeSink::default();
+        let bytes = testdata("nomads_gfs_f024_10x10.grb2");
+        let mut h = Fnv::default();
+        h.update(&bytes);
+        let id = h.file_id();
+        // Another file saved under this id (a clash of the short hash).
+        let other = put(
+            &store,
+            &id,
+            "other.grb2",
+            T0,
+            vec![pub_field(Quantity::Wind, 4, 4, 2, T0)],
+        );
+        let before = snapshot(&store);
+        let r = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes.clone()),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(r.status, Status::Opened, "{r:?}");
+        let got = r.dataset.clone().unwrap();
+        assert_eq!(got, format!("{id}-2"));
+        assert!(is_valid_id(&got));
+        for (n, b) in &before {
+            assert_eq!(&snapshot(&store)[n], b, "{n} of the other one is untouched");
+        }
+        assert_eq!(
+            sink.of_dataset(&got).len(),
+            2.max(sink.of_dataset(&got).len())
+        );
+        assert!(
+            sink.of_dataset(&id).is_empty(),
+            "the other one is not shown"
+        );
+        assert_eq!(other.id, id);
+        // The same file again finds its own copy.
+        let again = open(
+            &store,
+            &mut sink,
+            &src("a.grb2", bytes),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(again.dataset.as_deref(), Some(got.as_str()));
+        assert_eq!(list_datasets(&store).unwrap().datasets.len(), 2);
+    }
+
+    #[test]
+    fn a_busy_store_while_opening_leaves_the_rest_in_the_backlog() {
+        let store = MemStore::default();
+        let bytes = testdata("nomads_gfs_f024_10x10.grb2");
+        // The first field goes, then the engine says busy.
+        let mut sink = FakeSink {
+            busy_after: Some(1),
+            ..FakeSink::default()
+        };
+        let none = BTreeSet::new();
+        let ctx = OpenCtx {
+            keep_mb: 200.0,
+            on_chart: &none,
+            wall_ms: T0,
+        };
+        let mut backlog = Publisher::default();
+        let r = open_file(
+            &store,
+            &mut sink,
+            &FakeClock::default(),
+            &src("a.grb2", bytes),
+            &ctx,
+            &mut backlog,
+            &|_| {},
+        );
+        assert_eq!(r.status, Status::Opened, "{r:?}");
+        assert_eq!(r.on_chart.len(), 1, "{r:?}");
+        assert!(!r.waiting.is_empty(), "the rest is named: {r:?}");
+        assert_eq!(backlog.remaining(), r.waiting.len());
+        assert!(
+            backlog
+                .shown_datasets()
+                .contains(r.dataset.as_deref().unwrap())
+        );
+        // The next call puts it on the chart.
+        let rep = backlog.step(&store, &mut sink, &FakeClock::default(), u64::MAX);
+        assert_eq!(rep.published.len(), r.waiting.len());
+        assert_eq!(backlog.remaining(), 0);
+    }
+
+    #[test]
+    fn a_zip_that_unpacks_past_the_limit_is_refused_by_name() {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(&vec![0u8; GRIB_UNPACK_LIMIT + 1]).unwrap();
+        let gz = e.finish().unwrap();
+        assert!(gz.len() < MAX_FILE_BYTES as usize);
+        let store = MemStore::default();
+        let r = open(
+            &store,
+            &mut FakeSink::default(),
+            &src("zeros.grb2.gz", gz),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(r.bad.len(), 1, "{r:?}");
+        assert_eq!(r.bad[0].name, "zeros.grb2.gz");
+        assert!(r.bad[0].reason.contains("64 MB"), "{:?}", r.bad);
+        assert!(
+            store.names().is_empty(),
+            "nothing is kept: {:?}",
+            store.names()
+        );
+    }
+
     #[test]
     fn a_file_with_nothing_usable_is_not_kept() {
         let store = MemStore::default();
@@ -1161,6 +1522,7 @@ mod tests {
             &FakeClock::default(),
             &Huge,
             &ctx,
+            &mut Publisher::default(),
             &|_| {},
         );
         assert_eq!(r.status, Status::Failed);

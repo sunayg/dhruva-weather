@@ -51,6 +51,13 @@ pub fn open(bytes: &[u8]) -> Result<Vec<u8>, OpenError> {
 /// The decoder is read through a limit, so a bomb stops at `limit` bytes
 /// and the whole output is never allocated.
 pub fn open_with_limit(bytes: &[u8], limit: usize) -> Result<Vec<u8>, OpenError> {
+    open_borrowed(bytes, limit).map(std::borrow::Cow::into_owned)
+}
+
+/// Like [`open_with_limit`], but plain bytes are borrowed, not copied: a
+/// caller that holds a big file does not hold it twice.
+pub fn open_borrowed(bytes: &[u8], limit: usize) -> Result<std::borrow::Cow<'_, [u8]>, OpenError> {
+    use std::borrow::Cow;
     if bytes.starts_with(&[0x1f, 0x8b]) {
         // Several members in a row (`cat a.gz b.gz`) read as one stream.
         read_limited(
@@ -58,16 +65,18 @@ pub fn open_with_limit(bytes: &[u8], limit: usize) -> Result<Vec<u8>, OpenError>
             limit,
             OpenError::Gzip,
         )
+        .map(Cow::Owned)
     } else if bytes.len() >= 4 && bytes.starts_with(b"BZh") && (b'1'..=b'9').contains(&bytes[3]) {
         read_limited(
             bzip2::read::MultiBzDecoder::new(bytes),
             limit,
             OpenError::Bzip2,
         )
+        .map(Cow::Owned)
     } else if bytes.len() > limit {
         Err(OpenError::TooBig)
     } else {
-        Ok(bytes.to_vec())
+        Ok(Cow::Borrowed(bytes))
     }
 }
 

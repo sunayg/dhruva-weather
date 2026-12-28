@@ -348,3 +348,172 @@ fn a_big_file_opens_within_the_plugin_memory() {
     assert_eq!(fields.len(), 2, "wind and pressure: {fields:?}");
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
+
+/// Wind (u and v) for `hours` steps on a constant grid.
+fn wind_file(columns: u32, rows: u32, hours: u32) -> Vec<u8> {
+    let lat2 = -30.0 + f64::from(rows - 1) * 0.05;
+    let lon2 = -50.0 + f64::from(columns - 1) * 0.05;
+    let grid = |m: Msg| {
+        m.grid(columns, rows, -30.0, -50.0, lat2, lon2)
+            .constant(5.0)
+    };
+    let mut msgs = Vec::new();
+    for h in 0..hours {
+        msgs.push(grid(Msg::u(h, vec![])));
+        msgs.push(grid(Msg::v(h, vec![])));
+    }
+    file(&msgs)
+}
+
+#[test]
+fn a_field_too_big_to_keep_is_named_and_the_plugin_stays_up() {
+    // The reviewer's probe: wind on 1400 x 700 points, 11 steps, 86 MB of
+    // values. It used to run the plugin out of memory.
+    let dir = Scratch::new("toobig");
+    let mut kit = plugin()
+        .data_dir(&dir.0)
+        .picked_file("big.grb2", wind_file(1400, 700, 11))
+        .start()
+        .expect("the plugin starts");
+    let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
+    assert_eq!(r["status"], "failed", "{r}");
+    let bad = r["bad"].as_array().unwrap();
+    assert_eq!(bad.len(), 1, "{r}");
+    assert_eq!(bad[0]["name"], "Wind");
+    assert!(
+        bad[0]["reason"].as_str().unwrap().contains("too big"),
+        "{r}"
+    );
+    assert!(kit.published_fields().is_empty());
+    assert!(
+        files_under(&dir.0).is_empty(),
+        "nothing is kept: {:?}",
+        files_under(&dir.0)
+    );
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}
+
+#[test]
+fn a_big_forecast_opens_restarts_and_can_be_deleted_in_256_mib() {
+    // 1000 x 500 points, 11 steps: 44 MB of values, just under the cap.
+    let dir = Scratch::new("bigrestart");
+    let id;
+    {
+        let mut kit = plugin()
+            .data_dir(&dir.0)
+            .picked_file("big.grb2", wind_file(1000, 500, 11))
+            .start()
+            .expect("the plugin starts");
+        let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
+        assert_eq!(r["status"], "opened", "{r}");
+        id = r["dataset"].as_str().unwrap().to_string();
+        let f = kit.published_fields();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].value_count, 2 * 1000 * 500 * 11);
+        assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    }
+    // Every start loads it again, with no file to decode and no fault.
+    let mut kit = plugin()
+        .data_dir(&dir.0)
+        .start()
+        .expect("the plugin starts again with the big forecast saved");
+    let f = kit.published_fields();
+    assert_eq!(f.len(), 1, "it is on the chart again");
+    assert_eq!(f[0].value_count, 2 * 1000 * 500 * 11);
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    // And it can be deleted.
+    let d = result(
+        kit.job(2, "delete-dataset", &[("dataset", Value::Text(id))])
+            .expect("the job runs"),
+    );
+    assert_eq!(d["name"], "big.grb2");
+    assert!(files_under(&dir.0).is_empty(), "{:?}", files_under(&dir.0));
+    assert!(kit.published_fields().iter().all(|f| f.removed));
+}
+
+#[test]
+fn a_saved_forecast_with_a_field_over_the_cap_loads_and_can_be_deleted() {
+    use weather_plugin::datasets::{DatasetIndex, FieldEntry};
+    use weather_plugin::grids::Quantity;
+    // A folder as an older version may have left it: the index says one
+    // field has 86 MB of values (the grids file need not even hold them:
+    // they are never read).
+    let dir = Scratch::new("legacy");
+    let id = "file-0badf00d";
+    let folder = dir.0.join("datasets").join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let index = DatasetIndex {
+        version: 1,
+        id: id.to_string(),
+        name: "old.grb2".to_string(),
+        source: "old.grb2".to_string(),
+        model: None,
+        run_ms: 1_797_811_200_000,
+        area: None,
+        size_bytes: 4,
+        hash: String::new(),
+        saved_ms: 1_797_811_200_001,
+        skipped: Vec::new(),
+        not_shown: Vec::new(),
+        fields: vec![FieldEntry {
+            quantity: Quantity::Wind,
+            height_m: Some(10.0),
+            part: 0,
+            columns: 1400,
+            rows: 700,
+            steps: 11,
+            first_ms: 1_797_811_200_000,
+            last_ms: 1_797_811_200_000 + 10 * 3_600_000,
+            south: -30.0,
+            north: 4.95,
+            west: -50.0,
+            east: 19.95,
+            offset: 10,
+            len: 56 + 8 * 11 + 4 * 2 * 1400 * 700 * 11,
+        }],
+    };
+    std::fs::write(
+        folder.join("index.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(folder.join("file.grib"), b"GRIB").unwrap();
+    // grids.bin: the header and one record of the length the index says (its
+    // values are zeros).
+    let entry = &index.fields[0];
+    let mut head = b"DWGR    ".to_vec();
+    head.extend_from_slice(&((entry.len - 4) as u32).to_le_bytes());
+    head.extend_from_slice(&[1, 1]);
+    head.extend_from_slice(&10f32.to_le_bytes());
+    head.extend_from_slice(&[0, 0]);
+    head.extend_from_slice(&1400u32.to_le_bytes());
+    head.extend_from_slice(&700u32.to_le_bytes());
+    head.extend_from_slice(&11u32.to_le_bytes());
+    for v in [-30.0f64, 4.95, -50.0, 19.95] {
+        head.extend_from_slice(&v.to_le_bytes());
+    }
+    for i in 0..11i64 {
+        head.extend_from_slice(&(1_797_811_200_000 + i * 3_600_000).to_le_bytes());
+    }
+    let grids = std::fs::File::create(folder.join("grids.bin")).unwrap();
+    std::io::Write::write_all(&mut &grids, &head).unwrap();
+    grids.set_len(entry.offset + entry.len).unwrap();
+
+    let mut kit = plugin()
+        .data_dir(&dir.0)
+        .storage_bytes(256 << 20)
+        .start()
+        .expect("the plugin starts with it saved");
+    assert!(kit.published_fields().is_empty());
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+    let d = result(
+        kit.job(
+            1,
+            "delete-dataset",
+            &[("dataset", Value::Text(id.to_string()))],
+        )
+        .expect("the job runs"),
+    );
+    assert_eq!(d["name"], "old.grb2");
+    assert!(files_under(&dir.0).is_empty(), "{:?}", files_under(&dir.0));
+}

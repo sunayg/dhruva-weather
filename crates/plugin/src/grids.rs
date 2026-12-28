@@ -37,6 +37,19 @@ pub const MAX_STEPS: usize = 241;
 /// The field store takes at most 4,000,000 points in a grid.
 pub const MAX_POINTS: u64 = 4_000_000;
 
+/// The most bytes of values one field may have (48 MB). A bigger field is
+/// named and left out when a file is opened, and never read at start: the
+/// plugin has 256 MiB, and a field is held whole while it is handed over.
+pub const MAX_FIELD_BYTES: u64 = 48_000_000;
+
+fn too_big_text(bytes: u64) -> String {
+    format!(
+        "is too big to keep ({} MB; the most is {} MB)",
+        bytes / 1_000_000,
+        MAX_FIELD_BYTES / 1_000_000
+    )
+}
+
 /// What a field measures: the sailing set. Declared in the order of
 /// importance, which is the order fields are published in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -147,6 +160,16 @@ impl PubField {
 
     /// Whether the field store will take it.
     pub fn validate(&self) -> Result<(), GridsError> {
+        self.validate_shape()?;
+        if self.values.len() != self.steps() * self.per_grid() {
+            return Err(GridsError("has the wrong number of values".to_string()));
+        }
+        Ok(())
+    }
+
+    /// The same, without looking at the values themselves: the sizes the
+    /// field says it has must be ones the store takes.
+    pub fn validate_shape(&self) -> Result<(), GridsError> {
         let bad = |t: &str| Err(GridsError(t.to_string()));
         if self.part > 1 {
             return bad("the part is not 0 or 1");
@@ -169,6 +192,10 @@ impl PubField {
         if u64::from(self.columns) * u64::from(self.rows) > MAX_POINTS {
             return bad("has too many points in a grid");
         }
+        let bytes = 4 * self.per_grid() as u64 * self.steps() as u64;
+        if bytes > MAX_FIELD_BYTES {
+            return Err(GridsError(too_big_text(bytes)));
+        }
         if self.valid_ms.windows(2).any(|w| w[0] >= w[1]) {
             return bad("has times that do not ascend");
         }
@@ -184,9 +211,6 @@ impl PubField {
             && !(h.is_finite() && h >= 0.0)
         {
             return bad("has a bad height");
-        }
-        if self.values.len() != self.steps() * self.per_grid() {
-            return bad("has the wrong number of values");
         }
         Ok(())
     }
@@ -257,9 +281,6 @@ impl<'a> Reader<'a> {
             self.take(8)?.try_into().unwrap_or([0; 8]),
         ))
     }
-    fn left(&self) -> usize {
-        self.b.len() - self.pos
-    }
 }
 
 /// The number of records a `grids.bin` starts with.
@@ -310,11 +331,47 @@ pub fn encode_record(f: &PubField) -> Result<Vec<u8>, GridsError> {
     Ok(out)
 }
 
-/// One record, exactly: any byte more or less is an error.
-pub fn decode_record(bytes: &[u8]) -> Result<PubField, GridsError> {
+/// Bytes of a record before its times: the length and the fixed fields.
+pub const RECORD_FIXED: usize = 56;
+/// The most bytes one record's head can have (all steps).
+pub const MAX_HEAD: usize = RECORD_FIXED + 8 * MAX_STEPS;
+
+/// What a record says about itself, without its values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordHead {
+    pub quantity: Quantity,
+    pub height_m: Option<f32>,
+    pub part: u8,
+    pub south: f64,
+    pub north: f64,
+    pub west: f64,
+    pub east: f64,
+    pub columns: u32,
+    pub rows: u32,
+    pub valid_ms: Vec<i64>,
+    /// Where the values start, from the start of the record.
+    pub values_at: u64,
+}
+
+impl RecordHead {
+    pub fn steps(&self) -> usize {
+        self.valid_ms.len()
+    }
+
+    /// Values in one grid: two for a vector.
+    pub fn per_grid(&self) -> usize {
+        let comps = if self.quantity.is_vector() { 2 } else { 1 };
+        comps * self.columns as usize * self.rows as usize
+    }
+}
+
+/// The head of a record. `bytes` starts with the record (at least its
+/// head, at most all of it); `record_len` is how long the whole record is
+/// (from the index). Checks the sizes before anything big is made.
+pub fn decode_head(bytes: &[u8], record_len: u64) -> Result<RecordHead, GridsError> {
     let mut r = Reader { b: bytes, pos: 0 };
-    let len = r.u32()? as usize;
-    if len != r.left() {
+    let len = u64::from(r.u32()?);
+    if len + 4 != record_len {
         return Err(GridsError("a field record has the wrong length".into()));
     }
     let code = r.u8()?;
@@ -328,28 +385,28 @@ pub fn decode_record(bytes: &[u8]) -> Result<PubField, GridsError> {
     let rows = r.u32()?;
     let steps = r.u32()? as usize;
     let (south, north, west, east) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?);
-    // Check the sizes against the bytes there before allocating anything.
+    if steps > MAX_STEPS {
+        return Err(GridsError(format!(
+            "has {steps} time steps; the most is {MAX_STEPS}"
+        )));
+    }
     let comps: u64 = if quantity.is_vector() { 2 } else { 1 };
-    let per_grid = u64::from(columns)
+    let values = u64::from(columns)
         .checked_mul(u64::from(rows))
-        .and_then(|p| p.checked_mul(comps));
-    let values = per_grid.and_then(|g| g.checked_mul(steps as u64));
+        .and_then(|p| p.checked_mul(comps))
+        .and_then(|g| g.checked_mul(steps as u64));
+    let times_end = (RECORD_FIXED + 8 * steps) as u64;
     let need = values
         .and_then(|v| v.checked_mul(4))
-        .and_then(|v| v.checked_add(8 * steps as u64));
-    if need != Some(r.left() as u64) {
+        .and_then(|v| v.checked_add(times_end));
+    if need != Some(record_len) {
         return Err(GridsError("a field record is not the size it says".into()));
     }
+    if values.is_some_and(|v| v * 4 > MAX_FIELD_BYTES) {
+        return Err(GridsError(too_big_text(values.unwrap_or(0) * 4)));
+    }
     let valid_ms = (0..steps).map(|_| r.i64()).collect::<Result<Vec<_>, _>>()?;
-    let n = values.unwrap_or(0) as usize;
-    let vals = r.take(4 * n)?;
-    let values = vals
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    let f = PubField {
+    let head = RecordHead {
         quantity,
         height_m: (flags & 1 != 0).then_some(height),
         part,
@@ -360,6 +417,49 @@ pub fn decode_record(bytes: &[u8]) -> Result<PubField, GridsError> {
         columns,
         rows,
         valid_ms,
+        values_at: times_end,
+    };
+    // The same rules as a field being saved, without the values.
+    let probe = PubField {
+        quantity,
+        height_m: head.height_m,
+        part,
+        south,
+        north,
+        west,
+        east,
+        columns,
+        rows,
+        valid_ms: head.valid_ms.clone(),
+        values: Vec::new(),
+    };
+    probe.validate_shape()?;
+    Ok(head)
+}
+
+/// One record, exactly: any byte more or less is an error.
+pub fn decode_record(bytes: &[u8]) -> Result<PubField, GridsError> {
+    let head = decode_head(bytes, bytes.len() as u64)?;
+    let vals = bytes
+        .get(head.values_at as usize..)
+        .ok_or_else(|| GridsError("the grids file is cut short".into()))?;
+    let values = vals
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    let f = PubField {
+        quantity: head.quantity,
+        height_m: head.height_m,
+        part: head.part,
+        south: head.south,
+        north: head.north,
+        west: head.west,
+        east: head.east,
+        columns: head.columns,
+        rows: head.rows,
+        valid_ms: head.valid_ms,
         values,
     };
     f.validate()?;
@@ -643,9 +743,17 @@ fn shaped(f: &Field, part: u8, west: f64, east: f64, columns: usize, values: Vec
     }
 }
 
+/// The bytes the values of a source field take once kept.
+fn source_bytes(f: &Field) -> u64 {
+    4 * comps(f) as u64 * u64::from(f.rows) * u64::from(f.columns) * f.grids.len() as u64
+}
+
 fn single(f: &Field) -> Result<Vec<PubField>, String> {
     if !consistent(f) {
         return Err("has grids that do not match its size".into());
+    }
+    if source_bytes(f) > MAX_FIELD_BYTES {
+        return Err(too_big_text(source_bytes(f)));
     }
     if f.columns < 2 {
         return Err("has only one column".into());
@@ -683,6 +791,9 @@ fn single(f: &Field) -> Result<Vec<PubField>, String> {
 fn pair(a: &Field, b: &Field) -> Result<Vec<PubField>, String> {
     if !consistent(a) || !consistent(b) {
         return Err("has grids that do not match its size".into());
+    }
+    if source_bytes(a) + source_bytes(b) > MAX_FIELD_BYTES {
+        return Err(too_big_text(source_bytes(a) + source_bytes(b)));
     }
     if a.rows < 2 {
         return Err("has only one row".into());
@@ -1104,6 +1215,60 @@ mod tests {
         assert_eq!(out[0].columns, 2);
         let seam = out[0].values[1];
         assert!(seam.abs() < 1e-3 || (seam - 360.0).abs() < 1e-3, "{seam}");
+    }
+
+    #[test]
+    fn a_field_over_the_byte_cap_is_named_and_left_out() {
+        // 2500 x 1000 x 5 steps of rain: 50 MB of values.
+        let big = gfield(
+            FieldQuantity::Rain,
+            (0.0, 24.99),
+            2500,
+            1000,
+            vec![vec![0.0; 2_500_000]; 5],
+        );
+        let small = gfield(
+            FieldQuantity::PressureMsl,
+            (0.0, 1.0),
+            2,
+            2,
+            vec![vec![1.0; 4]],
+        );
+        let (out, skipped) = from_grib(&[big, small]);
+        assert_eq!(out.len(), 1, "the small one is kept");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].what, "Rain");
+        assert!(skipped[0].reason.contains("too big"), "{skipped:?}");
+        assert!(skipped[0].reason.contains("48 MB"), "{skipped:?}");
+    }
+
+    #[test]
+    fn a_record_head_is_read_without_its_values() {
+        let f = PubField {
+            quantity: Quantity::Wind,
+            height_m: Some(10.0),
+            part: 0,
+            south: 1.0,
+            north: 2.0,
+            west: 3.0,
+            east: 4.0,
+            columns: 3,
+            rows: 2,
+            valid_ms: vec![1_000, 2_000],
+            values: vec![0.5; 24],
+        };
+        let rec = encode_record(&f).unwrap();
+        let head = decode_head(&rec[..RECORD_FIXED + 16], rec.len() as u64).unwrap();
+        assert_eq!(head.valid_ms, [1_000, 2_000]);
+        assert_eq!(head.values_at as usize, RECORD_FIXED + 16);
+        assert_eq!(head.per_grid(), 12);
+        assert_eq!((head.columns, head.rows), (3, 2));
+        // A record that is not as long as the index says is refused.
+        assert!(decode_head(&rec[..RECORD_FIXED + 16], rec.len() as u64 + 4).is_err());
+        // A head cut short never panics.
+        for n in 0..RECORD_FIXED + 16 {
+            assert!(decode_head(&rec[..n], rec.len() as u64).is_err(), "{n}");
+        }
     }
 
     #[test]
