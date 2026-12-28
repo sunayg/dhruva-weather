@@ -20,7 +20,7 @@ The package is signed by the Dhruva project. The install screen says so.
 
 ## The panel
 
-Open **Weather** from the Plugins screen.
+Open **Menu → Weather**.
 
 - **Get forecast**: set the **Area** (around your active route if there
   is one), pick a **Model**, set the **Length**, then **Download**. The

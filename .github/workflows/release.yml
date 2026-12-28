@@ -3,8 +3,12 @@
 # A tag vX.Y.Z builds the plugin, signs the package with the Dhruva project
 # plugin key and attaches it to the GitHub Release.
 #
-# The `release` environment (with the maintainer's approval rule) holds two
-# secrets, set up by the maintainer, never in the repository:
+# Any v* tag starts this job. The `release` environment's rules (approval,
+# and a limit to v* tags) are the gate, so set them before the first tag.
+# The zip is not byte-reproducible (the packer stamps new file times); the
+# signature covers plugin.toml, which holds the sha256 of every file.
+#
+# The `release` environment holds two secrets, set up by the maintainer, never in the repository:
 #   DHRUVA_PLUGIN_SIGNING_KEY       the minisign secret key file, as text
 #   DHRUVA_PLUGIN_SIGNING_PASSWORD  its password (leave unset for a key made with -W)
 name: Release
@@ -39,7 +43,6 @@ jobs:
       - run: rustup show
       - name: Build
         run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"
           cargo fetch --locked
           cargo build --release --locked --target wasm32-wasip2 -p weather-plugin
           mkdir -p target/plugins
@@ -50,7 +53,6 @@ jobs:
           KEY: ${{ secrets.DHRUVA_PLUGIN_SIGNING_KEY }}
           PASSWORD: ${{ secrets.DHRUVA_PLUGIN_SIGNING_PASSWORD }}
         run: |
-          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"
           umask 077
           keyfile="$RUNNER_TEMP/plugin-signing.key"
           printf '%s\n' "$KEY" > "$keyfile"
@@ -69,10 +71,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Notes: only this version's section of CHANGELOG.md.
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '/^## /{p = ($2 == v); next} p' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Weather $v" > notes.md
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/*.dhruvaplugin --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.dhruvaplugin --title "Weather ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md
+            gh release create "$GITHUB_REF_NAME" dist/*.dhruvaplugin --title "Weather ${GITHUB_REF_NAME#v}" --notes-file notes.md
           fi
       - name: Remove the key file
         if: always()
