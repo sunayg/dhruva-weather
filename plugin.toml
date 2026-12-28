@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Manifest of the weather plugin. scripts/pack-plugin.sh (dhruva-nav) adds the
+# [files] table when it builds the package, so do not write one here.
+id = "org.dhruva.weather"
+name = "Weather"
+version = "0.1.0"
+api = "0.1.0"
+author = "Dhruva contributors"
+licence = "GPL-3.0-or-later"
+source = "https://github.com/sunayg/dhruva-weather"
+description = "Weather forecasts on the chart: wind, gusts, pressure, waves, rain and currents. Downloads from NOAA and grib.bosun.io, or opens a GRIB file you have."
+memory_mib = 256
+storage_mib = 256
+
+[permissions]
+network = "download forecasts"
+files = "open a GRIB file"
+routes_read = "area around the active route"
+
+[network]
+hosts = ["grib.bosun.io", "nomads.ncep.noaa.gov"]

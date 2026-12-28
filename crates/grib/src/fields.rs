@@ -49,7 +49,7 @@ use crate::gaussian::{LatCache, regrid};
 use crate::grib2::sections::{Grib2Meta, GridDef, Level};
 use crate::params::{Quantity, quantity};
 use crate::scan::RawMessage;
-use crate::{decode_meta, open, scan, unpack_message};
+use crate::{decode_meta, scan, unpack_message};
 
 /// The most values (grid points, all steps and both components of vectors)
 /// one `read_file` call keeps: 24 million, about 96 MB as `f32`. The plugin
@@ -120,8 +120,15 @@ pub struct FileResult {
 ///
 /// Never panics: a bad message goes in `skipped` and the others still load.
 pub fn read_file(bytes: &[u8]) -> FileResult {
+    read_file_with_limit(bytes, crate::MAX_OPEN_BYTES)
+}
+
+/// Like [`read_file`], but a file (or a `.gz`/`.bz2` unpacked) longer than
+/// `limit` bytes is refused, in `skipped` like any file that cannot be
+/// opened. A plain file is not copied.
+pub fn read_file_with_limit(bytes: &[u8], limit: usize) -> FileResult {
     let mut out = FileResult::default();
-    let data = match open(bytes) {
+    let data = match crate::open_borrowed(bytes, limit) {
         Ok(d) => d,
         Err(e) => {
             out.skipped

@@ -775,3 +775,21 @@ fn gaussian_n_above_the_limit_is_a_named_error() {
     let e = gaussian_to_latlon(&grid, &[0.0; 32]).unwrap_err();
     assert!(e.contains("8001") && e.contains("8000"), "{e}");
 }
+
+#[test]
+fn read_file_with_limit_refuses_a_file_that_unpacks_past_the_limit() {
+    let zeros = vec![0u8; 4 << 20];
+    let g = gz(&zeros);
+    let r = grib::read_file_with_limit(&g, 1 << 20);
+    assert!(r.fields.is_empty());
+    assert_eq!(r.skipped.len(), 1);
+    assert!(
+        r.skipped[0].reason.starts_with("the file cannot be opened"),
+        "{:?}",
+        r.skipped[0]
+    );
+    // A plain file over the limit is refused as well, and one under it is read.
+    assert_eq!(grib::read_file_with_limit(&zeros, 1 << 20).skipped.len(), 1);
+    let ok = grib::read_file_with_limit(&gz(IRISH), 1 << 20);
+    assert_eq!(ok, grib::read_file(IRISH));
+}

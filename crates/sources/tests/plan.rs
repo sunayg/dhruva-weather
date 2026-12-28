@@ -614,3 +614,23 @@ fn zero_size_areas_are_refused() {
         }
     }
 }
+
+#[test]
+fn a_run_is_read_from_the_dataset_name_text() {
+    let r = RunInfo::from_ymdh("2026122212").unwrap();
+    assert_eq!((r.date_ymd().as_str(), r.hour()), ("20261222", 12));
+    assert_eq!(r.run_ms, 1_797_811_200_000 + 86_400_000 + 12 * 3_600_000);
+    for bad in [
+        "",
+        "2026122",
+        "20261222123",
+        "2026133100",
+        "2026022900",
+        "2026122224",
+        "20x6122212",
+    ] {
+        assert_eq!(RunInfo::from_ymdh(bad), None, "{bad:?}");
+    }
+    // Leap day.
+    assert!(RunInfo::from_ymdh("2028022900").is_some());
+}

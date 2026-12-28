@@ -1,0 +1,72 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+
+# Weather plugin: user guide
+
+Wind, gusts, pressure, waves, rain and currents on the Dhruva chart. Open
+source, GPL-3.0-or-later.
+
+> **Not for primary navigation.** Forecasts are models, not observations.
+> They can be wrong or late. Carry official forecasts and keep a proper
+> watch.
+
+## Install
+
+1. Get `org.dhruva.weather-<version>.dhruvaplugin` from the
+   [releases page](https://github.com/sunayg/dhruva-weather/releases).
+2. In Dhruva: **Settings → Plugins → Install a plugin**, pick the file.
+3. Check the permissions on the install screen, then **Install**.
+
+The package is signed by the Dhruva project. The install screen says so.
+
+## The panel
+
+Open **Menu → Weather**.
+
+- **Get forecast**: set the **Area** (around your active route if there
+  is one), pick a **Model**, set the **Length**, then **Download**. The
+  panel shows the size first, and asks again above 10 MB. **Download**
+  is grey, with the reason under it, when it can't work: "Set area", or
+  "Too big: smaller area" (a download is kept up to 48 MB). Everything
+  that starts a job is grey ("Busy") while one runs.
+- **Open file…**: use a GRIB file you already have. It works offline.
+- **Saved**: forecasts kept on the device, with the space used at the
+  bottom. "loaded" means the forecast is loaded for the chart; switch its
+  layers on under **Layers**. **Delete** asks first.
+
+Close the panel while a download runs and a small chip on the chart keeps
+the progress, with **Cancel**. When it ends it says the result ("GFS
+0.25° 06Z ready", "Stopped: 12 of 41 steps") or why it failed.
+
+A file with more than the plugin shows lists the rest as "Not shown:
+air temp, humidity, other (3)".
+
+Turn the weather layers on and off under **Layers** on the chart.
+
+## Sources
+
+| Source | Models | Licence line |
+|---|---|---|
+| NOAA (the default) | GFS 0.25°, GFS-Wave 0.25° | NOAA |
+| grib.bosun.io, a community server, best effort | ECMWF IFS 0.25°, 0.1° | ECMWF IFS, CC BY 4.0 |
+| | ECMWF AIFS 0.25° | ECMWF AIFS, CC BY 4.0 |
+| | DWD ICON 0.25°, 0.125° | DWD ICON, CC BY 4.0 |
+| | ECCC GDPS 0.15° | Contains information licensed under the Data Server End-use Licence of Environment and Climate Change Canada |
+| | Météo-France ARPEGE 0.25° | Météo-France, Licence Ouverte 2.0 |
+| | NOAA RTOFS 0.25°, 0.1° (currents) | NOAA |
+| | Copernicus SMOC 1/12° (currents) | Generated using E.U. Copernicus Marine Service Information |
+
+GFS always comes from NOAA. If grib.bosun.io is down or refuses a
+request, the panel offers **Use NOAA GFS**.
+
+## Privacy
+
+- **grib.bosun.io sees the area you ask for**, with the model and the
+  length, and your address, as any web server does. NOAA sees the same.
+- The plugin never asks for the boat's position. The area comes from the
+  active route or from the area you pick.
+- Nothing is sent when you open a file.
+
+## Updates
+
+New versions are new files on the releases page. Install the new file
+over the old one.
