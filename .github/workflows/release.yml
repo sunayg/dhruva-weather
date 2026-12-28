@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# A tag vX.Y.Z builds the plugin, signs the package with the Dhruva project
+# plugin key and attaches it to the GitHub Release.
+#
+# The `release` environment (with the maintainer's approval rule) holds two
+# secrets, set up by the maintainer, never in the repository:
+#   DHRUVA_PLUGIN_SIGNING_KEY       the minisign secret key file, as text
+#   DHRUVA_PLUGIN_SIGNING_PASSWORD  its password (leave unset for a key made with -W)
+name: Release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the secret is there
+        env:
+          KEY: ${{ secrets.DHRUVA_PLUGIN_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::DHRUVA_PLUGIN_SIGNING_KEY is missing from the 'release' environment. Nothing was built or published."
+            exit 1
+          fi
+      - name: Check the tag matches plugin.toml
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(sed -n 's/^version *= *"\(.*\)" *$/\1/p' plugin.toml | head -n 1)"
+          if [ "$want" != "$have" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $have in plugin.toml"
+            exit 1
+          fi
+      - run: sudo apt-get install -y minisign zip
+      - run: rustup show
+      - name: Build
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"
+          cargo fetch --locked
+          cargo build --release --locked --target wasm32-wasip2 -p weather-plugin
+          mkdir -p target/plugins
+          cp target/wasm32-wasip2/release/weather_plugin.wasm target/plugins/weather.wasm
+      - run: scripts/test-pack.sh
+      - name: Pack and sign
+        env:
+          KEY: ${{ secrets.DHRUVA_PLUGIN_SIGNING_KEY }}
+          PASSWORD: ${{ secrets.DHRUVA_PLUGIN_SIGNING_PASSWORD }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$GITHUB_SHA")"
+          umask 077
+          keyfile="$RUNNER_TEMP/plugin-signing.key"
+          printf '%s\n' "$KEY" > "$keyfile"
+          printf '%s\n' "$PASSWORD" | scripts/pack.sh -k "$keyfile" -o "$PWD/dist.dhruvaplugin"
+          rm -f "$keyfile"
+          id="$(sed -n 's/^id *= *"\(.*\)" *$/\1/p' plugin.toml | head -n 1)"
+          mkdir dist
+          mv dist.dhruvaplugin "dist/$id-${GITHUB_REF_NAME#v}.dhruvaplugin"
+      - name: Check the signature against the shipped project key
+        run: |
+          pkg="$(ls dist/*.dhruvaplugin)"
+          mkdir check
+          unzip -q "$pkg" -d check
+          minisign -V -p target/pack/dhruva-plugins.pub -m check/plugin.toml -x check/plugin.toml.minisig
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/*.dhruvaplugin --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/*.dhruvaplugin --title "Weather ${GITHUB_REF_NAME#v}" --notes-file CHANGELOG.md
+          fi
+      - name: Remove the key file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/plugin-signing.key"
