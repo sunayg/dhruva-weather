@@ -4,7 +4,9 @@
 //! The logic is in `datasets.rs` and `publish.rs` and runs natively in tests.
 //! Here the host's calls are made to fit their small traits.
 
+use crate::area;
 use crate::datasets::{self, OpenCtx, OpenResult, PickedSource};
+use crate::download::{self, Deps, DownloadCtx, GapPacer, NoticeLevel};
 use crate::offers::{self, PANEL};
 use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
 use crate::settings::Settings;
@@ -16,7 +18,6 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const NOT_BUILT: &str = "Weather cannot do this yet: it is not built yet.";
 /// File types the picker offers.
 const EXTENSIONS: [&str; 6] = ["grb", "grb2", "grib", "grib2", "gz", "bz2"];
 
@@ -228,9 +229,7 @@ fn open_file(job: u64) -> Result<Value, String> {
         Ok(Some(f)) => Picked(f),
         Ok(None) => return Ok(OpenResult::cancelled().to_value()),
         Err(e) => {
-            return Ok(
-                OpenResult::failed(None, format!("Cannot open the file picker: {e:?}")).to_value(),
-            );
+            return Ok(OpenResult::failed(None, format!("No file picker: {e:?}")).to_value());
         }
     };
     let keep_mb = Settings::parse(&settings::get()).keep_mb;
@@ -258,6 +257,117 @@ fn open_file(job: u64) -> Result<Value, String> {
     Ok(result.to_value())
 }
 
+fn net_error(e: HostError) -> download::NetError {
+    let text = format!("{e:?}");
+    if matches!(e, HostError::TooLarge) || text.to_lowercase().contains("no room") {
+        download::NetError::NoRoom
+    } else {
+        download::NetError::Failed(text)
+    }
+}
+
+/// The network, through the host.
+struct HostNet;
+
+impl HostNet {
+    fn fetch(url: &str, to_file: Option<&str>) -> Result<FetchResponse, download::NetError> {
+        net::fetch(&FetchRequest {
+            method: HttpMethod::Get,
+            url: url.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            to_file: to_file.map(str::to_string),
+        })
+        .map_err(net_error)
+    }
+}
+
+impl download::Net for HostNet {
+    fn get_to_file(&mut self, url: &str, to_file: &str) -> Result<u16, download::NetError> {
+        HostNet::fetch(url, Some(to_file)).map(|r| r.status)
+    }
+    fn get(&mut self, url: &str) -> Result<(u16, Vec<u8>), download::NetError> {
+        HostNet::fetch(url, None).map(|r| (r.status, r.body))
+    }
+}
+
+/// The running job, through the host.
+struct HostJob(u64);
+
+impl download::Job for HostJob {
+    fn is_cancelled(&self) -> bool {
+        jobs::is_cancelled(self.0)
+    }
+    fn progress(&self, fraction: Option<f32>, text: &str) {
+        let _ = jobs::progress(self.0, fraction, text);
+    }
+    fn notify(&self, level: NoticeLevel, title: &str, text: &str) {
+        // One a minute: a refusal is only logged.
+        let n = Notice {
+            title: title.to_string(),
+            text: text.to_string(),
+            level: match level {
+                NoticeLevel::Info => Level::Info,
+                NoticeLevel::Warning => Level::Warning,
+            },
+            sound: false,
+        };
+        if let Err(e) = notices::raise(&n) {
+            warn(format!("Cannot raise a notice: {e:?}"));
+        }
+    }
+}
+
+/// The box around the active route, plus the margin.
+fn route_box() -> Result<sources::Area, String> {
+    let active = routes::read_active(2000).map_err(|_| "No route".to_string())?;
+    if active.route.is_none() {
+        return Err("No active route".to_string());
+    }
+    let points: Vec<(f64, f64)> = active
+        .points
+        .iter()
+        .map(|p| (p.lat_deg, p.lon_deg))
+        .collect();
+    area::route_area(&points, area::ROUTE_MARGIN_DEG).ok_or_else(|| "No active route".to_string())
+}
+
+fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
+    let mut a = download::parse_args(args)?;
+    if a.around_route {
+        match route_box() {
+            Ok(b) => a.area = Some(b),
+            Err(why) => return Ok(download::simple_failure(why).to_value()),
+        }
+    }
+    let settings = Settings::parse(&settings::get());
+    let mut backlog = STATE.with(|s| std::mem::take(&mut s.borrow_mut().publisher));
+    let on_chart: BTreeSet<String> = backlog.shown_datasets();
+    let ctx = DownloadCtx {
+        wall_ms: wall_ms(),
+        keep_mb: settings.keep_mb,
+        ask_above_mb: settings.ask_above_mb,
+        on_chart: &on_chart,
+    };
+    let sleep = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
+    let mut pacer = GapPacer::new(&Mono, &sleep, download::NOMADS_GAP_MS);
+    let result = download::download(
+        &mut Deps {
+            store: &HostStore,
+            sink: &mut HostSink,
+            clock: &Mono,
+            net: &mut HostNet,
+            pacer: &mut pacer,
+            job: &HostJob(job),
+            backlog: &mut backlog,
+        },
+        &ctx,
+        &a,
+    );
+    STATE.with(|s| s.borrow_mut().publisher = backlog);
+    Ok(result.to_value())
+}
+
 fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
     let id = args
         .iter()
@@ -265,7 +375,7 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
             Value::Text(t) if n == "dataset" => Some(t.clone()),
             _ => None,
         })
-        .ok_or_else(|| "Say which forecast to delete (argument \"dataset\").".to_string())?;
+        .ok_or_else(|| "Forecast needed (argument \"dataset\")".to_string())?;
     let r = datasets::delete_dataset(&HostStore, &mut HostSink, &id)?;
     STATE.with(|s| s.borrow_mut().publisher.forget(&id));
     Ok(r.to_value())
@@ -299,7 +409,7 @@ impl Guest for Weather {
         match name.as_str() {
             offers::JOB_OPEN_FILE => open_file(job),
             offers::JOB_DELETE_DATASET => delete_dataset(&args),
-            offers::JOB_DOWNLOAD => Err(NOT_BUILT.to_string()),
+            offers::JOB_DOWNLOAD => download_job(job, &args),
             other => Err(format!("unknown job {other}")),
         }
     }

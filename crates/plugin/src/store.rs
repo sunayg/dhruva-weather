@@ -22,8 +22,8 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::NoRoom => f.write_str("there is no room left in Weather's storage"),
-            StoreError::Busy => f.write_str("the files are busy"),
+            StoreError::NoRoom => f.write_str("storage full"),
+            StoreError::Busy => f.write_str("storage busy"),
             StoreError::Missing(n) => write!(f, "the file {n} is missing"),
             StoreError::Other(t) => f.write_str(t),
         }

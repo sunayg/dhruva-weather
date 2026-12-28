@@ -135,9 +135,9 @@ fn offers_jobs_and_settings() {
     }
     assert!(panel.children.is_empty());
 
-    // Download is still a stub: a plain error, never a crash.
+    // A download with no arguments is a plain error, never a crash.
     match kit.job(1, "download", &[]) {
-        Err(CallError::Failed(t)) => assert!(t.contains("not built yet"), "download: {t}"),
+        Err(CallError::Failed(t)) => assert!(t.contains("Model needed"), "download: {t}"),
         other => panic!("download: want a plain error, got {other:?}"),
     }
     // Field events are accepted and ignored for now.

@@ -112,6 +112,33 @@ impl RunInfo {
     pub fn hour(&self) -> u32 {
         (self.run_ms.rem_euclid(DAY_MS) / HOUR_MS) as u32
     }
+
+    /// A run from `YYYYMMDDHH` (UTC), as the dataset names and `/models` write it.
+    /// `None` for anything else, or a date that is not on the calendar.
+    pub fn from_ymdh(text: &str) -> Option<RunInfo> {
+        let t = text.trim();
+        if t.len() != 10 || !t.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let y: i64 = t[0..4].parse().ok()?;
+        let (m, d, h): (u32, u32, i64) = (
+            t[4..6].parse().ok()?,
+            t[6..8].parse().ok()?,
+            t[8..10].parse().ok()?,
+        );
+        if !(1..=12).contains(&m) || h > 23 {
+            return None;
+        }
+        let days = civil_days(y, m, d);
+        // A day that does not exist (31 February) does not come back the same.
+        if civil_from_days(days) != (y, m, d) {
+            return None;
+        }
+        Some(RunInfo {
+            run_ms: (days * 86_400 + h * 3600) * 1000,
+            max_hours: None,
+        })
+    }
 }
 
 /// Days since 1970-01-01 to (year, month, day). Hinnant's algorithm.

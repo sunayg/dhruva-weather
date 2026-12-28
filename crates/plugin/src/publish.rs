@@ -534,14 +534,13 @@ impl Publisher {
                     r.full = true;
                     r.not_on_chart.push(Unplaced {
                         unit: unit.info(),
-                        reason: "The forecast store is full.".to_string(),
+                        reason: "Chart full".to_string(),
                     });
                     // Nothing after it is tried: the rest stays saved.
                     for rest in self.queue.drain(..) {
                         r.not_on_chart.push(Unplaced {
                             unit: rest.info(),
-                            reason: "Saved, not on the chart: the forecast store is full."
-                                .to_string(),
+                            reason: "Saved, not shown: chart full".to_string(),
                         });
                     }
                     break;

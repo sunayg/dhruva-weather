@@ -283,7 +283,7 @@ fn quota_full_says_so() {
     let r = result(kit.job(1, "open-file", &[]).expect("the job runs"));
     assert_eq!(r["status"], "failed", "{r}");
     let why = r["reason"].as_str().unwrap();
-    assert!(why.contains("no room"), "{why}");
+    assert!(why.contains("Storage full"), "{why}");
     assert!(r["dataset"].is_null());
     assert!(kit.published_fields().is_empty());
     // Nothing half-written is left in the folder.

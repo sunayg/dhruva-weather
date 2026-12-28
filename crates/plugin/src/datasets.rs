@@ -81,9 +81,14 @@ impl Fnv {
         format!("{:016x}", self.0)
     }
 
+    /// 8 hex digits (the 64 bits folded to 32).
+    pub fn short_hex(&self) -> String {
+        format!("{:08x}", (self.0 >> 32) as u32 ^ self.0 as u32)
+    }
+
     /// `file-` and 8 hex digits.
     pub fn file_id(&self) -> String {
-        format!("file-{:08x}", (self.0 >> 32) as u32 ^ self.0 as u32)
+        format!("file-{}", self.short_hex())
     }
 }
 
@@ -178,10 +183,35 @@ pub struct Listing {
     pub datasets: Vec<Saved>,
     /// Folders that cannot be used, by name.
     pub bad: Vec<Bad>,
+    /// Downloads that were cut short and can be resumed: the dataset id and
+    /// the parts already there (they are not in `bad`).
+    pub partial: Vec<Partial>,
+}
+
+/// A download that stopped part-way. Its finished parts are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Partial {
+    pub dataset: String,
+    pub parts: u32,
+    pub bytes: u64,
+}
+
+/// `datasets/<id>/<n>.grib`: the n-th file of a download.
+pub fn part_path(id: &str, n: usize) -> String {
+    format!("{ROOT}/{id}/{n}.grib")
+}
+
+/// The n of a part file name (`3.grib`).
+pub fn part_number(file: &str) -> Option<usize> {
+    let n = file.strip_suffix(".grib")?;
+    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
 }
 
 /// The files of one dataset folder.
-fn files_of<S: Store>(store: &S, id: &str) -> Result<Vec<(String, u64)>, StoreError> {
+pub(crate) fn files_of<S: Store>(store: &S, id: &str) -> Result<Vec<(String, u64)>, StoreError> {
     let prefix = format!("{}/", dir(id));
     Ok(store
         .list()?
@@ -326,7 +356,7 @@ impl<'a, S: Store> DatasetWriter<'a, S> {
 /// Takes away what a failed save made. Files that were there before the
 /// save are never removed: only the temporary ones, or all of them when the
 /// folder is new.
-fn discard<S: Store>(store: &S, id: &str, had_files: bool) {
+pub(crate) fn discard<S: Store>(store: &S, id: &str, had_files: bool) {
     if had_files {
         for n in ["grids.tmp", "index.tmp"] {
             let _ = store.remove(&format!("{}/{n}", dir(id)));
@@ -415,8 +445,8 @@ pub fn saved_state<S: Store>(store: &S, id: &str) -> SavedState {
 
 /// Every saved dataset, and the folders that are not usable.
 pub fn list_datasets<S: Store>(store: &S) -> Result<Listing, StoreError> {
-    // id -> (bytes, has an index)
-    let mut folders: BTreeMap<String, (u64, bool)> = BTreeMap::new();
+    // id -> (bytes, has an index, finished parts of a download, other files)
+    let mut folders: BTreeMap<String, (u64, bool, u32, u32)> = BTreeMap::new();
     for (name, size) in store.list()? {
         let Some(rest) = name.strip_prefix("datasets/") else {
             continue;
@@ -427,9 +457,23 @@ pub fn list_datasets<S: Store>(store: &S) -> Result<Listing, StoreError> {
         let e = folders.entry(id.to_string()).or_default();
         e.0 += size;
         e.1 |= file == "index.json";
+        if part_number(file).is_some() {
+            e.2 += 1;
+        } else if !matches!(file, "concat.tmp" | "grids.tmp" | "index.tmp") {
+            e.3 += 1;
+        }
     }
     let mut out = Listing::default();
-    for (id, (bytes, has_index)) in folders {
+    for (id, (bytes, has_index, parts, others)) in folders {
+        if !has_index && parts > 0 && others == 0 {
+            // A download cut short: its finished parts wait for a resume.
+            out.partial.push(Partial {
+                dataset: id,
+                parts,
+                bytes,
+            });
+            continue;
+        }
         if !has_index {
             out.bad.push(Bad {
                 name: id,
@@ -627,9 +671,9 @@ fn save_failed<S: Store>(
     let mut r = OpenResult::failed(
         Some(name.to_string()),
         if *e == StoreError::NoRoom {
-            "There is no room to keep this file. Delete an old forecast to make room.".to_string()
+            "Storage full".to_string()
         } else {
-            format!("Cannot save the file: {e}")
+            format!("Cannot save: {e}")
         },
     );
     if *e == StoreError::NoRoom
@@ -667,15 +711,12 @@ pub fn open_file<S: Store, F: FieldSink>(
     let some_name = Some(name.clone());
     let size = src.size();
     if size == 0 {
-        return OpenResult::failed(some_name, "The file is empty.");
+        return OpenResult::failed(some_name, "Empty file");
     }
     if size > MAX_FILE_BYTES {
         return OpenResult::failed(
             some_name,
-            format!(
-                "The file is too big to open here: Weather opens files up to {} MB.",
-                MAX_FILE_BYTES >> 20
-            ),
+            format!("File too big (up to {} MB)", MAX_FILE_BYTES >> 20),
         );
     }
     progress("Reading the file");
@@ -689,9 +730,9 @@ pub fn open_file<S: Store, F: FieldSink>(
         let want = (size - bytes.len() as u64).min(store::PART as u64);
         let chunk = match src.read(bytes.len() as u64, want) {
             Ok(b) if !b.is_empty() => b,
-            Ok(_) => return OpenResult::failed(some_name, "The file ended early."),
+            Ok(_) => return OpenResult::failed(some_name, "File ended early"),
             Err(e) => {
-                return OpenResult::failed(some_name, format!("Cannot read the file: {e}"));
+                return OpenResult::failed(some_name, format!("Cannot read file: {e}"));
             }
         };
         hash.update(&chunk);
@@ -719,29 +760,18 @@ pub fn open_file<S: Store, F: FieldSink>(
                 chosen = Some((id, None));
                 break;
             }
-            SavedState::Unreadable(e) => {
-                return OpenResult::failed(
-                    some_name,
-                    format!(
-                        "Cannot look at the saved forecasts right now ({e}). Please try again."
-                    ),
-                );
+            SavedState::Unreadable(_) => {
+                return OpenResult::failed(some_name, "Storage busy. Try again.".to_string());
             }
         }
     }
     let Some((id, saved)) = chosen else {
-        return OpenResult::failed(
-            some_name,
-            "There are too many saved forecasts that look like this one. Delete some.",
-        );
+        return OpenResult::failed(some_name, "Too many similar forecasts saved");
     };
     let had_files = match files_of(store, &id) {
         Ok(f) => !f.is_empty(),
-        Err(e) => {
-            return OpenResult::failed(
-                some_name,
-                format!("Cannot look at the saved forecasts right now ({e}). Please try again."),
-            );
+        Err(_) => {
+            return OpenResult::failed(some_name, "Storage busy. Try again.");
         }
     };
 
@@ -774,10 +804,7 @@ pub fn open_file<S: Store, F: FieldSink>(
             .map(|e| {
                 if e.reason.starts_with("the file cannot be opened") {
                     let reason = if e.reason.contains("once unpacked") {
-                        format!(
-                            "the file is larger than {} MB once unpacked",
-                            GRIB_UNPACK_LIMIT >> 20
-                        )
+                        format!("over {} MB unpacked", GRIB_UNPACK_LIMIT >> 20)
                     } else {
                         e.reason.clone()
                     };
@@ -821,10 +848,7 @@ pub fn open_file<S: Store, F: FieldSink>(
                     reason: "no GRIB messages were found in it".to_string(),
                 });
             }
-            let mut r = OpenResult::failed(
-                some_name,
-                "No wind, pressure, wave, rain or current fields were found in this file.",
-            );
+            let mut r = OpenResult::failed(some_name, "No usable fields");
             r.bad = bad;
             r.not_shown = not_shown;
             return r;
@@ -850,42 +874,95 @@ pub fn open_file<S: Store, F: FieldSink>(
     };
 
     progress("Putting it on the chart");
-    let units = publish::plan_units(std::slice::from_ref(&index));
+    let put = put_on_chart(
+        store,
+        sink,
+        clock,
+        &index,
+        ctx.on_chart,
+        ctx.keep_mb,
+        backlog,
+    );
+
+    let mut r = OpenResult::new(Status::Opened, some_name);
+    r.dataset = Some(id.clone());
+    r.on_chart = put.on_chart;
+    r.not_on_chart = put.not_on_chart;
+    r.waiting = put.waiting;
+    r.not_shown = not_shown;
+    r.bad = bad;
+    r.bad.extend(put.bad);
+    r.reason = put.reason;
+    r.over_keep_limit = put.over_keep_limit;
+    r.used_mb = put.used_mb;
+    r.offer = put.offer;
+    r
+}
+
+/// What happened when a saved dataset was put on the chart.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PutOnChart {
+    /// On the chart now.
+    pub on_chart: Vec<UnitInfo>,
+    /// Saved, but not on the chart, each with the reason.
+    pub not_on_chart: Vec<Unplaced>,
+    /// Still to go on the chart (the engine was busy).
+    pub waiting: Vec<UnitInfo>,
+    /// Saved fields that could not be read.
+    pub bad: Vec<Bad>,
+    /// A plain reason, when not all of it is on the chart.
+    pub reason: Option<String>,
+    pub over_keep_limit: bool,
+    pub used_mb: f64,
+    /// A dataset the person can delete to make room.
+    pub offer: Option<Offer>,
+}
+
+/// Puts a saved dataset on the chart, as a file just opened or a forecast
+/// just downloaded. Fields that were not placed because the engine was busy
+/// stay in `backlog`. Nothing is removed from the chart or from the folder.
+pub fn put_on_chart<S: Store, F: FieldSink>(
+    store: &S,
+    sink: &mut F,
+    clock: &dyn Clock,
+    index: &DatasetIndex,
+    on_chart: &BTreeSet<String>,
+    keep_mb: f64,
+    backlog: &mut Publisher,
+) -> PutOnChart {
+    let id = &index.id;
+    let units = publish::plan_units(std::slice::from_ref(index));
     let mut local = Publisher::new(units);
     let report = local.step(store, sink, clock, u64::MAX);
-    let waiting = local.waiting_of(&id);
+    let waiting = local.waiting_of(id);
     // What the engine was too busy for stays in the plugin's backlog, and
     // what went on the chart is remembered there.
     backlog.absorb(local);
 
-    let mut r = OpenResult::new(Status::Opened, some_name);
-    r.dataset = Some(id.clone());
-    r.on_chart = report.published;
-    r.not_on_chart = report.not_on_chart;
-    r.waiting = waiting;
-    r.not_shown = not_shown;
-    r.bad = bad;
-    r.bad.extend(report.bad);
+    let mut r = PutOnChart {
+        on_chart: report.published,
+        not_on_chart: report.not_on_chart,
+        waiting,
+        bad: report.bad,
+        ..PutOnChart::default()
+    };
     if report.full {
-        r.reason = Some(
-            "There is no room on the chart for all of it. It is saved; delete another forecast to make room."
-                .to_string(),
-        );
+        r.reason = Some("Chart full. Saved, not shown.".to_string());
     } else if !r.not_on_chart.is_empty() {
-        r.reason = Some("Some of it could not be put on the chart.".to_string());
+        r.reason = Some("Some not shown".to_string());
     } else if !r.waiting.is_empty() {
-        r.reason = Some("The rest will be on the chart in a moment.".to_string());
+        r.reason = Some("Rest follows shortly".to_string());
     }
     if let Ok(l) = list_datasets(store) {
-        let mut shown = ctx.on_chart.clone();
+        let mut shown = on_chart.clone();
         if !r.on_chart.is_empty() {
             shown.insert(id.clone());
         }
-        let keep = keep_check(&l.datasets, ctx.keep_mb, &shown, Some(&id));
+        let keep = keep_check(&l.datasets, keep_mb, &shown, Some(id));
         r.over_keep_limit = keep.over_limit;
         r.used_mb = keep.used_mb;
         r.offer = if report.full {
-            oldest_offer(&l.datasets, &shown, Some(&id), false)
+            oldest_offer(&l.datasets, &shown, Some(id), false)
         } else {
             keep.offer
         };
@@ -914,11 +991,11 @@ pub fn delete_dataset<S: Store, F: FieldSink>(
     id: &str,
 ) -> Result<DeleteResult, String> {
     if !is_valid_id(id) {
-        return Err("That is not the name of a saved forecast.".to_string());
+        return Err("Unknown forecast".to_string());
     }
     let files = files_of(store, id).map_err(|e| e.to_string())?;
     if files.is_empty() {
-        return Err("There is no saved forecast with that name.".to_string());
+        return Err("No such forecast".to_string());
     }
     let name = list_datasets(store)
         .ok()
@@ -926,7 +1003,7 @@ pub fn delete_dataset<S: Store, F: FieldSink>(
         .map(|s| s.index.name);
     // Off the chart first: if that fails nothing is deleted.
     sink.remove_dataset(id)
-        .map_err(|e| format!("Cannot take it off the chart: {e:?}"))?;
+        .map_err(|e| format!("Cannot remove from chart: {e:?}"))?;
     let mut freed = 0;
     for (n, size) in files {
         store.remove(&n).map_err(|e| e.to_string())?;
@@ -1295,7 +1372,7 @@ mod tests {
             200.0,
         );
         assert_eq!(b.status, Status::Failed, "{b:?}");
-        assert!(b.reason.as_deref().unwrap().contains("try again"), "{b:?}");
+        assert!(b.reason.as_deref().unwrap().contains("Try again"), "{b:?}");
         *store.fail_size.borrow_mut() = None;
         assert_eq!(snapshot(&store), before, "nothing was touched");
     }
@@ -1477,7 +1554,7 @@ mod tests {
         );
         assert_eq!(r.status, Status::Failed);
         assert!(
-            r.reason.as_deref().unwrap().contains("No wind"),
+            r.reason.as_deref().unwrap().contains("No usable"),
             "{:?}",
             r.reason
         );
@@ -1498,7 +1575,7 @@ mod tests {
             200.0,
         );
         assert_eq!(r.status, Status::Failed);
-        assert!(r.reason.unwrap().contains("empty"));
+        assert!(r.reason.unwrap().contains("Empty"));
         struct Huge;
         impl PickedSource for Huge {
             fn name(&self) -> String {
@@ -1625,7 +1702,7 @@ mod tests {
         );
         assert_eq!(r.status, Status::Failed);
         let why = r.reason.clone().unwrap();
-        assert!(why.contains("no room"), "{why}");
+        assert!(why.contains("Storage full"), "{why}");
         assert_eq!(r.offer.as_ref().map(|o| o.dataset.as_str()), Some("old"));
         assert!(r.dataset.is_none());
         // The half-written dataset is gone; the old one is untouched.
@@ -1656,7 +1733,7 @@ mod tests {
         assert!(r.on_chart.is_empty());
         assert!(!r.not_on_chart.is_empty());
         assert!(
-            r.reason.as_deref().unwrap().contains("room"),
+            r.reason.as_deref().unwrap().contains("full"),
             "{:?}",
             r.reason
         );
