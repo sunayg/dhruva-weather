@@ -221,7 +221,8 @@ pub struct Unit {
     pub height_m: Option<f32>,
     /// Part 0 first, then part 1 if there is one.
     pub entries: Vec<FieldEntry>,
-    /// An older run, kept only for the times the newest does not cover.
+    /// An older run (or another area of the same run), kept only for the
+    /// times and the area the newer ones do not cover.
     pub fill_in: bool,
 }
 
@@ -231,6 +232,20 @@ impl Unit {
     }
     pub fn last_ms(&self) -> i64 {
         self.entries.iter().map(|e| e.last_ms).max().unwrap_or(0)
+    }
+    /// True when all of `other`'s area is in this one's. An area over 180°
+    /// is two parts, and each part of `other` must be in one of them.
+    fn covers_area_of(&self, other: &Unit) -> bool {
+        // Two runs of one request can differ in the last digits.
+        const EPS: f64 = 1e-3;
+        other.entries.iter().all(|o| {
+            self.entries.iter().any(|e| {
+                e.south <= o.south + EPS
+                    && e.north >= o.north - EPS
+                    && e.west <= o.west + EPS
+                    && e.east >= o.east - EPS
+            })
+        })
     }
     pub fn info(&self) -> UnitInfo {
         UnitInfo {
@@ -291,7 +306,8 @@ impl Report {
 
 /// The units of the saved datasets in the order they go on the chart:
 /// first the newest run of each (source, quantity, level), newest first;
-/// then older runs, but only those that cover times the newer ones do not.
+/// then older runs, but only those that cover times the newer ones do not,
+/// or an area they do not.
 pub fn plan_units(datasets: &[DatasetIndex]) -> Vec<Unit> {
     type Key = (String, Quantity, Option<u32>);
     let mut groups: BTreeMap<Key, Vec<Unit>> = BTreeMap::new();
@@ -328,16 +344,24 @@ pub fn plan_units(datasets: &[DatasetIndex]) -> Vec<Unit> {
         });
         let mut it = units.into_iter();
         let Some(newest) = it.next() else { continue };
-        let (mut lo, mut hi) = (newest.first_ms(), newest.last_ms());
-        first.push(newest);
+        let mut kept = vec![newest];
         for u in it {
-            // An older run goes on the chart only where it adds times.
+            // An older run goes on the chart only where it adds times or
+            // area: the times are those of the newer runs over all of its
+            // area, so a run of another area never hides it.
+            let (lo, hi) = kept
+                .iter()
+                .filter(|k| k.covers_area_of(&u))
+                .fold((i64::MAX, i64::MIN), |(lo, hi), k| {
+                    (lo.min(k.first_ms()), hi.max(k.last_ms()))
+                });
             if u.first_ms() < lo || u.last_ms() > hi {
-                lo = lo.min(u.first_ms());
-                hi = hi.max(u.last_ms());
-                later.push(Unit { fill_in: true, ..u });
+                kept.push(Unit { fill_in: true, ..u });
             }
         }
+        let mut kept = kept.into_iter();
+        first.extend(kept.next());
+        later.extend(kept);
     }
     let order = |a: &Unit, b: &Unit| {
         b.run_ms
@@ -711,6 +735,87 @@ mod tests {
         let order: Vec<_> = u.iter().map(|u| u.dataset.as_str()).collect();
         // new first; old adds T0..T0+2h before it; same adds nothing.
         assert_eq!(order, ["new", "old"]);
+    }
+
+    /// Wind of one model over a box, 4 hourly steps from `from`.
+    fn wind_over(south: f64, north: f64, west: f64, east: f64, from: i64) -> PubField {
+        let mut f = pub_field(Quantity::Wind, 2, 2, 4, from);
+        (f.south, f.north, f.west, f.east) = (south, north, west, east);
+        f
+    }
+
+    #[test]
+    fn two_areas_of_one_model_both_go_on_the_chart_at_start() {
+        // The second download is of the same run, or of a newer one.
+        for later in [0, 6 * H] {
+            let store = MemStore::default();
+            let north = wind_over(50.0, 60.0, -10.0, 0.0, T0);
+            let south = wind_over(30.0, 40.0, -10.0, 0.0, T0);
+            put(&store, "north", "GFS", T0, vec![north]);
+            put(&store, "south", "GFS", T0 + later, vec![south]);
+            let mut sink = FakeSink::with_budget(1 << 20);
+            let r = Publisher::new(units(&store)).step(
+                &store,
+                &mut sink,
+                &FakeClock::default(),
+                u64::MAX,
+            );
+            assert!(!r.full);
+            assert_eq!(sink.datasets(), ["north", "south"], "{later} ms later");
+        }
+    }
+
+    #[test]
+    fn an_older_run_inside_a_newer_and_wider_one_stays_off() {
+        let store = MemStore::default();
+        let wide = wind_over(30.0, 60.0, -20.0, 0.0, T0);
+        let inside = wind_over(40.0, 50.0, -10.0, -5.0, T0);
+        put(&store, "wide", "GFS", T0 + 6 * H, vec![wide]);
+        put(&store, "inside", "GFS", T0, vec![inside]);
+        let order: Vec<_> = units(&store).into_iter().map(|u| u.dataset).collect();
+        assert_eq!(order, ["wide"]);
+    }
+
+    #[test]
+    fn an_older_run_wider_than_the_newest_goes_on_after_it() {
+        let store = MemStore::default();
+        let wide = wind_over(30.0, 60.0, -20.0, 0.0, T0);
+        let inside = wind_over(40.0, 50.0, -10.0, -5.0, T0);
+        put(&store, "wide", "GFS", T0, vec![wide]);
+        put(&store, "inside", "GFS", T0 + 6 * H, vec![inside]);
+        let order: Vec<_> = units(&store).into_iter().map(|u| u.dataset).collect();
+        assert_eq!(order, ["inside", "wide"]);
+    }
+
+    #[test]
+    fn times_are_only_covered_by_a_run_over_the_same_area() {
+        // The newest run, of another area, has times the old one does not
+        // add to; the newer run of its own area covers them all.
+        let store = MemStore::default();
+        let far = wind_over(-40.0, -30.0, 10.0, 20.0, T0 - 48 * H);
+        put(&store, "far", "GFS", T0 + 12 * H, vec![far]);
+        for (id, run) in [("here-new", 6), ("here-old", 0)] {
+            let here = wind_over(40.0, 50.0, -10.0, 0.0, T0);
+            put(&store, id, "GFS", T0 + run * H, vec![here]);
+        }
+        let order: Vec<_> = units(&store).into_iter().map(|u| u.dataset).collect();
+        assert_eq!(order, ["far", "here-new"]);
+    }
+
+    #[test]
+    fn an_area_over_180_covers_only_what_is_in_one_of_its_parts() {
+        let store = MemStore::default();
+        // The newest crosses 180: 170 to 180 and -180 to -170.
+        let west = wind_over(0.0, 10.0, 170.0, 180.0, T0);
+        let mut east = wind_over(0.0, 10.0, -180.0, -170.0, T0);
+        east.part = 1;
+        put(&store, "over", "GFS", T0 + 6 * H, vec![west, east]);
+        let inside = wind_over(2.0, 8.0, -178.0, -172.0, T0);
+        put(&store, "inside", "GFS", T0, vec![inside]);
+        let outside = wind_over(0.0, 10.0, -170.0, 170.0, T0);
+        put(&store, "outside", "GFS", T0, vec![outside]);
+        let order: Vec<_> = units(&store).into_iter().map(|u| u.dataset).collect();
+        assert_eq!(order, ["over", "outside"]);
     }
 
     #[test]
