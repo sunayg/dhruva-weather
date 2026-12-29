@@ -26,7 +26,7 @@
 
 use crate::datasets::{
     self, Bad, DatasetIndex, DatasetWriter, Fnv, GRIB_UNPACK_LIMIT, Listing, MAX_FILE_BYTES, MB,
-    NewDataset, Offer, SavedState, part_number, part_path, put_on_chart,
+    NewDataset, Offer, SavedRequest, SavedState, part_number, part_path, put_on_chart,
 };
 use crate::grids;
 use crate::publish::{Clock, FieldSink, Publisher, UnitInfo, Unplaced};
@@ -337,6 +337,24 @@ fn short_title(m: &Model) -> &str {
     }
 }
 
+/// The job's `params` argument for what is asked besides wind.
+pub fn params_text(p: &ParamSet) -> String {
+    let v: Vec<&str> = [
+        (p.gust, "gust"),
+        (p.pressure, "pressure"),
+        (p.waves, "waves"),
+        (p.rain, "rain"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if v.is_empty() {
+        "wind".to_string()
+    } else {
+        v.join(",")
+    }
+}
+
 /// 8 hex digits for what the request asks for besides the model and run:
 /// the area, the length, and for NOAA the step and the parameters.
 pub fn request_hash(m: &Model, req: &Request) -> String {
@@ -564,6 +582,16 @@ impl Task<'_> {
     fn who(&self) -> &'static str {
         label(self.model.server)
     }
+
+    /// No answer after all the tries. What the engine said only tells whether
+    /// the server could be reached at all.
+    fn no_answer(&self, said: &str) -> Stop {
+        if said.contains("could not connect") {
+            Stop::NoNet(NO_INTERNET.to_string())
+        } else {
+            Stop::Failed(format!("{} {NOT_ANSWERING}", self.model.short))
+        }
+    }
 }
 
 /// How a fetch went wrong.
@@ -587,6 +615,10 @@ enum Attempt {
 }
 
 const STORAGE_FULL: &str = "Storage full";
+/// The server could not be reached.
+pub const NO_INTERNET: &str = "No internet";
+/// Ends the reason when a server was reached and gave nothing.
+pub const NOT_ANSWERING: &str = "is not answering";
 const NET_OFF: &str = "Internet off for plugins";
 /// Why a download over the size the plugin can keep is refused.
 pub const TOO_BIG: &str = "Too big: smaller area";
@@ -692,20 +724,6 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
     }
 }
 
-/// "No answer from NOAA: timed out". What the engine said, in fewer words.
-fn no_answer(who: &str, said: &str) -> String {
-    let why = if said.contains("timed out") {
-        ": timed out"
-    } else if said.contains("could not connect") {
-        ": cannot connect"
-    } else if said.contains("broke off") {
-        ": cut off"
-    } else {
-        ""
-    };
-    format!("No answer from {who}{why}")
-}
-
 /// Makes a request, and makes it again when there was no answer (only then:
 /// a server that answers, whatever it says, is not asked twice). Waits
 /// first, unless the job was stopped.
@@ -761,7 +779,11 @@ fn bosun_run<S: Store, F: FieldSink>(
             ));
         }
         Err(NetError::Failed(said)) => {
-            return Err(Box::new(task.server_failed(no_answer(who, &said))));
+            return Err(Box::new(match task.no_answer(&said) {
+                Stop::NoNet(why) => task.failed(why),
+                Stop::Failed(why) => task.server_failed(why),
+                _ => task.failed("No answer"),
+            }));
         }
     };
     match status {
@@ -981,7 +1003,7 @@ fn fetch_part<S: Store, F: FieldSink>(
             if d.job.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            return Err(Stop::Failed(no_answer(who, &said)));
+            return Err(task.no_answer(&said));
         }
     };
     // The body is only in the file when the answer was 200.
@@ -1141,6 +1163,17 @@ fn finish<S: Store, F: FieldSink>(
         skipped: bad.clone(),
         not_shown: not_shown.clone(),
         hash: String::new(),
+        request: Some(SavedRequest {
+            area: datasets::Area {
+                south: task.req.area.south,
+                west: task.req.area.west,
+                north: task.req.area.north,
+                east: task.req.area.east,
+            },
+            days: task.req.hours / 24,
+            step_h: task.req.step_h,
+            params: params_text(&task.req.params),
+        }),
     };
     let index: DatasetIndex = match writer.finish(meta, total) {
         Ok(i) => i,
@@ -1177,6 +1210,27 @@ fn finish<S: Store, F: FieldSink>(
     r.over_keep_limit = put.over_keep_limit;
     r.used_mb = put.used_mb;
     r.offer = put.offer;
+
+    // The older one goes only when the new one is saved and shown whole.
+    let whole = !r.on_chart.is_empty()
+        && r.not_on_chart.is_empty()
+        && r.waiting.is_empty()
+        && r.bad.is_empty();
+    if whole {
+        let gone = datasets::replace_older(store, d.sink, &index);
+        for old in &gone {
+            d.backlog.forget(old);
+        }
+        if !gone.is_empty()
+            && let Ok(l) = datasets::list_datasets(store)
+        {
+            let shown = d.backlog.shown_datasets();
+            let keep = datasets::keep_check(&l.datasets, ctx.keep_mb, &shown, Some(id));
+            r.over_keep_limit = keep.over_limit;
+            r.used_mb = keep.used_mb;
+            r.offer = keep.offer;
+        }
+    }
     r
 }
 
@@ -1773,9 +1827,9 @@ mod tests {
         let sink = rig.sink.borrow();
         let metas = sink.of_dataset(&id);
         assert_eq!(metas[0].valid_times_ms.len(), 5);
-        // Both forecasts are kept.
-        assert_eq!(rig.sink.borrow().datasets().len(), 2);
-        assert!(rig.sink.borrow().datasets().contains(&old));
+        // Whole now, so the old one it covers is gone.
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&id));
+        assert!(!rig.names().iter().any(|n| n.contains(&old)));
         assert!(rig.names().iter().all(|n| !n.ends_with("/3.grib")));
     }
 
@@ -1946,11 +2000,7 @@ mod tests {
         for (e, want, offer) in [
             (NetError::TooLarge, "grib.bosun.io: reply too large", true),
             (NetError::NotAllowed, "Internet off for plugins", false),
-            (
-                NetError::Failed("x".into()),
-                "No answer from grib.bosun.io",
-                true,
-            ),
+            (NetError::Failed("x".into()), "ECMWF is not answering", true),
         ] {
             let rig = Rig::new();
             let a = bosun_args();
@@ -2007,17 +2057,11 @@ mod tests {
         for (said, want) in [
             (
                 r#"Unavailable("the request timed out")"#,
-                "No answer from NOAA: timed out",
+                "GFS is not answering",
             ),
-            (
-                r#"Failed("could not connect")"#,
-                "No answer from NOAA: cannot connect",
-            ),
-            (
-                r#"Failed("the reply broke off")"#,
-                "No answer from NOAA: cut off",
-            ),
-            ("Internal", "No answer from NOAA"),
+            (r#"Failed("could not connect")"#, "No internet"),
+            (r#"Failed("the reply broke off")"#, "GFS is not answering"),
+            ("Internal", "GFS is not answering"),
         ] {
             let rig = Rig::new();
             let a = args("gfs");
@@ -2071,7 +2115,10 @@ mod tests {
             !names.iter().any(|n| n.contains("gfs-2026122000-")),
             "{names:?}"
         );
-        assert!(names.iter().any(|n| n.contains(&old)), "a saved one stays");
+        assert!(
+            !names.iter().any(|n| n.contains(&old)),
+            "replaced: {names:?}"
+        );
     }
 
     fn rig_with_old_and_part(rig: &Rig) -> String {
@@ -2216,10 +2263,7 @@ mod tests {
                 Reply::Ok(200, OUTDATED.as_bytes().to_vec()),
                 "grib.bosun.io: model out of date",
             ),
-            (
-                Reply::Down("timeout".into()),
-                "No answer from grib.bosun.io",
-            ),
+            (Reply::Down("timeout".into()), "ECMWF is not answering"),
             (Reply::Ok(503, b"busy".to_vec()), "grib.bosun.io: HTTP 503"),
             (
                 Reply::Ok(429, Vec::new()),
@@ -2360,10 +2404,10 @@ mod tests {
         let r = rig.run(&mut net, &a, 10.0);
         assert_eq!(r.status, Status::Done, "{r:?}");
         assert!(r.dataset.unwrap().starts_with("ecmwf0p25-2026122112-"));
-        // The older run stays saved.
+        // The newer run replaces it.
         assert_eq!(
             datasets::list_datasets(&rig.store).unwrap().datasets.len(),
-            2
+            1
         );
     }
 
@@ -2528,5 +2572,148 @@ mod tests {
             ])
             .is_err()
         );
+    }
+    // ------------------------------------------------ update and replace
+
+    fn saved_ids(rig: &Rig) -> Vec<String> {
+        datasets::list_datasets(&rig.store)
+            .unwrap()
+            .datasets
+            .into_iter()
+            .map(|s| s.index.id)
+            .collect()
+    }
+
+    fn get_new(rig: &Rig, a: &DownloadArgs) -> DownloadResult {
+        let mut net = nomads_net(&rig.store, rig.log.clone(), a, RUN);
+        rig.run(&mut net, a, 10.0)
+    }
+
+    #[test]
+    fn a_download_remembers_what_was_asked() {
+        let rig = Rig::new();
+        let id = with_old_forecast(&rig);
+        let l = datasets::list_datasets(&rig.store).unwrap();
+        let r = l.datasets[0]
+            .index
+            .request
+            .clone()
+            .expect("kept for Update");
+        assert_eq!(l.datasets[0].index.id, id);
+        assert_eq!(
+            (r.area.south, r.area.north, r.area.west, r.area.east),
+            (40.0, 50.0, -10.0, 0.0)
+        );
+        assert_eq!((r.days, r.step_h, r.params.as_str()), (1, 6, "pressure"));
+    }
+
+    #[test]
+    fn a_whole_new_run_replaces_the_old_one_it_covers() {
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let r = get_new(&rig, &args("gfs"));
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let new = r.dataset.clone().unwrap();
+        assert_eq!(saved_ids(&rig), std::slice::from_ref(&new));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&new));
+        assert!(rig.names().iter().all(|n| !n.contains(&old)));
+        assert!(!rig.backlog.borrow().shown_datasets().contains(&old));
+        // The old one goes only after the new one is on the chart.
+        let calls = rig.sink.borrow().calls.clone();
+        let removed = calls
+            .iter()
+            .position(|c| *c == format!("remove-dataset {old}"))
+            .expect("the old one is taken off");
+        assert!(
+            calls[removed..].iter().all(|c| !c.starts_with("publish")),
+            "{calls:?}"
+        );
+        // The room it took is not counted any more.
+        let used: u64 = datasets::list_datasets(&rig.store).unwrap().datasets[0].bytes;
+        assert_eq!(r.used_mb, mb(used));
+    }
+
+    #[test]
+    fn a_new_run_with_less_in_it_keeps_the_old_one() {
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let a = args("gfs");
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        for (i, f) in fetches(&a, RUN).iter().enumerate() {
+            let h = i as u32 * a.step_h;
+            let wind_only = file(&[Msg::u(h, vec![1.0; 6]), Msg::v(h, vec![1.0; 6])]);
+            net = net.on(&f.url, Reply::Ok(200, wind_only));
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let ids = saved_ids(&rig);
+        assert!(ids.len() == 2 && ids.contains(&old), "{ids:?}");
+    }
+
+    #[test]
+    fn a_failed_or_partial_update_keeps_the_old_one() {
+        // The server stops answering part-way.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let a = args("gfs");
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        for (i, f) in fetches(&a, RUN).iter().enumerate() {
+            net = net.on(
+                &f.url,
+                if i == 2 {
+                    Reply::Down("the request timed out".into())
+                } else {
+                    Reply::Ok(200, step_body(i as u32 * a.step_h))
+                },
+            );
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(saved_ids(&rig), std::slice::from_ref(&old));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&old));
+
+        // The chart has no room for both: the new one is saved, the old stays.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let n = rig.sink.borrow().fields.len();
+        rig.sink.borrow_mut().max_fields = n;
+        let r = get_new(&rig, &args("gfs"));
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        assert!(!r.not_on_chart.is_empty());
+        assert!(saved_ids(&rig).contains(&old));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&old));
+
+        // The engine is busy with part of it: not whole on the chart yet.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        rig.sink.borrow_mut().busy_after = Some(1);
+        let r = get_new(&rig, &args("gfs"));
+        assert!(!r.waiting.is_empty(), "{r:?}");
+        assert!(saved_ids(&rig).contains(&old));
+    }
+
+    #[test]
+    fn no_internet_and_a_silent_server_are_told_apart() {
+        for (said, want, gfs) in [
+            (r#"Failed("could not connect")"#, "No internet", false),
+            (
+                r#"Unavailable("the request timed out")"#,
+                "ECMWF is not answering",
+                true,
+            ),
+            (
+                r#"Failed("the reply broke off")"#,
+                "ECMWF is not answering",
+                true,
+            ),
+        ] {
+            let rig = Rig::new();
+            let a = bosun_args();
+            let mut net = FakeNet::new(&rig.store, rig.log.clone())
+                .on("https://grib.bosun.io/models", Reply::Down(said.into()));
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(r.status, Status::Failed);
+            assert_eq!((reason(&r), r.offer_gfs), (want, gfs), "{said}");
+        }
     }
 }

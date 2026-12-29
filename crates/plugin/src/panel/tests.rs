@@ -3,7 +3,7 @@
 //! design, the presses and the ids.
 
 use super::*;
-use crate::datasets::{DatasetIndex, Listing};
+use crate::datasets::{DatasetIndex, Listing, SavedRequest};
 use sources::Catalogue;
 use std::collections::HashSet;
 
@@ -137,6 +137,7 @@ fn index(id: &str, name: &str, model: Option<&str>, run_ms: i64, saved_ms: i64) 
         skipped: Vec::new(),
         not_shown: Vec::new(),
         fields: Vec::new(),
+        request: None,
     }
 }
 
@@ -514,11 +515,11 @@ fn currents_with_no_answer_say_there_is_no_other_source() {
     ended(
         &mut st,
         "download",
-        serde_json::json!({"status":"failed","reason":"No answer from grib.bosun.io",
+        serde_json::json!({"status":"failed","reason":"RTOFS is not answering",
             "offer_gfs":false,"source":"grib.bosun.io","name":"NOAA RTOFS 0.25°"}),
     );
     let t = tree(&st);
-    assert_eq!(text_of(&t, "msg-0"), "No answer from grib.bosun.io");
+    assert_eq!(text_of(&t, "msg-0"), "RTOFS is not answering");
     assert_eq!(text_of(&t, "msg-1"), "No other source");
     assert!(!has(&t, ids::USE_GFS), "no button");
 }
@@ -1496,4 +1497,106 @@ fn a_long_reason_is_cut_to_a_line() {
     )
     .unwrap_err();
     assert!(e.chars().count() <= 80, "{}", e.chars().count());
+}
+
+// ---------------------------------------------------------------- update
+
+fn asked(mut idx: Saved, params: &str, step_h: u32) -> Saved {
+    idx.index.request = Some(SavedRequest {
+        area: crate::datasets::Area {
+            south: 40.0,
+            west: -10.0,
+            north: 50.0,
+            east: 0.0,
+        },
+        days: 5,
+        step_h,
+        params: params.to_string(),
+    });
+    idx
+}
+
+#[test]
+fn update_asks_for_the_same_area_days_and_contents() {
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![asked(gfs_saved(), "waves", 6)], &[], 200.0));
+    let id = "gfs-2026122106-aaaaaaaa";
+    let up = format!("up-{id}");
+    assert_eq!(text_of(&tree(&st), &up), "Update");
+    let (name, args) = start(st.handle(&up, UiAction::Press, &inp()));
+    assert_eq!(name, "download");
+    let a = download::parse_args(&args).unwrap();
+    assert_eq!(a.model, "gfs");
+    assert_eq!(a.days, 5);
+    assert_eq!(a.step_h, 6);
+    assert_eq!(
+        (
+            a.params.waves,
+            a.params.gust,
+            a.params.pressure,
+            a.params.rain
+        ),
+        (true, false, false, false)
+    );
+    let b = a.area.unwrap();
+    assert_eq!((b.south, b.north, b.west, b.east), (40.0, 50.0, -10.0, 0.0));
+    // The newest run, and no second yes for what was said yes to before.
+    assert_eq!(a.run, None);
+    assert!(a.confirmed);
+}
+
+#[test]
+fn an_opened_file_or_an_older_download_has_no_update() {
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![gfs_saved()], &[], 200.0));
+    let t = tree(&st);
+    assert!(!nodes(&t).iter().any(|n| n.id.starts_with("up-")));
+    let e = st.handle("up-gfs-2026122106-aaaaaaaa", UiAction::Press, &inp());
+    assert!(matches!(e, Effect::None));
+}
+
+#[test]
+fn update_waits_its_turn() {
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![asked(gfs_saved(), "wind", 3)], &[], 200.0));
+    let up = "up-gfs-2026122106-aaaaaaaa";
+    st.set_ended(NOW - 100);
+    assert!(matches!(
+        st.handle(up, UiAction::Press, &inp()),
+        Effect::None
+    ));
+}
+
+#[test]
+fn no_internet_says_what_still_shows() {
+    let failed = |reason: &str| serde_json::json!({"status": "failed", "name": "GFS 0.25° (NOAA)", "reason": reason});
+    // Nothing saved.
+    let mut st = PanelState::default();
+    ended(&mut st, "download", failed("No internet"));
+    assert_eq!(text_of(&tree(&st), "msg-0"), "No internet");
+    // A forecast on the chart, its run 31 h old.
+    let mut old = gfs_saved();
+    old.index.run_ms = NOW - 31 * HOUR;
+    let id = old.index.id.clone();
+    let mut st = PanelState::default();
+    st.set_saved(view(vec![old], &[&id], 200.0));
+    ended(&mut st, "download", failed("No internet"));
+    assert_eq!(
+        text_of(&tree(&st), "msg-0"),
+        "No internet. Still showing the one 31 h old."
+    );
+}
+
+#[test]
+fn a_silent_server_is_named() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status": "failed", "reason": "ECMWF is not answering",
+                           "offer_gfs": true}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "ECMWF is not answering");
+    assert_eq!(text_of(&t, ids::USE_GFS), "Use NOAA GFS");
 }

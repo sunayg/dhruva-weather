@@ -322,9 +322,9 @@ fn above_limit_asks_in_panel() {
     );
     assert_eq!(
         line(&jobs[0].result),
-        Err("No answer from grib.bosun.io".to_string())
+        Err("ECMWF is not answering".to_string())
     );
-    assert_eq!(said(&kit, "msg-0"), "No answer from grib.bosun.io");
+    assert_eq!(said(&kit, "msg-0"), "ECMWF is not answering");
     assert!(!has(&kit, "progress"), "the bar is gone when the job ends");
 }
 

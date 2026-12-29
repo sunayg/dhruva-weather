@@ -128,6 +128,16 @@ pub struct FieldEntry {
     pub len: u64,
 }
 
+/// What a download asked for, kept so Update can ask for it again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedRequest {
+    pub area: Area,
+    pub days: u32,
+    pub step_h: u32,
+    /// What was asked besides wind, as the job's `params` argument.
+    pub params: String,
+}
+
 /// `index.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatasetIndex {
@@ -154,6 +164,9 @@ pub struct DatasetIndex {
     /// Parameters in the file that are not shown yet.
     pub not_shown: Vec<String>,
     pub fields: Vec<FieldEntry>,
+    /// Downloads only, from 0.2: an opened file and an older index have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<SavedRequest>,
 }
 
 /// What `save_dataset` needs besides the fields.
@@ -169,6 +182,7 @@ pub struct NewDataset {
     pub not_shown: Vec<String>,
     /// [`Fnv::hex`] of the file.
     pub hash: String,
+    pub request: Option<SavedRequest>,
 }
 
 /// A dataset on disk with the space it takes (all its files).
@@ -339,6 +353,7 @@ impl<'a, S: Store> DatasetWriter<'a, S> {
             skipped: meta.skipped,
             not_shown: meta.not_shown,
             fields: self.entries,
+            request: meta.request,
         };
         let text =
             serde_json::to_vec_pretty(&index).map_err(|e| StoreError::Other(e.to_string()))?;
@@ -574,6 +589,54 @@ pub fn keep_check(
             None
         },
     }
+}
+
+/// True when `new` has all that `old` has: every quantity, over all of its
+/// area and at least as far ahead.
+fn covers(new: &DatasetIndex, old: &DatasetIndex) -> bool {
+    // Two runs of one request can differ in the last digits.
+    const EPS: f64 = 1e-3;
+    old.fields.iter().all(|o| {
+        new.fields.iter().any(|n| {
+            n.quantity == o.quantity
+                && n.height_m == o.height_m
+                && n.south <= o.south + EPS
+                && n.north >= o.north - EPS
+                && n.west <= o.west + EPS
+                && n.east >= o.east - EPS
+                && n.last_ms >= o.last_ms
+        })
+    })
+}
+
+/// Deletes the older downloads of the same model that `new` has all of. Only
+/// for a forecast that is saved and on the chart whole. A file the person
+/// opened is never deleted here. One that cannot be deleted stays. Returns
+/// the ids deleted.
+pub fn replace_older<S: Store, F: FieldSink>(
+    store: &S,
+    sink: &mut F,
+    new: &DatasetIndex,
+) -> Vec<String> {
+    let Ok(listing) = list_datasets(store) else {
+        return Vec::new();
+    };
+    listing
+        .datasets
+        .iter()
+        .map(|s| &s.index)
+        .filter(|old| {
+            old.id != new.id
+                && old.model.is_some()
+                && old.model == new.model
+                // An opened file has the hash of its content.
+                && old.hash.is_empty()
+                && old.run_ms <= new.run_ms
+                && covers(new, old)
+        })
+        .filter(|old| delete_dataset(store, sink, &old.id).is_ok())
+        .map(|old| old.id.clone())
+        .collect()
 }
 
 /// A file the person picked.
@@ -863,6 +926,7 @@ pub fn open_file<S: Store, F: FieldSink>(
             skipped: bad.clone(),
             not_shown: not_shown.clone(),
             hash: hash_hex,
+            request: None,
         };
         let saved = store
             .rename(&incoming, &file_path(&id))
@@ -1797,5 +1861,81 @@ mod tests {
         ] {
             assert!(v.get(key).is_some(), "{key}");
         }
+    }
+    #[test]
+    fn an_index_from_0_1_1_still_loads() {
+        // What 0.1.1 wrote: no `request`.
+        let text = r#"{"version":1,"id":"gfs-2026122100-aaaaaaaa","name":"GFS 0.25° (NOAA)",
+            "source":"GFS","model":"gfs","run_ms":1,"area":null,"size_bytes":2,"hash":"",
+            "saved_ms":3,"skipped":[],"not_shown":[],"fields":[]}"#;
+        let i: DatasetIndex = serde_json::from_str(text).unwrap();
+        assert_eq!(i.request, None);
+    }
+    // ------------------------------------------------ replacing an older run
+
+    /// Saves a downloaded GFS forecast whose wind covers `south..north` for
+    /// `steps` hours.
+    fn downloaded(
+        store: &crate::testing::MemStore,
+        id: &str,
+        run_ms: i64,
+        box_deg: (f64, f64),
+        steps: usize,
+        quantities: &[Quantity],
+    ) -> DatasetIndex {
+        let fields: Vec<PubField> = quantities
+            .iter()
+            .map(|q| {
+                let mut f = crate::testing::pub_field(*q, 3, 2, steps, run_ms);
+                (f.south, f.north) = box_deg;
+                f
+            })
+            .collect();
+        let mut index = crate::testing::put(store, id, "GFS", run_ms, fields);
+        index.model = Some("gfs".to_string());
+        index.hash = String::new();
+        let text = serde_json::to_vec(&index).unwrap();
+        crate::store::write_new(store, &index_path(id), &text).unwrap();
+        index
+    }
+
+    #[test]
+    fn only_a_forecast_with_all_the_old_one_has_replaces_it() {
+        const H: i64 = 3_600_000;
+        const WIND: &[Quantity] = &[Quantity::Wind];
+        const BOTH: &[Quantity] = &[Quantity::Wind, Quantity::PressureMsl];
+        let old = (10 * H, (40.0, 50.0), 24, BOTH);
+        for (what, new, replaced) in [
+            ("the same again", (16 * H, (40.0, 50.0), 24, BOTH), true),
+            ("a bigger one", (16 * H, (30.0, 60.0), 48, BOTH), true),
+            ("part of the area", (16 * H, (42.0, 48.0), 24, BOTH), false),
+            ("less in it", (16 * H, (40.0, 50.0), 24, WIND), false),
+            ("fewer days", (16 * H, (40.0, 50.0), 12, BOTH), false),
+            ("an older run", (4 * H, (40.0, 50.0), 48, BOTH), false),
+        ] {
+            let store = crate::testing::MemStore::default();
+            let mut sink = crate::testing::FakeSink::default();
+            downloaded(&store, "gfs-old", old.0, old.1, old.2, old.3);
+            let n = downloaded(&store, "gfs-new", new.0, new.1, new.2, new.3);
+            let gone = replace_older(&store, &mut sink, &n);
+            assert_eq!(!gone.is_empty(), replaced, "{what}");
+            assert_eq!(
+                list_datasets(&store).unwrap().datasets.len(),
+                if replaced { 1 } else { 2 },
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_the_person_opened_is_never_replaced() {
+        let store = crate::testing::MemStore::default();
+        let mut sink = crate::testing::FakeSink::default();
+        let mut opened = downloaded(&store, "file-old", 1, (40.0, 50.0), 2, &[Quantity::Wind]);
+        opened.hash = "0123456789abcdef".to_string();
+        let text = serde_json::to_vec(&opened).unwrap();
+        crate::store::write_new(&store, &index_path("file-old"), &text).unwrap();
+        let new = downloaded(&store, "gfs-new", 2, (40.0, 50.0), 24, &[Quantity::Wind]);
+        assert!(replace_older(&store, &mut sink, &new).is_empty());
     }
 }

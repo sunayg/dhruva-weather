@@ -456,6 +456,7 @@ fn a_saved_forecast_with_a_field_over_the_cap_loads_and_can_be_deleted() {
     let folder = dir.0.join("datasets").join(id);
     std::fs::create_dir_all(&folder).unwrap();
     let index = DatasetIndex {
+        request: None,
         version: 1,
         id: id.to_string(),
         name: "old.grb2".to_string(),
