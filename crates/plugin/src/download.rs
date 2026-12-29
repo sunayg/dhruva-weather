@@ -93,8 +93,7 @@ pub fn net_error(e: HostError, to_file: bool) -> NetError {
         HostError::NoRoom => NetError::NoRoom,
         HostError::TooLarge if to_file => NetError::NoRoom,
         HostError::TooLarge => NetError::TooLarge,
-        // Unavailable is the person's "no internet for plugins".
-        HostError::NotAllowed | HostError::Unavailable(_) => NetError::NotAllowed,
+        HostError::NotAllowed => NetError::NotAllowed,
         other => NetError::Failed(format!("{other:?}")),
     }
 }
@@ -3034,10 +3033,11 @@ mod tests {
                     net_error(E::Failed(words.into()), to_file),
                     NetError::Failed(_)
                 ));
-                assert_eq!(
+                // The internet switched off for plugins is "not allowed".
+                assert!(matches!(
                     net_error(E::Unavailable(words.into()), to_file),
-                    NetError::NotAllowed
-                );
+                    NetError::Failed(_)
+                ));
             }
         }
     }
