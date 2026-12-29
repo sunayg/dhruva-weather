@@ -11,7 +11,9 @@
 //! widgets already show (the area widget says "Not set" itself, a slider
 //! shows its value).
 
-use crate::datasets::{DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check};
+use crate::datasets::{
+    Area as SavedArea, Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check,
+};
 use crate::download::{self, GFS_MODEL};
 use crate::settings::Settings;
 use dhruva_plugin_sdk::prelude::*;
@@ -445,6 +447,35 @@ impl PanelState {
     /// Chooses a model, as picking it in the list does.
     pub fn choose(&mut self, id: &str) {
         self.choose_model(id, download::catalogue());
+    }
+
+    /// Takes up what was last asked for, after a restart.
+    pub fn recall(&mut self, model: &str, days: u32, wind_only: bool, area: SavedArea) {
+        let cat = download::catalogue();
+        let Some(m) = cat.get(model) else { return };
+        self.model = m.id.clone();
+        self.days = days.clamp(1, max_days(m));
+        self.wind_only = wind_only;
+        self.use_route = false;
+        self.drawn = Some(Region {
+            south: area.south,
+            north: area.north,
+            west: area.west,
+            east: area.east,
+        });
+    }
+
+    /// Shows a download the app was closed or killed in, to resume.
+    pub fn restore(&mut self, asked: &Asked) {
+        let r = &asked.request;
+        self.recall(&asked.model, r.days, r.params == "wind", r.area);
+        let mut args = update_args(&asked.model, r);
+        args.push(("run".to_string(), Value::Text(asked.run.clone())));
+        self.report = Report {
+            resume: Some(args),
+            model: Some(asked.model.clone()),
+            ..Report::line(Tone::Info, text::STOPPED)
+        };
     }
 
     /// The model chosen (a catalogue id).
@@ -991,7 +1022,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
 /// "No internet. Still showing the one 31 h old.": the newest of that model
 /// on the chart, else the newest of any.
 fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> String {
-    if why != download::NO_INTERNET {
+    if !download::is_plain_failure(why) {
         return why.to_string();
     }
     let shown = || st.saved.rows.iter().filter(|r| r.on_chart && r.run_ms > 0);

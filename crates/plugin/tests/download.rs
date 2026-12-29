@@ -215,6 +215,8 @@ fn files_in(kit: &Kit) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(kit.data_path().expect("a data folder"), &mut out);
+    // What was last asked for is kept apart from the forecasts.
+    out.retain(|n| !n.ends_with("/last.json"));
     out
 }
 
@@ -370,7 +372,7 @@ fn html_reply_refused() {
     );
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Err("NOAA: not a GRIB file (Bad request)".to_string()));
+    assert_eq!(r, Err("The file from NOAA is damaged".to_string()));
     assert_eq!(
         kept_steps(&kit),
         2,
@@ -395,7 +397,10 @@ fn _429_stops_no_retry() {
     replies.insert(3, pair(&urls[2], 200, &step_body(12)));
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Err("NOAA: too many requests. Try later.".to_string()));
+    assert_eq!(
+        r,
+        Err("NOAA is busy. Try again in a few minutes".to_string())
+    );
     // The last step is fetched first, then 1 and 2; step 3 is refused.
     assert_eq!(kept_steps(&kit), 3);
     assert!(kit.published_fields().is_empty());

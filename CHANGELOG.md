@@ -12,7 +12,10 @@
 - **Update** on a saved forecast. An older forecast goes only when the new
   one is saved, on the chart whole and has all of it.
 - Plain words: short model names, "No internet", "ECMWF is not answering",
-  "Too big: zoom in".
+  "NOAA is busy", "This file is damaged", "Too big: zoom in".
+- A server that says nothing is given up on after one time-out.
+- A download the app was stopped in can be resumed, and the panel keeps the
+  last area and model.
 - An area smaller than one forecast grid square works. It gave "No usable
   fields", or made NOAA send the whole world.
 - A request that gets no answer is tried twice more before the download

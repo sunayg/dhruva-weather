@@ -609,3 +609,79 @@ fn current_without_a_current_model_opens_get_with_one_chosen() {
     };
     assert_eq!(options[*selected as usize], "SMOC");
 }
+
+/// A folder for a kit's data, empty at the start.
+fn folder(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("weather-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn put(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    let p = dir.join(name);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn box_of(kit: &Kit) -> GeoBox {
+    match &node(kit, "area").kind {
+        UiKind::Area { at, .. } => (*at).expect("a box"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn after_a_kill_the_panel_has_the_area_and_resume() {
+    let dir = folder("kill");
+    let asked = br#"{"model":"gfs","run":"2026122100","asked_ms":5,
+        "area":{"south":44.0,"west":-6.0,"north":46.0,"east":-4.0},
+        "days":3,"step_h":3,"params":"wind"}"#;
+    put(&dir, "datasets/gfs-2026122100-0011aabb/request.json", asked);
+    let mut kit = plugin().data_dir(&dir).start().unwrap();
+    assert_eq!(said(&kit, "model"), "GFS");
+    assert_eq!(said(&kit, "days"), "3");
+    let b = box_of(&kit);
+    assert_eq!((b.south_deg, b.west_deg), (44.0, -6.0));
+    assert_eq!((b.north_deg, b.east_deg), (46.0, -4.0));
+    assert!(has(&kit, "resume"));
+    // Resume asks for that run; nothing is recorded, so it shows what it asked.
+    kit.ui(PANEL, "resume", UiAction::Press).unwrap();
+    let urls = kit.unrecorded_fetches();
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("20261221") && u.contains("t00z")),
+        "{urls:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parts_from_0_1_1_without_a_request_are_dropped() {
+    let dir = folder("oldparts");
+    put(&dir, "datasets/gfs-2026122100-0011aabb/1.grib", b"GRIB....");
+    let kit = plugin().data_dir(&dir).start().unwrap();
+    assert!(!has(&kit, "resume"));
+    assert!(!dir.join("datasets/gfs-2026122100-0011aabb/1.grib").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_area_and_model_last_used_come_back_after_a_restart() {
+    let dir = folder("last");
+    let mut kit = plugin().data_dir(&dir).start().unwrap();
+    set_spain(&mut kit);
+    act(&mut kit, "model", UiAction::SetChoice(1));
+    days(&mut kit, "3");
+    let model = said(&kit, "model");
+    // Nothing is recorded: the download fails, and what was asked is kept.
+    kit.ui(PANEL, "download", UiAction::Press).unwrap();
+    drop(kit);
+    let kit = plugin().data_dir(&dir).start().unwrap();
+    assert_eq!(said(&kit, "model"), model);
+    assert_eq!(said(&kit, "days"), "3");
+    let b = box_of(&kit);
+    assert_eq!((b.south_deg, b.north_deg), (SPAIN.0, SPAIN.1));
+    assert!(!has(&kit, "resume"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

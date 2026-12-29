@@ -391,6 +391,66 @@ fn save_view() {
     }
 }
 
+/// What was last asked for.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Last {
+    model: String,
+    days: u32,
+    wind_only: bool,
+    area: datasets::Area,
+}
+
+const LAST_FILE: &str = "last.json";
+
+fn save_last(a: &download::DownloadArgs) {
+    let Some(r) = a.area else { return };
+    let last = Last {
+        model: a.model.clone(),
+        days: a.days,
+        wind_only: download::params_text(&a.params) == "wind",
+        area: datasets::Area {
+            south: r.south,
+            west: r.west,
+            north: r.north,
+            east: r.east,
+        },
+    };
+    let Ok(text) = serde_json::to_vec(&last) else {
+        return;
+    };
+    if let Err(e) = store::write_new(&HostStore, LAST_FILE, &text) {
+        warn(format!("Cannot keep what was asked: {e}"));
+    }
+}
+
+/// The panel as it was: the last request, and a download to resume. Parts
+/// without a request (0.1) cannot be resumed and are dropped.
+fn restore_panel() {
+    let last: Option<Last> = store::read_all(&HostStore, LAST_FILE)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let partial = match datasets::list_datasets(&HostStore) {
+        Ok(l) => l.partial,
+        Err(e) => return warn(format!("Cannot list the saved forecasts: {e}")),
+    };
+    for p in partial.iter().filter(|p| p.request.is_none()) {
+        datasets::discard(&HostStore, &p.dataset, false);
+    }
+    let asked = partial
+        .into_iter()
+        .filter_map(|p| p.request)
+        .max_by_key(|a| a.asked_ms);
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(l) = last {
+            st.panel.recall(&l.model, l.days, l.wind_only, l.area);
+        }
+        if let Some(a) = asked {
+            st.panel.restore(&a);
+        }
+    });
+}
+
 /// Changes the view if it has to, and keeps it.
 fn update_view(change: impl FnOnce(&mut View, &[Field])) {
     let changed = STATE.with(|s| {
@@ -666,6 +726,7 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
             Err(why) => return Ok(download::simple_failure(why).to_value()),
         }
     }
+    save_last(&a);
     let settings = Settings::parse(&settings::get());
     let mut backlog = STATE.with(|s| std::mem::take(&mut s.borrow_mut().publisher));
     let on_chart: BTreeSet<String> = backlog.shown_datasets();
@@ -727,6 +788,7 @@ impl Guest for Weather {
         // Best effort: a refusal is only logged.
         refresh_saved();
         refresh_route();
+        restore_panel();
         STATE.with(|s| s.borrow_mut().view = load_view());
         // Only changes something when the shown model is gone, or nothing
         // was ever chosen.

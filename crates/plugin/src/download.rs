@@ -38,6 +38,7 @@ use sources::{
     RunInfo, Server, check_reply, estimate_bytes, latest_run, nomads_cycle, plan,
 };
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -90,7 +91,9 @@ pub fn net_error(e: HostError, to_file: bool) -> NetError {
         other => {
             let text = format!("{other:?}");
             let low = text.to_lowercase();
-            if low.contains("internet") {
+            if low.contains("no internet") {
+                NetError::Failed(text)
+            } else if low.contains("internet") {
                 NetError::NotAllowed
             } else if low.contains("no room") || low.contains("disk is nearly full") {
                 NetError::NoRoom
@@ -554,6 +557,8 @@ struct Task<'a> {
     /// Fetches that make one forecast step (waves and the two halves of an
     /// area over 180° are more than one).
     per_step: usize,
+    /// Something has answered in this download.
+    heard: Cell<bool>,
 }
 
 impl Task<'_> {
@@ -583,13 +588,26 @@ impl Task<'_> {
         label(self.model.server)
     }
 
+    /// The name in a failure the person reads: the server's, or the model's
+    /// short one.
+    fn name(&self) -> &str {
+        match self.model.server {
+            Server::Nomads => label(Server::Nomads),
+            Server::Bosun => &self.model.short,
+        }
+    }
+
+    fn damaged(&self) -> String {
+        format!("{DAMAGED_START}{} {DAMAGED_END}", self.name())
+    }
+
     /// No answer after all the tries. What the engine said only tells whether
-    /// the server could be reached at all.
+    /// there was any internet to ask over.
     fn no_answer(&self, said: &str) -> Stop {
-        if said.contains("could not connect") {
+        if said.contains("no internet") {
             Stop::NoNet(NO_INTERNET.to_string())
         } else {
-            Stop::Failed(format!("{} {NOT_ANSWERING}", self.model.short))
+            Stop::Failed(format!("{} {NOT_ANSWERING}", self.name()))
         }
     }
 }
@@ -619,6 +637,24 @@ const STORAGE_FULL: &str = "Storage full";
 pub const NO_INTERNET: &str = "No internet";
 /// Ends the reason when a server was reached and gave nothing.
 pub const NOT_ANSWERING: &str = "is not answering";
+/// Ends the reason when a server turned us away for now.
+pub const BUSY_SERVER: &str = "is busy. Try again in a few minutes";
+/// Ends the reason when a server has broken down.
+pub const FAULT: &str = "has a fault. Try again later";
+const DAMAGED_START: &str = "The file from ";
+const DAMAGED_END: &str = "is damaged";
+
+/// True for a failure that leaves the person with the forecast they had, so
+/// the panel says which one that is.
+pub fn is_plain_failure(why: &str) -> bool {
+    why == NO_INTERNET
+        || why == datasets::FILE_DAMAGED
+        || why == datasets::NO_WEATHER
+        || why.ends_with(NOT_ANSWERING)
+        || why.ends_with(BUSY_SERVER)
+        || why.ends_with(FAULT)
+        || (why.starts_with(DAMAGED_START) && why.ends_with(DAMAGED_END))
+}
 const NET_OFF: &str = "Internet off for plugins";
 /// Why a download over the size the plugin can keep is refused.
 pub const TOO_BIG: &str = "Too big: zoom in";
@@ -656,6 +692,7 @@ fn run<S: Store, F: FieldSink>(
         model,
         req,
         per_step,
+        heard: Cell::new(false),
     };
 
     // 1. Is the request one the server can answer? Nothing is asked yet.
@@ -708,6 +745,16 @@ fn run<S: Store, F: FieldSink>(
     task.failed("Nothing to download")
 }
 
+/// The words for a reply that is not usable.
+fn plain_reply(task: &Task, e: &ReplyError) -> String {
+    match e {
+        ReplyError::Refused(_) => format!("{} {BUSY_SERVER}", task.name()),
+        ReplyError::Http(500..=599) => format!("{} {FAULT}", task.name()),
+        ReplyError::NotGrib { .. } => task.damaged(),
+        other => reply_text(task.who(), other),
+    }
+}
+
 /// What a reply that is not usable is called.
 fn reply_text(who: &str, e: &ReplyError) -> String {
     match e {
@@ -729,12 +776,22 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
 /// first, unless the job was stopped.
 fn with_retries<S: Store, F: FieldSink, T>(
     d: &mut Deps<S, F>,
-    server: Server,
+    task: &Task,
     mut ask: impl FnMut(&mut dyn Net) -> Result<T, NetError>,
 ) -> Result<T, NetError> {
+    let server = task.model.server;
     let mut answer = ask(d.net);
+    let mut time_outs = 0;
     for wait in RETRY_WAITS_MS {
-        if !matches!(answer, Err(NetError::Failed(_))) || d.job.is_cancelled() {
+        let Err(NetError::Failed(said)) = &answer else {
+            break;
+        };
+        // A time-out is half a minute gone. With nothing heard yet, or no
+        // internet at all, say so now; part-way, one more try.
+        let timed_out = said.contains("timed out");
+        time_outs += u32::from(timed_out);
+        let hopeless = !task.heard.get() && (timed_out || said.contains("no internet"));
+        if hopeless || time_outs > 1 || d.job.is_cancelled() {
             break;
         }
         d.pacer.rest(wait);
@@ -745,6 +802,9 @@ fn with_retries<S: Store, F: FieldSink, T>(
             d.pacer.pace();
         }
         answer = ask(d.net);
+    }
+    if answer.is_ok() {
+        task.heard.set(true);
     }
     answer
 }
@@ -767,9 +827,8 @@ fn bosun_run<S: Store, F: FieldSink>(
 ) -> Result<RunInfo, Box<DownloadResult>> {
     d.job.progress(None, "Checking grib.bosun.io");
     let who = task.who();
-    let (status, body) = match with_retries(d, Server::Bosun, |net| {
-        net.get("https://grib.bosun.io/models")
-    }) {
+    let (status, body) = match with_retries(d, task, |net| net.get("https://grib.bosun.io/models"))
+    {
         Ok(v) => v,
         Err(NetError::NoRoom) => return Err(Box::new(task.failed(STORAGE_FULL))),
         Err(NetError::NotAllowed) => return Err(Box::new(task.failed(NET_OFF))),
@@ -789,19 +848,33 @@ fn bosun_run<S: Store, F: FieldSink>(
     match status {
         200 => {}
         403 | 429 => {
-            return Err(Box::new(task.server_failed(reply_text(
-                who,
+            return Err(Box::new(task.server_failed(plain_reply(
+                task,
                 &ReplyError::Refused(Server::Bosun),
             ))));
         }
         other => {
             return Err(Box::new(
-                task.server_failed(reply_text(who, &ReplyError::Http(other))),
+                task.server_failed(plain_reply(task, &ReplyError::Http(other))),
             ));
         }
     }
     latest_run(&String::from_utf8_lossy(&body), &task.model.id)
         .map_err(|e| Box::new(task.server_failed(reply_text(who, &e))))
+}
+
+fn saved_request(req: &Request) -> SavedRequest {
+    SavedRequest {
+        area: datasets::Area {
+            south: req.area.south,
+            west: req.area.west,
+            north: req.area.north,
+            east: req.area.east,
+        },
+        days: req.hours / 24,
+        step_h: req.step_h,
+        params: params_text(&req.params),
+    }
 }
 
 /// The newest run saved for this model and request.
@@ -885,6 +958,24 @@ fn attempt<S: Store, F: FieldSink>(
         "files"
     };
 
+    // On disk before the first fetch: the app may be killed in any of them.
+    let asked = datasets::Asked {
+        model: task.model.id.clone(),
+        run: run_text(run),
+        asked_ms: ctx.wall_ms,
+        request: saved_request(&task.req),
+    };
+    if let Ok(text) = serde_json::to_vec(&asked) {
+        // Without it there is only no Resume after a kill.
+        let _ = store::write_new(d.store, &datasets::request_path(&id), &text);
+    }
+    // Forgets the request again when a try leaves nothing to resume.
+    let forget_if_empty = |store: &S, have: &BTreeSet<usize>| {
+        if have.is_empty() {
+            let _ = store.remove(&datasets::request_path(&id));
+        }
+    };
+
     // A new cycle is asked for its LAST fetch first: NOAA posts the first
     // step hours before the last, so the last one says the whole cycle is
     // there. It is part of the dataset anyway.
@@ -900,11 +991,13 @@ fn attempt<S: Store, F: FieldSink>(
             continue;
         }
         if d.job.is_cancelled() {
+            forget_if_empty(d.store, &have);
             return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
         }
         if task.model.server == Server::Nomads {
             d.pacer.pace();
             if d.job.is_cancelled() {
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
             }
         }
@@ -926,24 +1019,29 @@ fn attempt<S: Store, F: FieldSink>(
                     .progress(Some(have.len() as f32 / fetches.len() as f32), &text);
             }
             Err(Stop::Cancelled) => {
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::NotThere(why)) => {
                 let mut r = task.server_failed(why);
                 r.run = base.run.clone();
+                forget_if_empty(d.store, &have);
                 return Attempt::NotThere(r);
             }
             Err(Stop::NoRoom) => {
                 let mut r = task.failed(STORAGE_FULL);
                 r.offer = offer_for_room(d.store, ctx);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::Failed(why)) => {
                 let r = task.server_failed(why);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::Local(why) | Stop::NoNet(why)) => {
                 let r = task.failed(why);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
         }
@@ -987,7 +1085,7 @@ fn fetch_part<S: Store, F: FieldSink>(
 ) -> Result<(), Stop> {
     let tmp = format!("dl-{id}-{n}");
     let who = task.who();
-    let status = match with_retries(d, task.model.server, |net| net.get_to_file(&f.url, &tmp)) {
+    let status = match with_retries(d, task, |net| net.get_to_file(&f.url, &tmp)) {
         Ok(s) => s,
         Err(NetError::NoRoom) => return Err(Stop::NoRoom),
         Err(NetError::NotAllowed) => {
@@ -1042,7 +1140,7 @@ fn fetch_part<S: Store, F: FieldSink>(
                 _ => reply_text(who, &e),
             }
         }
-        other => reply_text(who, other),
+        other => plain_reply(task, other),
     };
     if probing && matches!(e, ReplyError::Http(404) | ReplyError::NotGrib { .. }) {
         return Err(Stop::NotThere(text));
@@ -1090,6 +1188,7 @@ fn finish<S: Store, F: FieldSink>(
         for n in 1..=fetches.len() {
             let _ = store.remove(&part_path(id, n));
         }
+        let _ = store.remove(&datasets::request_path(id));
         return fail(TOO_BIG, false);
     }
     let joined = format!("{}/concat.tmp", datasets::dir(id));
@@ -1148,7 +1247,8 @@ fn finish<S: Store, F: FieldSink>(
             let _ = store.remove(&part_path(id, n));
         }
         let _ = store.remove(&datasets::file_path(id));
-        let mut r = fail("No usable fields", false);
+        let _ = store.remove(&datasets::request_path(id));
+        let mut r = fail(&task.damaged(), false);
         r.bad = bad;
         r.not_shown = not_shown;
         return r;
@@ -1163,17 +1263,7 @@ fn finish<S: Store, F: FieldSink>(
         skipped: bad.clone(),
         not_shown: not_shown.clone(),
         hash: String::new(),
-        request: Some(SavedRequest {
-            area: datasets::Area {
-                south: task.req.area.south,
-                west: task.req.area.west,
-                north: task.req.area.north,
-                east: task.req.area.east,
-            },
-            days: task.req.hours / 24,
-            step_h: task.req.step_h,
-            params: params_text(&task.req.params),
-        }),
+        request: Some(saved_request(&task.req)),
     };
     let index: DatasetIndex = match writer.finish(meta, total) {
         Ok(i) => i,
@@ -1182,7 +1272,8 @@ fn finish<S: Store, F: FieldSink>(
             return room(e);
         }
     };
-    // Saved: the parts have done their work.
+    // Saved: the parts and the request have done their work.
+    let _ = store.remove(&datasets::request_path(id));
     for n in 1..=fetches.len() {
         let _ = store.remove(&part_path(id, n));
     }
@@ -1946,7 +2037,10 @@ mod tests {
                 .on("https://grib.bosun.io/models", Reply::Ok(503, Vec::new()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{id}");
-            assert_eq!(reason(&r), "grib.bosun.io: HTTP 503");
+            assert!(
+                reason(&r).ends_with("has a fault. Try again later"),
+                "{r:?}"
+            );
             assert!(!r.offer_gfs, "{id}");
         }
         // A wind model on a community server does.
@@ -2057,11 +2151,11 @@ mod tests {
         for (said, want) in [
             (
                 r#"Unavailable("the request timed out")"#,
-                "GFS is not answering",
+                "NOAA is not answering",
             ),
-            (r#"Failed("could not connect")"#, "No internet"),
-            (r#"Failed("the reply broke off")"#, "GFS is not answering"),
-            ("Internal", "GFS is not answering"),
+            (r#"Failed("could not connect")"#, "NOAA is not answering"),
+            (r#"Failed("the reply broke off")"#, "NOAA is not answering"),
+            ("Internal", "NOAA is not answering"),
         ] {
             let rig = Rig::new();
             let a = args("gfs");
@@ -2071,7 +2165,9 @@ mod tests {
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed);
             assert_eq!(reason(&r), want);
-            assert_eq!(rig.requests().len(), 3);
+            // Nothing was heard before it: a time-out is not waited twice.
+            let tries = if said.contains("timed out") { 1 } else { 3 };
+            assert_eq!(rig.requests().len(), tries, "{said}");
         }
     }
 
@@ -2095,7 +2191,7 @@ mod tests {
             let mut net =
                 FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Ok(status, Vec::new()));
             let r = rig.run(&mut net, &a, 10.0);
-            assert_eq!(reason(&r), "NOAA: too many requests. Try later.");
+            assert_eq!(reason(&r), "NOAA is busy. Try again in a few minutes");
             assert_eq!(rig.requests().len(), 1);
         }
     }
@@ -2264,10 +2360,13 @@ mod tests {
                 "grib.bosun.io: model out of date",
             ),
             (Reply::Down("timeout".into()), "ECMWF is not answering"),
-            (Reply::Ok(503, b"busy".to_vec()), "grib.bosun.io: HTTP 503"),
+            (
+                Reply::Ok(503, b"busy".to_vec()),
+                "ECMWF has a fault. Try again later",
+            ),
             (
                 Reply::Ok(429, Vec::new()),
-                "grib.bosun.io: too many requests. Try later.",
+                "ECMWF is busy. Try again in a few minutes",
             ),
         ] {
             let rig = Rig::new();
@@ -2308,7 +2407,7 @@ mod tests {
         net.routes.get_mut(&fs[1].url).unwrap().pop_front();
         let r = rig.run(&mut net, &a, 10.0);
         assert_eq!(r.status, Status::Failed, "{r:?}");
-        assert_eq!(reason(&r), "NOAA: not a GRIB file (Bad request)");
+        assert_eq!(reason(&r), "The file from NOAA is damaged");
         assert!(!r.offer_gfs);
         // It stops there: the last step, step 1, then the page; the page is
         // not kept, the two good steps are.
@@ -2347,12 +2446,11 @@ mod tests {
             }
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{model} {status}");
-            let who = if model == "gfs" {
-                "NOAA"
-            } else {
-                "grib.bosun.io"
-            };
-            assert_eq!(reason(&r), format!("{who}: too many requests. Try later."));
+            let who = if model == "gfs" { "NOAA" } else { "ECMWF" };
+            assert_eq!(
+                reason(&r),
+                format!("{who} is busy. Try again in a few minutes")
+            );
             assert_eq!(r.offer_gfs, model != "gfs");
             assert_eq!(
                 r.source.as_deref(),
@@ -2695,7 +2793,12 @@ mod tests {
     #[test]
     fn no_internet_and_a_silent_server_are_told_apart() {
         for (said, want, gfs) in [
-            (r#"Failed("could not connect")"#, "No internet", false),
+            ("no internet", "No internet", false),
+            (
+                r#"Failed("could not connect")"#,
+                "ECMWF is not answering",
+                true,
+            ),
             (
                 r#"Unavailable("the request timed out")"#,
                 "ECMWF is not answering",
@@ -2715,5 +2818,156 @@ mod tests {
             assert_eq!(r.status, Status::Failed);
             assert_eq!((reason(&r), r.offer_gfs), (want, gfs), "{said}");
         }
+    }
+
+    fn silent() -> Reply {
+        Reply::Down(r#"Unavailable("the request timed out")"#.into())
+    }
+
+    #[test]
+    fn each_failure_has_plain_words() {
+        let page = b"<html><head><title>Error</title></head></html>".to_vec();
+        for (reply, noaa, ecmwf) in [
+            (
+                Reply::Down("no internet".into()),
+                "No internet",
+                "No internet",
+            ),
+            (silent(), "NOAA is not answering", "ECMWF is not answering"),
+            (
+                Reply::Down("could not connect".into()),
+                "NOAA is not answering",
+                "ECMWF is not answering",
+            ),
+            (
+                Reply::Ok(429, Vec::new()),
+                "NOAA is busy. Try again in a few minutes",
+                "ECMWF is busy. Try again in a few minutes",
+            ),
+            (
+                Reply::Ok(403, Vec::new()),
+                "NOAA is busy. Try again in a few minutes",
+                "ECMWF is busy. Try again in a few minutes",
+            ),
+            (
+                Reply::Ok(500, Vec::new()),
+                "NOAA has a fault. Try again later",
+                "ECMWF has a fault. Try again later",
+            ),
+            (
+                Reply::Ok(503, Vec::new()),
+                "NOAA has a fault. Try again later",
+                "ECMWF has a fault. Try again later",
+            ),
+            (
+                Reply::Ok(200, page.clone()),
+                "The file from NOAA is damaged",
+                "The file from ECMWF is damaged",
+            ),
+        ] {
+            let rig = Rig::new();
+            let a = args("gfs");
+            let url = fetches(&a, RUN)[1].url.clone();
+            let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+            net.routes.insert(url, VecDeque::from([reply.clone()]));
+            assert_eq!(reason(&rig.run(&mut net, &a, 10.0)), noaa);
+
+            let rig = Rig::new();
+            let a = bosun_args();
+            let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+            net.routes.insert(bosun_url(&a), VecDeque::from([reply]));
+            assert_eq!(reason(&rig.run(&mut net, &a, 10.0)), ecmwf);
+        }
+    }
+
+    #[test]
+    fn a_silent_server_gives_up_after_one_time_out() {
+        for model in ["gfs", "ecmwf0p25"] {
+            let rig = Rig::new();
+            let a = if model == "gfs" {
+                args("gfs")
+            } else {
+                bosun_args()
+            };
+            let url = if model == "gfs" {
+                fetches(&a, RUN).pop().unwrap().url
+            } else {
+                "https://grib.bosun.io/models".to_string()
+            };
+            let mut net = FakeNet::new(&rig.store, rig.log.clone()).on(&url, silent());
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(r.status, Status::Failed);
+            assert_eq!(rig.requests().len(), 1, "{model}");
+            assert!(rig.log.borrow().iter().all(|l| !l.starts_with("REST")));
+            assert!(
+                rig.names().is_empty(),
+                "nothing to resume: {:?}",
+                rig.names()
+            );
+        }
+    }
+
+    #[test]
+    fn silence_part_way_is_tried_once_more() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let url = fetches(&a, RUN)[2].url.clone();
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        net.routes.insert(url.clone(), VecDeque::from([silent()]));
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(reason(&r), "NOAA is not answering");
+        let want = format!("FILE {url}");
+        assert_eq!(rig.requests().iter().filter(|l| **l == want).count(), 2);
+    }
+
+    #[test]
+    fn a_server_fault_keeps_the_parts_for_resume() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let url = fetches(&a, RUN)[2].url.clone();
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        net.routes
+            .insert(url, VecDeque::from([Reply::Ok(500, Vec::new())]));
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!((r.steps_kept, r.of), (Some(3), Some(5)));
+        let l = datasets::list_datasets(&rig.store).unwrap();
+        let asked = l.partial[0].request.as_ref().expect("the request");
+        assert_eq!((asked.model.as_str(), asked.run.as_str()), ("gfs", RUN));
+        assert_eq!(asked.request.days, 1);
+        assert_eq!(asked.request.area.north, 50.0);
+        assert_eq!(asked.request.params, "pressure");
+    }
+
+    /// Says whether the request was on disk when the first fetch was made.
+    struct Looking<'a>(FakeNet<'a>, Option<bool>);
+
+    impl Looking<'_> {
+        fn look(&mut self) {
+            if self.1.is_none() {
+                let l = datasets::list_datasets(self.0.store).unwrap();
+                self.1 = Some(l.partial.iter().any(|p| p.request.is_some()));
+            }
+        }
+    }
+
+    impl Net for Looking<'_> {
+        fn get_to_file(&mut self, url: &str, to_file: &str) -> Result<u16, NetError> {
+            self.look();
+            self.0.get_to_file(url, to_file)
+        }
+        fn get(&mut self, url: &str) -> Result<(u16, Vec<u8>), NetError> {
+            self.0.get(url)
+        }
+    }
+
+    #[test]
+    fn the_request_is_on_disk_before_the_first_fetch_and_gone_after() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let mut net = Looking(nomads_net(&rig.store, rig.log.clone(), &a, RUN), None);
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        assert_eq!(net.1, Some(true));
+        assert!(rig.names().iter().all(|n| !n.ends_with("/request.json")));
     }
 }

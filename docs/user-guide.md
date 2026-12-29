@@ -42,8 +42,14 @@ Open **Menu → Weather**.
   happens when you get a forecast that covers an older one of the same
   model. **Delete** asks first.
 
-"No internet" means the server could not be reached; "ECMWF is not
-answering" means it was reached and gave nothing.
+When something goes wrong the panel says so in a few words: "No
+internet", "NOAA is not answering", "NOAA is busy. Try again in a few
+minutes", "NOAA has a fault. Try again later" or "The file from NOAA is
+damaged". If a forecast is showing, it also says how old that one is.
+
+If the app is closed or stopped during a download, the panel comes back
+with the same area and model and a **Resume** button. Resume fetches only
+what is missing.
 
 Close the panel while a download runs and a small chip on the chart keeps
 the progress, with **Cancel**. When it ends it says the result ("GFS
