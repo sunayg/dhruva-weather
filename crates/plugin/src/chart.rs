@@ -308,7 +308,7 @@ pub fn weather_panel(
                 wind = ids_of(fields, &d.source, Quantity::Current);
             }
             let detail = if ended {
-                vec![text("ended"), Cell::Time(until)]
+                vec![text("Ended"), Cell::Time(until)]
             } else {
                 let mut detail = vec![age_cell(d.run_ms), text("ends"), Cell::Time(until)];
                 let areas = areas_of(saved, &d.source);
@@ -377,7 +377,11 @@ pub fn weather_panel(
                 "delete-row",
                 UiKind::Row,
                 vec![
-                    button_node("delete-yes", panel::text::DELETE, ButtonStyle::Danger),
+                    when_free(button_node(
+                        "delete-yes",
+                        panel::text::DELETE,
+                        ButtonStyle::Danger,
+                    )),
                     button_node("delete-no", panel::text::KEEP, ButtonStyle::Normal),
                 ],
             ));
@@ -697,7 +701,7 @@ mod tests {
         let r = rows(&t, "models");
         let gfs = &r.rows[1];
         assert!(matches!(&gfs.detail[..], [Cell::Text(w), Cell::Time(e)]
-                if w == "ended" && *e == 78 * H));
+                if w == "Ended" && *e == 78 * H));
         assert!(matches!(gfs.level, Level::Warning));
         assert!(gfs.value.is_none());
         assert!(matches!(r.rows[0].level, Level::Info));
@@ -872,6 +876,10 @@ mod tests {
         for id in ["update", "delete"] {
             assert!(find(&n, id).unwrap().off.is_some(), "{id}");
         }
+        // Also the yes to a question that was asked before the job started.
+        let n = main_panel(&gfs_view(), &s, NOW, true, true);
+        assert!(find(&n, "delete-yes").unwrap().off.is_some());
+        assert!(find(&n, "delete-no").unwrap().off.is_none());
     }
 
     #[test]

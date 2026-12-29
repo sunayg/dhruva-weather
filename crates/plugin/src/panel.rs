@@ -588,7 +588,9 @@ impl PanelState {
             }
             (ids::MODEL, UiAction::PickRow(_)) => self.picking = true,
             (ids::PICK_WIND | ids::PICK_CUR, UiAction::PickRow(id)) => {
-                self.choose_model(id, cat);
+                if *id != self.model(cat).id {
+                    self.choose_model(id, cat);
+                }
                 self.close_models();
             }
             (ids::MORE, _) if press => self.all_models = true,
@@ -662,6 +664,7 @@ impl PanelState {
             }
             (ids::USE_GFS, _) => {
                 self.choose_model(GFS_MODEL, cat);
+                self.close_models();
             }
             (ids::OFFER_DELETE, _) => {
                 if let Some(o) = &self.saved.offer {

@@ -22,15 +22,7 @@ const ALL: &[Permission] = &[
 ];
 
 fn warnings(kit: &Kit) -> Vec<String> {
-    // Three hints are newer than this test kit's list; the app takes them.
     kit.warnings()
-        .into_iter()
-        .filter(|w| !["pin", "look", "opens"].iter().any(|h| new_hint(w, h)))
-        .collect()
-}
-
-fn new_hint(warning: &str, hint: &str) -> bool {
-    warning.contains(&format!("hint \"{hint}\"")) && warning.ends_with("is not known")
 }
 
 fn wasm_path() -> PathBuf {

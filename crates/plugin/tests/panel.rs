@@ -23,15 +23,7 @@ const MODELS: &str =
 const MODELS_URL: &str = "https://grib.bosun.io/models";
 
 fn warnings(kit: &Kit) -> Vec<String> {
-    // Three hints are newer than this test kit's list; the app takes them.
     kit.warnings()
-        .into_iter()
-        .filter(|w| !["pin", "look", "opens"].iter().any(|h| new_hint(w, h)))
-        .collect()
-}
-
-fn new_hint(warning: &str, hint: &str) -> bool {
-    warning.contains(&format!("hint \"{hint}\"")) && warning.ends_with("is not known")
 }
 
 fn wasm_path() -> PathBuf {
@@ -415,7 +407,7 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
     // The file's run is long past on any day this runs: it says so, and
     // never "now" for a file opened just now.
     assert!(
-        matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "ended"),
+        matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Ended"),
         "{:?}",
         rows[0].detail
     );
@@ -835,7 +827,7 @@ fn an_ended_forecast_stays_in_the_list_and_says_so() {
     let UiKind::Rows { rows, .. } = node(&kit, "models").kind.clone() else {
         panic!("no list");
     };
-    assert!(matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "ended"));
+    assert!(matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Ended"));
     assert!(rows[0].value.is_none());
     // An opened file has nothing to update from.
     assert!(!has(&kit, "update"));

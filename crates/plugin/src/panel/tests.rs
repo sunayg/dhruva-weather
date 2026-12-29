@@ -719,6 +719,45 @@ fn use_gfs_chooses_gfs_and_clears_the_failure() {
     assert_eq!(line_title(&t), "GFS");
 }
 
+/// Looking at the list and picking the same one changes nothing: the job's
+/// words and Resume stay.
+#[test]
+fn picking_the_model_already_picked_keeps_resume() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    st.started(4, "download", args);
+    st.job_ended(
+        4,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"stopped","steps_kept":12,"of":41,"run":"2026122106"}),
+        )),
+        download::catalogue(),
+    );
+    assert!(has(&tree(&st), ids::RESUME));
+    open_models(&mut st);
+    st.handle(ids::PICK_WIND, UiAction::PickRow("gfs".into()), &inp());
+    let t = tree(&st);
+    assert!(has(&t, ids::DOWNLOAD) && has(&t, ids::RESUME));
+}
+
+#[test]
+fn use_gfs_closes_an_open_model_list() {
+    let mut st = PanelState::default();
+    pick_model(&mut st, "ecmwf0p25");
+    ended(
+        &mut st,
+        "download",
+        serde_json::json!({"status":"failed","reason":"grib.bosun.io: model out of date",
+            "offer_gfs":true,"source":"grib.bosun.io","name":"ECMWF IFS 0.25°"}),
+    );
+    st.picking = true;
+    st.handle(ids::USE_GFS, UiAction::Press, &inp());
+    let t = tree(&st);
+    assert!(!has(&t, ids::PICK_WIND) && has(&t, ids::DOWNLOAD));
+}
+
 #[test]
 fn resume_asks_for_the_rest_of_that_run() {
     let mut st = PanelState::default();
