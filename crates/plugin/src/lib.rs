@@ -14,6 +14,7 @@ pub mod panel;
 pub mod publish;
 pub mod settings;
 pub mod store;
+pub mod view;
 
 #[cfg(test)]
 mod testing;
