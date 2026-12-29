@@ -838,6 +838,9 @@ fn bosun_run<S: Store, F: FieldSink>(
             ));
         }
         Err(NetError::Failed(said)) => {
+            if d.job.is_cancelled() {
+                return Err(Box::new(stopped(task, &task.base(Status::Failed), 0, 1)));
+            }
             return Err(Box::new(match task.no_answer(&said) {
                 Stop::NoNet(why) => task.failed(why),
                 Stop::Failed(why) => task.server_failed(why),
@@ -874,6 +877,23 @@ fn saved_request(req: &Request) -> SavedRequest {
         days: req.hours / 24,
         step_h: req.step_h,
         params: params_text(&req.params),
+    }
+}
+
+/// How long a server may say nothing before the job says it is waiting.
+const QUIET_MS: u64 = 10_000;
+
+/// What the job says while a server has been quiet for `quiet_ms`.
+pub fn waiting(who: &str, quiet_ms: u64) -> Option<String> {
+    (quiet_ms >= QUIET_MS).then(|| format!("Waiting for {who}"))
+}
+
+/// The name a person knows a model's server by: the server's, or the model's
+/// short one.
+pub fn server_name(model: &str) -> String {
+    match catalogue().get(model) {
+        Some(m) if m.server == Server::Bosun => m.short.clone(),
+        _ => label(Server::Nomads).to_string(),
     }
 }
 
@@ -2969,5 +2989,17 @@ mod tests {
         assert_eq!(r.status, Status::Done, "{r:?}");
         assert_eq!(net.1, Some(true));
         assert!(rig.names().iter().all(|n| !n.ends_with("/request.json")));
+    }
+
+    #[test]
+    fn a_quiet_server_is_waited_for_in_words() {
+        assert_eq!(waiting("NOAA", 9_999), None);
+        assert_eq!(waiting("NOAA", 10_000).as_deref(), Some("Waiting for NOAA"));
+    }
+
+    #[test]
+    fn the_name_waited_for_is_the_one_in_the_failures() {
+        assert_eq!(server_name("gfs"), "NOAA");
+        assert_eq!(server_name("ecmwf0p25"), "ECMWF");
     }
 }

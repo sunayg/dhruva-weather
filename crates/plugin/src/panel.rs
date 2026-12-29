@@ -440,6 +440,11 @@ impl PanelState {
         self.use_route && self.route.is_some()
     }
 
+    /// How far the running job said it is.
+    pub fn fraction(&self) -> Option<f32> {
+        self.running.as_ref().and_then(|r| r.fraction)
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.is_some()
     }

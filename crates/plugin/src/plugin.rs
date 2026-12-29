@@ -171,6 +171,8 @@ struct State {
     /// The saved forecasts, as last read.
     saved: Vec<DatasetIndex>,
     /// The Which panel is asking about a delete.
+    /// A job is in this call: presses come to it while it waits.
+    in_job: bool,
     delete_asking: bool,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
     last_bar_ms: Option<u64>,
@@ -236,7 +238,10 @@ fn drain() -> bool {
 /// A call that is not a job: a job still shown as running never ended (it
 /// was cancelled before it ran). True if the panel changed.
 fn lose_job() -> bool {
-    STATE.with(|s| s.borrow_mut().panel.lose_job())
+    STATE.with(|s| {
+        let st = &mut *s.borrow_mut();
+        !st.in_job && st.panel.lose_job()
+    })
 }
 
 /// Drains the backlog; the panel follows if the chart changed.
@@ -299,11 +304,15 @@ fn open_file(job: u64) -> Result<Value, String> {
 }
 
 /// The network, through the host.
-struct HostNet;
+struct HostNet {
+    job: u64,
+    /// The server's name, for "Waiting for ...".
+    who: String,
+}
 
 impl HostNet {
-    fn fetch(url: &str, to_file: Option<&str>) -> Result<FetchResponse, download::NetError> {
-        net::fetch(&FetchRequest {
+    fn fetch(&self, url: &str, to_file: Option<&str>) -> Result<FetchResponse, download::NetError> {
+        self.answering_presses(&FetchRequest {
             method: HttpMethod::Get,
             url: url.to_string(),
             headers: Vec::new(),
@@ -312,14 +321,37 @@ impl HostNet {
         })
         .map_err(|e| download::net_error(e, to_file.is_some()))
     }
+
+    /// Like `jobs::fetch`: presses that come while the server is slow are
+    /// handled, and a long silence is said.
+    fn answering_presses(&self, req: &FetchRequest) -> Result<FetchResponse, HostError> {
+        let mine = net::start_fetch(req)?;
+        let asked = Mono.now_ms();
+        let mut said = false;
+        loop {
+            match jobs::wait(self.job, 1000)? {
+                Wake::Nothing => {}
+                Wake::Cancelled => return Err(HostError::Failed("cancelled".into())),
+                Wake::Press(p) => ui_press(p.panel, p.node, p.action),
+                Wake::Fetched((n, result)) if n == mine => return result,
+                Wake::Fetched(_) => {}
+            }
+            let quiet = Mono.now_ms().saturating_sub(asked);
+            if let Some(t) = download::waiting(&self.who, quiet).filter(|_| !said) {
+                said = true;
+                let at = STATE.with(|s| s.borrow().panel.fraction());
+                report_progress(self.job, at, &t);
+            }
+        }
+    }
 }
 
 impl download::Net for HostNet {
     fn get_to_file(&mut self, url: &str, to_file: &str) -> Result<u16, download::NetError> {
-        HostNet::fetch(url, Some(to_file)).map(|r| r.status)
+        self.fetch(url, Some(to_file)).map(|r| r.status)
     }
     fn get(&mut self, url: &str) -> Result<(u16, Vec<u8>), download::NetError> {
-        HostNet::fetch(url, None).map(|r| (r.status, r.body))
+        self.fetch(url, None).map(|r| (r.status, r.body))
     }
 }
 
@@ -621,6 +653,18 @@ fn source_of(dataset: &str) -> Option<String> {
         .map(|i| i.source)
 }
 
+/// A press or a pick in one of our panels, from `on-ui` or from a job that
+/// is waiting.
+fn ui_press(panel: String, node: String, action: UiAction) {
+    drain();
+    match panel.as_str() {
+        PANEL | chart::GET if node == panel::ids::GET_ANOTHER => open_panel(chart::GET),
+        PANEL | chart::GET => panel_press(&panel, &node, action),
+        chart::WHAT | chart::WHICH => chart_press(&panel, &node, action),
+        _ => {}
+    }
+}
+
 /// A press or a pick in the What or Which panel.
 fn chart_press(panel: &str, node: &str, action: UiAction) {
     lose_job();
@@ -744,7 +788,10 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
             store: &HostStore,
             sink: &mut HostSink,
             clock: &Mono,
-            net: &mut HostNet,
+            net: &mut HostNet {
+                job,
+                who: download::server_name(&a.model),
+            },
             pacer: &mut pacer,
             job: &HostJob(job),
             backlog: &mut backlog,
@@ -802,13 +849,7 @@ impl Guest for Weather {
     }
 
     fn on_ui(panel: String, node: String, action: UiAction) {
-        drain();
-        match panel.as_str() {
-            PANEL | chart::GET if node == panel::ids::GET_ANOTHER => open_panel(chart::GET),
-            PANEL | chart::GET => panel_press(&panel, &node, action),
-            chart::WHAT | chart::WHICH => chart_press(&panel, &node, action),
-            _ => {}
-        }
+        ui_press(panel, node, action);
     }
 
     fn run_command(name: String, _args: Vec<Arg>) -> Result<Value, String> {
@@ -816,6 +857,7 @@ impl Guest for Weather {
     }
 
     fn run_job(job: u64, name: String, args: Vec<Arg>) -> Result<Value, String> {
+        STATE.with(|s| s.borrow_mut().in_job = true);
         let result = match name.as_str() {
             offers::JOB_OPEN_FILE => open_file(job),
             offers::JOB_DELETE_DATASET => delete_dataset(&args),
@@ -825,6 +867,7 @@ impl Guest for Weather {
         // The structured answer goes into the panel's state; what goes back
         // to the engine is one short line, which the app shows on the job
         // chip when the panel is closed (or the reason, if it failed).
+        STATE.with(|s| s.borrow_mut().in_job = false);
         job_ended(job, &name, &result);
         match &result {
             Ok(Value::Text(t)) => panel::job_line(&name, Ok(t)),
