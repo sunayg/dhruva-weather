@@ -62,11 +62,9 @@ pub fn estimate_bytes(req: &Request, cat: &Catalogue) -> u64 {
     let Some(model) = cat.get(&req.model) else {
         return 0;
     };
-    let points = grid_points(
-        req.area.width_deg(),
-        req.area.height_deg(),
-        model.resolution_deg,
-    );
+    // What is asked for, not only what was drawn.
+    let area = req.area.with_margin(model.resolution_deg);
+    let points = grid_points(area.width_deg(), area.height_deg(), model.resolution_deg);
     let fields = fields_per_step(model, &req.params);
     let steps = step_count(model, req.hours, req.step_h);
     let bytes = raw_bytes(model.server, points, fields, steps) * MARGIN;

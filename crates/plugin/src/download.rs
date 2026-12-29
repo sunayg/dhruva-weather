@@ -45,6 +45,9 @@ use std::sync::OnceLock;
 pub const NOMADS_GAP_MS: u64 = 1000;
 /// How much of a reply is read to check it (enough for an HTML `<title>`).
 const HEAD_BYTES: u32 = 2048;
+/// The waits before a request that got no answer is made again: a download is
+/// up to hundreds of requests, and one lost on the way must not end it.
+const RETRY_WAITS_MS: [u64; 2] = [2000, 5000];
 /// The model the panel offers when a community server fails.
 pub const GFS_MODEL: &str = "gfs";
 
@@ -112,6 +115,8 @@ pub trait Net {
 pub trait Pacer {
     /// Called before every request to NOMADS: returns when it may go.
     fn pace(&mut self);
+    /// Waits this long, before a request that got no answer is made again.
+    fn rest(&mut self, ms: u64);
 }
 
 /// A [`Pacer`] that lets requests start at least `gap_ms` apart.
@@ -158,6 +163,10 @@ impl Pacer for GapPacer<'_> {
             }
         }
         self.last = Some(self.clock.now_ms());
+    }
+
+    fn rest(&mut self, ms: u64) {
+        (self.sleep)(ms);
     }
 }
 
@@ -332,8 +341,10 @@ fn short_title(m: &Model) -> &str {
 /// the area, the length, and for NOAA the step and the parameters.
 pub fn request_hash(m: &Model, req: &Request) -> String {
     let a = &req.area;
+    // "m1": asked for with a margin. Parts fetched without it are of another
+    // grid and must not be joined with these.
     let mut text = format!(
-        "{:.3},{:.3},{:.3},{:.3}|{}h",
+        "m1|{:.3},{:.3},{:.3},{:.3}|{}h",
         a.south, a.north, a.west, a.east, req.hours
     );
     if m.server == Server::Nomads {
@@ -681,6 +692,56 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
     }
 }
 
+/// "No answer from NOAA: timed out". What the engine said, in fewer words.
+fn no_answer(who: &str, said: &str) -> String {
+    let why = if said.contains("timed out") {
+        ": timed out"
+    } else if said.contains("could not connect") {
+        ": cannot connect"
+    } else if said.contains("broke off") {
+        ": cut off"
+    } else {
+        ""
+    };
+    format!("No answer from {who}{why}")
+}
+
+/// Makes a request, and makes it again when there was no answer (only then:
+/// a server that answers, whatever it says, is not asked twice). Waits
+/// first, unless the job was stopped.
+fn with_retries<S: Store, F: FieldSink, T>(
+    d: &mut Deps<S, F>,
+    server: Server,
+    mut ask: impl FnMut(&mut dyn Net) -> Result<T, NetError>,
+) -> Result<T, NetError> {
+    let mut answer = ask(d.net);
+    for wait in RETRY_WAITS_MS {
+        if !matches!(answer, Err(NetError::Failed(_))) || d.job.is_cancelled() {
+            break;
+        }
+        d.pacer.rest(wait);
+        if d.job.is_cancelled() {
+            break;
+        }
+        if server == Server::Nomads {
+            d.pacer.pace();
+        }
+        answer = ask(d.net);
+    }
+    answer
+}
+
+/// Deletes what other downloads that were cut short left. Only the latest
+/// can be resumed; the others would fill the storage and show nowhere.
+fn drop_other_parts<S: Store>(store: &S, id: &str) {
+    let Ok(listing) = datasets::list_datasets(store) else {
+        return;
+    };
+    for p in listing.partial.iter().filter(|p| p.dataset != id) {
+        datasets::discard(store, &p.dataset, false);
+    }
+}
+
 /// grib.bosun.io: the latest run of the model, from `/models`.
 fn bosun_run<S: Store, F: FieldSink>(
     d: &mut Deps<S, F>,
@@ -688,7 +749,9 @@ fn bosun_run<S: Store, F: FieldSink>(
 ) -> Result<RunInfo, Box<DownloadResult>> {
     d.job.progress(None, "Checking grib.bosun.io");
     let who = task.who();
-    let (status, body) = match d.net.get("https://grib.bosun.io/models") {
+    let (status, body) = match with_retries(d, Server::Bosun, |net| {
+        net.get("https://grib.bosun.io/models")
+    }) {
         Ok(v) => v,
         Err(NetError::NoRoom) => return Err(Box::new(task.failed(STORAGE_FULL))),
         Err(NetError::NotAllowed) => return Err(Box::new(task.failed(NET_OFF))),
@@ -697,10 +760,8 @@ fn bosun_run<S: Store, F: FieldSink>(
                 task.server_failed(format!("{who}: reply too large")),
             ));
         }
-        Err(NetError::Failed(_)) => {
-            return Err(Box::new(
-                task.server_failed(format!("No answer from {who}")),
-            ));
+        Err(NetError::Failed(said)) => {
+            return Err(Box::new(task.server_failed(no_answer(who, &said))));
         }
     };
     match status {
@@ -829,6 +890,9 @@ fn attempt<S: Store, F: FieldSink>(
         let probing = have.is_empty() && Some(i) == first_asked;
         match fetch_part(d, task, &id, n, f, probing) {
             Ok(()) => {
+                if have.is_empty() {
+                    drop_other_parts(d.store, &id);
+                }
                 have.insert(n);
                 let kept = steps_kept(&have);
                 let text = if fetches.len() == 1 {
@@ -901,7 +965,7 @@ fn fetch_part<S: Store, F: FieldSink>(
 ) -> Result<(), Stop> {
     let tmp = format!("dl-{id}-{n}");
     let who = task.who();
-    let status = match d.net.get_to_file(&f.url, &tmp) {
+    let status = match with_retries(d, task.model.server, |net| net.get_to_file(&f.url, &tmp)) {
         Ok(s) => s,
         Err(NetError::NoRoom) => return Err(Stop::NoRoom),
         Err(NetError::NotAllowed) => {
@@ -912,9 +976,12 @@ fn fetch_part<S: Store, F: FieldSink>(
             let _ = d.store.remove(&tmp);
             return Err(Stop::Failed(format!("{who}: reply too large")));
         }
-        Err(NetError::Failed(_)) => {
+        Err(NetError::Failed(said)) => {
             let _ = d.store.remove(&tmp);
-            return Err(Stop::Failed(format!("No answer from {who}")));
+            if d.job.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            return Err(Stop::Failed(no_answer(who, &said)));
         }
     };
     // The body is only in the file when the answer was 200.
@@ -1226,6 +1293,9 @@ mod tests {
         fn pace(&mut self) {
             self.0.borrow_mut().push("PACE".to_string());
         }
+        fn rest(&mut self, ms: u64) {
+            self.0.borrow_mut().push(format!("REST {ms}"));
+        }
     }
 
     #[derive(Default)]
@@ -1342,7 +1412,7 @@ mod tests {
             self.log
                 .borrow()
                 .iter()
-                .filter(|l| !l.starts_with("PACE"))
+                .filter(|l| !l.starts_with("PACE") && !l.starts_with("REST"))
                 .cloned()
                 .collect()
         }
@@ -1903,6 +1973,119 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_got_no_answer_is_tried_again() {
+        // One lost request in a long download is not the end of it.
+        let rig = Rig::new();
+        let a = args("gfs");
+        let fs = fetches(&a, RUN);
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        for (i, f) in fs.iter().enumerate() {
+            if i == 2 {
+                net = net
+                    .on(&f.url, Reply::Down("the request timed out".into()))
+                    .on(&f.url, Reply::Down("could not connect".into()));
+            }
+            net = net.on(&f.url, Reply::Ok(200, step_body(i as u32 * a.step_h)));
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let asked = |url: &str| {
+            let want = format!("FILE {url}");
+            rig.requests().iter().filter(|l| **l == want).count()
+        };
+        assert_eq!(asked(&fs[2].url), 3);
+        assert_eq!(asked(&fs[1].url), 1);
+        // NOAA is waited for before every try, and longer after each failure.
+        let log = rig.log.borrow();
+        assert_eq!(log.iter().filter(|l| *l == "PACE").count(), fs.len() + 2);
+        let rests: Vec<_> = log.iter().filter(|l| l.starts_with("REST")).collect();
+        assert_eq!(rests, ["REST 2000", "REST 5000"]);
+    }
+
+    #[test]
+    fn no_answer_says_what_went_wrong_after_three_tries() {
+        for (said, want) in [
+            (
+                r#"Unavailable("the request timed out")"#,
+                "No answer from NOAA: timed out",
+            ),
+            (
+                r#"Failed("could not connect")"#,
+                "No answer from NOAA: cannot connect",
+            ),
+            (
+                r#"Failed("the reply broke off")"#,
+                "No answer from NOAA: cut off",
+            ),
+            ("Internal", "No answer from NOAA"),
+        ] {
+            let rig = Rig::new();
+            let a = args("gfs");
+            let last = fetches(&a, RUN).pop().unwrap().url;
+            let mut net =
+                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Down(said.into()));
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(r.status, Status::Failed);
+            assert_eq!(reason(&r), want);
+            assert_eq!(rig.requests().len(), 3);
+        }
+    }
+
+    #[test]
+    fn stop_ends_the_tries() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        net.cancel_after = Some((1, rig.job.cancelled.clone()));
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Stopped, "{r:?}");
+        assert_eq!(rig.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_refusal_is_not_tried_again() {
+        for status in [403, 429] {
+            let rig = Rig::new();
+            let a = args("gfs");
+            let last = fetches(&a, RUN).pop().unwrap().url;
+            let mut net =
+                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Ok(status, Vec::new()));
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(reason(&r), "NOAA: too many requests. Try later.");
+            assert_eq!(rig.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn what_another_cut_download_left_makes_room() {
+        // Parts are kept for a resume, but only of the latest download: the
+        // rest would fill the plugin's storage unseen.
+        let rig = Rig::new();
+        let old = rig_with_old_and_part(&rig);
+        let a = args("gfs");
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let names = rig.names();
+        assert!(
+            !names.iter().any(|n| n.contains("gfs-2026122000-")),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|n| n.contains(&old)), "a saved one stays");
+    }
+
+    fn rig_with_old_and_part(rig: &Rig) -> String {
+        let old = with_old_forecast(rig);
+        store::write_new(
+            &rig.store,
+            &part_path("gfs-2026122000-00000000", 1),
+            b"GRIB",
+        )
+        .unwrap();
+        old
+    }
+
+    #[test]
     fn the_engines_own_words_are_mapped() {
         use dhruva_plugin_sdk::prelude::HostError;
         let un = |t: &str| HostError::Unavailable(t.to_string());
@@ -2051,7 +2234,10 @@ mod tests {
             assert_eq!(r.status, Status::Failed, "{want}");
             assert_eq!(reason(&r), want);
             assert!(r.offer_gfs, "{want}");
-            assert_eq!(rig.requests().len(), 1, "no file is asked for: {want}");
+            assert!(
+                rig.requests().iter().all(|r| r.starts_with("GET ")),
+                "no file is asked for: {want}"
+            );
         }
         // GFS itself has no other source to offer.
         let rig = Rig::new();
