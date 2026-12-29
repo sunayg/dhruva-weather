@@ -98,9 +98,12 @@ fn offers_jobs_and_settings() {
     }
     assert_eq!(offers.commands.len(), 3);
 
-    assert_eq!(offers.panels.len(), 1);
-    assert_eq!(offers.panels[0].id, "weather");
+    let ids: Vec<_> = offers.panels.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["main", "get", "what", "which"]);
     assert_eq!(offers.panels[0].title, "Weather");
+    // Only the main panel is in the menu.
+    let menu: Vec<_> = offers.panels.iter().map(|p| p.menu).collect();
+    assert_eq!(menu, [true, false, false, false]);
     assert!(offers.layers.is_empty());
     assert_eq!(offers.wants, [EventKind::FieldsChanged]);
 
@@ -127,7 +130,7 @@ fn offers_jobs_and_settings() {
     }
 
     // The panel is the real one (its tests are in `panel.rs`).
-    let panel = kit.panel("weather").expect("a panel");
+    let panel = kit.panel("main").expect("a panel");
     assert_eq!(panel.id, "root");
     assert!(matches!(panel.kind, UiKind::Column));
     assert_eq!(panel.children.len(), 2);

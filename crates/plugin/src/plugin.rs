@@ -5,14 +5,17 @@
 //! Here the host's calls are made to fit their small traits.
 
 use crate::area;
-use crate::datasets::{self, OpenCtx, OpenResult, PickedSource};
+use crate::chart::{self, Outcome};
+use crate::datasets::{self, DatasetIndex, OpenCtx, OpenResult, PickedSource};
 use crate::download::{self, Deps, DownloadCtx, GapPacer};
 use crate::offers::{self, PANEL};
 use crate::panel::{self, Effect, Inputs, PanelState, SavedView};
 use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
 use crate::settings::Settings;
-use crate::store::{Store, StoreError};
+use crate::store::{self, Store, StoreError};
+use crate::view::{Field, Look, View, show_list};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldMeta;
+use dhruva_plugin_sdk::dhruva::plugin::fields::{FieldLook, FieldShow};
 use dhruva_plugin_sdk::dhruva::plugin::storage as raw;
 use dhruva_plugin_sdk::prelude::*;
 use std::cell::RefCell;
@@ -150,6 +153,9 @@ impl PickedSource for Picked {
     }
 }
 
+/// Where what shows is kept between starts.
+const VIEW_FILE: &str = "view.json";
+
 /// What the plugin remembers between calls: the fields still waiting to go
 /// on the chart, and which datasets are on it.
 #[derive(Default)]
@@ -160,6 +166,12 @@ struct State {
     last_nomads_ms: Option<u64>,
     /// What the panel shows and what the person chose in it.
     panel: PanelState,
+    /// What the chart shows.
+    view: View,
+    /// The saved forecasts, as last read.
+    saved: Vec<DatasetIndex>,
+    /// The Which panel is asking about a delete.
+    delete_asking: bool,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
     last_bar_ms: Option<u64>,
     /// The text the bar last showed: a new text is always sent.
@@ -356,6 +368,7 @@ fn refresh_saved() {
     };
     STATE.with(|s| {
         if let Ok(mut st) = s.try_borrow_mut() {
+            st.saved = listing.datasets.iter().map(|s| s.index.clone()).collect();
             let shown = st.publisher.shown_datasets();
             st.panel
                 .set_saved(SavedView::from_listing(&listing, &shown, keep_mb));
@@ -363,16 +376,119 @@ fn refresh_saved() {
     });
 }
 
-/// Sets the panel from the state.
+fn load_view() -> View {
+    store::read_all(&HostStore, VIEW_FILE)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_view() {
+    let text = STATE.with(|s| serde_json::to_vec(&s.borrow().view));
+    let Ok(text) = text else { return };
+    if let Err(e) = store::write_new(&HostStore, VIEW_FILE, &text) {
+        warn(format!("Cannot keep what shows: {e}"));
+    }
+}
+
+/// Changes the view if it has to, and keeps it.
+fn update_view(change: impl FnOnce(&mut View, &[Field])) {
+    let changed = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let fields = chart::saved_fields(&st.saved);
+        let before = st.view.clone();
+        change(&mut st.view, &fields);
+        st.view != before
+    });
+    if changed {
+        save_view();
+    }
+}
+
+/// Our fields on the engine.
+fn published_fields() -> Vec<Field> {
+    let listed = match fields::list_fields() {
+        Ok(l) => l,
+        Err(e) => {
+            warn(format!("Cannot list the fields: {e:?}"));
+            return Vec::new();
+        }
+    };
+    listed
+        .into_iter()
+        .filter_map(|f| {
+            Some(Field {
+                quantity: publish::from_sdk(f.meta.quantity)?,
+                id: f.id,
+                source: f.meta.source,
+                run_ms: f.meta.run_time_ms,
+            })
+        })
+        .collect()
+}
+
+fn field_look(look: Look) -> FieldLook {
+    match look {
+        Look::Barbs => FieldLook::Barbs,
+        Look::Arrows => FieldLook::Arrows,
+        Look::Isolines => FieldLook::Isolines,
+        Look::Shading => FieldLook::Shading,
+    }
+}
+
+fn set_panel(panel: &str, tree: Node) {
+    if let Err(e) = ui::set_panel(panel, &tree.flatten()) {
+        warn(format!("Cannot set the panel: {e:?}"));
+    }
+}
+
+/// Sets the panels and the buttons, and says what to draw, from the state.
 fn show_panel() {
     let settings = Settings::parse(&settings::get());
-    let tree = STATE.with(|s| {
+    let published = published_fields();
+    let inp = Inputs::new(&settings, wall_ms());
+    let (main, get, what, which, buttons, shown) = STATE.with(|s| {
         let st = s.borrow();
-        panel::render(&st.panel, &Inputs::new(&settings, wall_ms())).flatten()
+        (
+            panel::render_main(&st.panel, &inp),
+            panel::render_get(&st.panel, &inp),
+            chart::what_panel(&st.view, &st.saved, &published),
+            chart::which_panel(
+                &st.view,
+                &st.saved,
+                &published,
+                st.delete_asking,
+                panel::report_nodes(&st.panel, &inp),
+            ),
+            chart::buttons(&st.view, &st.saved),
+            show_list(&st.view, &published),
+        )
     });
     STATE.with(|s| s.borrow_mut().panel.mark_shown());
-    if let Err(e) = ui::set_panel(PANEL, &tree) {
-        warn(format!("Cannot set the panel: {e:?}"));
+    set_panel(PANEL, main);
+    set_panel(chart::GET, get);
+    set_panel(chart::WHAT, what);
+    set_panel(chart::WHICH, which);
+    if let Err(e) = ui::set_chart_buttons(&buttons) {
+        warn(format!("Cannot set the chart buttons: {e:?}"));
+    }
+    let shown: Vec<FieldShow> = shown
+        .into_iter()
+        .map(|f| FieldShow {
+            field: f.field,
+            look: field_look(f.look),
+        })
+        .collect();
+    match fields::show(&shown) {
+        // An app without the call yet draws by its own layer switches.
+        Ok(()) | Err(HostError::Unavailable(_)) => {}
+        Err(e) => warn(format!("Cannot draw the forecast: {e:?}")),
+    }
+}
+
+fn open_panel(panel: &str) {
+    if let Err(e) = ui::open_panel(panel) {
+        warn(format!("Cannot open the panel: {e:?}"));
     }
 }
 
@@ -396,10 +512,12 @@ fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
         st.last_bar_text = text.to_string();
         panel::progress_node(&st.panel)
     });
-    if let Some(n) = node
-        && let Err(e) = ui::update_node(PANEL, &n.flatten())
-    {
-        warn(format!("Cannot update the progress bar: {e:?}"));
+    let Some(n) = node else { return };
+    let n = n.flatten();
+    for panel in [PANEL, chart::GET, chart::WHICH] {
+        if let Err(e) = ui::update_node(panel, &n) {
+            warn(format!("Cannot update the progress bar: {e:?}"));
+        }
     }
 }
 
@@ -419,11 +537,97 @@ fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
     });
     refresh_saved();
     refresh_route();
+    let new = text.ok().and_then(new_dataset);
+    update_view(|view, fields| {
+        if let Some(source) = new.and_then(|id| source_of(&id)) {
+            view.downloaded(&source, fields);
+        }
+        view.settle(fields);
+    });
     show_panel();
 }
 
-/// A press in the panel.
-fn panel_press(node: &str, action: UiAction) {
+/// The dataset a finished download or an opened file made.
+fn new_dataset(answer: &str) -> Option<String> {
+    let j: serde_json::Value = serde_json::from_str(answer).ok()?;
+    matches!(j["status"].as_str(), Some("done" | "opened"))
+        .then(|| j["dataset"].as_str().map(str::to_string))?
+}
+
+fn source_of(dataset: &str) -> Option<String> {
+    let index = store::read_all(&HostStore, &datasets::index_path(dataset)).ok()?;
+    serde_json::from_slice::<DatasetIndex>(&index)
+        .ok()
+        .map(|i| i.source)
+}
+
+/// A press or a pick in the What or Which panel.
+fn chart_press(panel: &str, node: &str, action: UiAction) {
+    lose_job();
+    let published = published_fields();
+    let outcome = STATE.with(|s| {
+        let st = &mut *s.borrow_mut();
+        // Choose among what is saved: a field may still be on its way.
+        let fields = if panel == chart::WHAT || node == "models" {
+            chart::saved_fields(&st.saved)
+        } else {
+            published
+        };
+        chart::handle(
+            panel,
+            node,
+            &action,
+            &mut st.view,
+            &st.saved,
+            &fields,
+            &mut st.delete_asking,
+        )
+    });
+    match outcome {
+        // Not the pick panel's own: the job's bar and messages are in it too.
+        Outcome::None => return panel_press(panel, node, action),
+        Outcome::Redraw => {}
+        Outcome::Changed => save_view(),
+        Outcome::GetCurrent => {
+            STATE.with(|s| s.borrow_mut().panel.choose("smoc0p083"));
+            show_panel();
+            return open_panel(chart::GET);
+        }
+        Outcome::Open(p) => return open_panel(p),
+        Outcome::Update(id) => {
+            return panel_press(panel, &format!("{}{id}", panel::ids::UP), UiAction::Press);
+        }
+        Outcome::Delete(ids) => {
+            if !STATE.with(|s| s.borrow().panel.is_running()) {
+                let args: Vec<Arg> = ids
+                    .into_iter()
+                    .map(|id| ("dataset".to_string(), Value::Text(id)))
+                    .collect();
+                start(offers::JOB_DELETE_DATASET, args);
+            }
+        }
+    }
+    show_panel();
+}
+
+/// Starts a job and says so in the panel. True if it started.
+fn start(name: &'static str, args: Vec<Arg>) -> bool {
+    match jobs::start(name, &args) {
+        Ok(job) => {
+            STATE.with(|s| s.borrow_mut().panel.started(job, name, args));
+            true
+        }
+        Err(e) => {
+            warn(format!("Cannot start {name}: {e:?}"));
+            let busy = matches!(e, HostError::Busy);
+            STATE.with(|s| s.borrow_mut().panel.start_failed(busy));
+            false
+        }
+    }
+}
+
+/// A press in the menu's panel or the Get panel.
+fn panel_press(panel: &str, node: &str, action: UiAction) {
     lose_job();
     refresh_route();
     let settings = Settings::parse(&settings::get());
@@ -432,17 +636,26 @@ fn panel_press(node: &str, action: UiAction) {
             .panel
             .handle(node, action, &Inputs::new(&settings, wall_ms()))
     });
-    if let Effect::Start { name, args } = effect {
-        match jobs::start(name, &args) {
-            Ok(job) => STATE.with(|s| s.borrow_mut().panel.started(job, name, args)),
-            Err(e) => {
-                warn(format!("Cannot start {name}: {e:?}"));
-                let busy = matches!(e, HostError::Busy);
-                STATE.with(|s| s.borrow_mut().panel.start_failed(busy));
-            }
+    let started = match effect {
+        Effect::Start { name, args } => start(name, args),
+        Effect::None => false,
+    };
+    show_panel();
+    // The chip on the chart follows the download from here. Update leaves
+    // the list it was pressed in open.
+    let from_form = matches!(
+        node,
+        panel::ids::DOWNLOAD | panel::ids::ASK_YES | panel::ids::RESUME
+    );
+    if started && from_form {
+        if let Err(e) = ui::close_panel() {
+            warn(format!("Cannot close the panel: {e:?}"));
         }
     }
-    show_panel();
+    // GFS is chosen: show the form that has the button.
+    if node == panel::ids::USE_GFS && panel != chart::GET {
+        open_panel(chart::GET);
+    }
 }
 
 fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
@@ -487,17 +700,23 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
     Ok(result.to_value())
 }
 
+/// Deletes each forecast given as a "dataset" argument.
 fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
-    let id = args
+    let ids: Vec<&String> = args
         .iter()
-        .find_map(|(n, v)| match v {
-            Value::Text(t) if n == "dataset" => Some(t.clone()),
+        .filter_map(|(n, v)| match v {
+            Value::Text(t) if n == "dataset" => Some(t),
             _ => None,
         })
-        .ok_or_else(|| "Forecast needed (argument \"dataset\")".to_string())?;
-    let r = datasets::delete_dataset(&HostStore, &mut HostSink, &id)?;
-    STATE.with(|s| s.borrow_mut().publisher.forget(&id));
-    Ok(r.to_value())
+        .collect();
+    let mut last = None;
+    for id in &ids {
+        let r = datasets::delete_dataset(&HostStore, &mut HostSink, id)?;
+        STATE.with(|s| s.borrow_mut().publisher.forget(id));
+        last = Some(r);
+    }
+    last.map(|r| r.to_value())
+        .ok_or_else(|| "Forecast needed (argument \"dataset\")".to_string())
 }
 
 struct Weather;
@@ -508,6 +727,10 @@ impl Guest for Weather {
         // Best effort: a refusal is only logged.
         refresh_saved();
         refresh_route();
+        STATE.with(|s| s.borrow_mut().view = load_view());
+        // Only changes something when the shown model is gone, or nothing
+        // was ever chosen.
+        update_view(|view, fields| view.settle(fields));
         show_panel();
         Ok(offers::offers())
     }
@@ -518,8 +741,11 @@ impl Guest for Weather {
 
     fn on_ui(panel: String, node: String, action: UiAction) {
         drain();
-        if panel == PANEL {
-            panel_press(&node, action);
+        match panel.as_str() {
+            PANEL | chart::GET if node == panel::ids::GET_ANOTHER => open_panel(chart::GET),
+            PANEL | chart::GET => panel_press(&panel, &node, action),
+            chart::WHAT | chart::WHICH => chart_press(&panel, &node, action),
+            _ => {}
         }
     }
 

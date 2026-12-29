@@ -2,11 +2,12 @@
 //! What the plugin offers the engine: jobs, the settings page, the panel and
 //! the events it wants.
 
+use crate::chart;
 use crate::settings;
 use dhruva_plugin_sdk::prelude::*;
 
-/// The one panel.
-pub const PANEL: &str = "weather";
+/// The panel in the menu.
+pub const PANEL: &str = "main";
 /// Download a forecast (network).
 pub const JOB_DOWNLOAD: &str = "download";
 /// Open a GRIB file the user picks (reads it).
@@ -28,10 +29,19 @@ fn job(name: &str, title: &str, effect: EffectClass) -> CommandInfo {
 pub fn offers() -> Offers {
     Offers {
         layers: Vec::new(),
-        panels: vec![PanelInfo {
-            id: PANEL.to_string(),
-            title: "Weather".to_string(),
-        }],
+        panels: [
+            (PANEL, "Weather", true),
+            (chart::GET, "Get forecast", false),
+            (chart::WHAT, "What to show", false),
+            (chart::WHICH, "Which forecast", false),
+        ]
+        .into_iter()
+        .map(|(id, title, menu)| PanelInfo {
+            id: id.to_string(),
+            title: title.to_string(),
+            menu,
+        })
+        .collect(),
         commands: vec![
             job(JOB_DOWNLOAD, "Download a forecast", EffectClass::Network),
             job(JOB_OPEN_FILE, "Open a GRIB file", EffectClass::Reads),

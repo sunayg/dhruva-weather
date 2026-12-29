@@ -38,6 +38,8 @@ pub mod ids {
     pub const ACTIONS: &str = "actions";
     pub const DOWNLOAD: &str = "download";
     pub const OPEN_FILE: &str = "open-file";
+    /// Opens the "Get forecast" panel.
+    pub const GET_ANOTHER: &str = "get-another";
     pub const RESUME: &str = "resume";
     pub const USE_GFS: &str = "use-gfs";
     pub const SAVED_MSG: &str = "saved-msg";
@@ -75,6 +77,7 @@ pub mod text {
     pub const GET_BUTTON: &str = "Get forecast";
     pub const DOWNLOAD: &str = "Download";
     pub const OPEN_FILE: &str = "Open file…";
+    pub const GET_ANOTHER: &str = "Get another forecast";
     pub const CANCEL: &str = "Cancel";
     pub const RESUME: &str = "Resume";
     pub const USE_GFS: &str = "Use NOAA GFS";
@@ -437,6 +440,11 @@ impl PanelState {
 
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Chooses a model, as picking it in the list does.
+    pub fn choose(&mut self, id: &str) {
+        self.choose_model(id, download::catalogue());
     }
 
     /// The model chosen (a catalogue id).
@@ -1200,7 +1208,28 @@ pub fn progress_node(state: &PanelState) -> Option<Node> {
     ))
 }
 
-/// The whole panel.
+/// The menu's panel: the Get form while nothing is saved, else what the last
+/// job said, "Get another forecast" and the saved forecasts.
+pub fn render_main(state: &PanelState, inp: &Inputs) -> Node {
+    if state.saved.rows.is_empty() {
+        return render(state, inp);
+    }
+    let mut kids = report_nodes(state, inp);
+    kids.push(button(
+        ids::GET_ANOTHER,
+        text::GET_ANOTHER,
+        ButtonStyle::Primary,
+    ));
+    kids.push(saved_section(state, inp));
+    node(ids::ROOT, UiKind::Column, kids)
+}
+
+/// The "Get forecast" panel.
+pub fn render_get(state: &PanelState, inp: &Inputs) -> Node {
+    node(ids::ROOT, UiKind::Column, vec![get_section(state, inp)])
+}
+
+/// The form and the saved forecasts together.
 pub fn render(state: &PanelState, inp: &Inputs) -> Node {
     node(
         ids::ROOT,
@@ -1274,24 +1303,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     }
 
     let busy = st.running.is_some();
-    if let Some(p) = progress_node(st) {
-        kids.push(p);
-    } else {
-        for (i, (tone, t)) in st.report.lines.iter().enumerate() {
-            let t = still_showing(st, t, inp.now_ms);
-            kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
-        }
-        if st.report.resume.is_some() {
-            kids.push(button(ids::RESUME, text::RESUME, ButtonStyle::Primary));
-        }
-        if st.report.use_gfs {
-            kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));
-        }
-        if let Some(o) = &st.report.offer {
-            kids.push(status(ids::FULL_OFFER, Tone::Warn, &o.text));
-            kids.push(button(ids::FULL_DELETE, text::DELETE, ButtonStyle::Danger));
-        }
-    }
+    kids.extend(report_nodes(st, inp));
     match st.ask {
         Some(mb) if !busy => {
             kids.push(status(
@@ -1335,6 +1347,31 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     }
 
     node(ids::GET, UiKind::Section(text::GET.to_string()), kids)
+}
+
+/// The running job's bar, or what the last one said and what the person may
+/// do about it.
+pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
+    let mut kids = Vec::new();
+    if let Some(p) = progress_node(st) {
+        kids.push(p);
+    } else {
+        for (i, (tone, t)) in st.report.lines.iter().enumerate() {
+            let t = still_showing(st, t, inp.now_ms);
+            kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
+        }
+        if st.report.resume.is_some() {
+            kids.push(button(ids::RESUME, text::RESUME, ButtonStyle::Primary));
+        }
+        if st.report.use_gfs {
+            kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));
+        }
+        if let Some(o) = &st.report.offer {
+            kids.push(status(ids::FULL_OFFER, Tone::Warn, &o.text));
+            kids.push(button(ids::FULL_DELETE, text::DELETE, ButtonStyle::Danger));
+        }
+    }
+    kids
 }
 
 fn saved_section(st: &PanelState, inp: &Inputs) -> Node {

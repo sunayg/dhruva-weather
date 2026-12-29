@@ -49,7 +49,7 @@ pub enum Group {
 
 impl Group {
     /// The quantity that must be there for the group to be offered.
-    fn main(self) -> Quantity {
+    pub(crate) fn main(self) -> Quantity {
         match self {
             Group::Wind => Quantity::Wind,
             Group::Gusts => Quantity::Gust,

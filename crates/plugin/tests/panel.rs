@@ -16,20 +16,14 @@ const ALL: &[Permission] = &[
     Permission::Files,
     Permission::RoutesRead,
 ];
-const PANEL: &str = "weather";
+const PANEL: &str = "main";
 const RUN: &str = "2026122100";
 const MODELS: &str =
     r#"[{"name":"ecmwf0p25","lastrun":"2026122100","status":"ok","maxlength":360}]"#;
 const MODELS_URL: &str = "https://grib.bosun.io/models";
 
-/// The kit's warnings, less the one for a hint newer than the pinned API:
-/// `area` = `view`. Drop this when the SDK and test kit revision moves to one
-/// that knows the hint.
 fn warnings(kit: &Kit) -> Vec<String> {
     kit.warnings()
-        .into_iter()
-        .filter(|w| !w.contains("hint \"area\" on node \"area\" is not known"))
-        .collect()
 }
 
 fn wasm_path() -> PathBuf {
@@ -531,4 +525,87 @@ fn each_job_returns_a_short_line() {
         Ok("No file".to_string())
     );
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}
+
+// ---------------------------------------------------------------- the chart's buttons
+
+fn button_ids(kit: &Kit) -> Vec<String> {
+    kit.chart_buttons().iter().map(|b| b.id.clone()).collect()
+}
+
+fn in_panel(kit: &Kit, panel: &str, id: &str) -> bool {
+    find(&kit.panel(panel).expect("the panel is set"), id).is_some()
+}
+
+fn pick(kit: &mut Kit, panel: &str, rows: &str, row: &str) {
+    kit.ui(panel, rows, UiAction::PickRow(row.to_string()))
+        .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}
+
+#[test]
+fn a_saved_forecast_brings_buttons_and_leaves_with_them() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    assert!(button_ids(&kit).is_empty(), "nothing saved");
+    press(&mut kit, "open-file");
+    assert_eq!(button_ids(&kit), ["what", "which", "get-here"]);
+    // With a forecast saved the menu offers another, and the form is its own
+    // panel.
+    assert!(!has(&kit, "download") && has(&kit, "get-another"));
+    assert!(in_panel(&kit, "get", "download"));
+    press(&mut kit, "get-another");
+    assert_eq!(kit.opened_panels(), ["get"]);
+    // Delete from "which", asked first.
+    kit.ui("which", "delete", UiAction::Press).unwrap();
+    assert!(in_panel(&kit, "which", "delete-ask"));
+    kit.ui("which", "delete-yes", UiAction::Press).unwrap();
+    assert!(kit.published_fields().iter().all(|f| f.removed));
+    assert!(button_ids(&kit).is_empty());
+    assert!(has(&kit, "download"), "the form is in the menu again");
+    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
+}
+
+#[test]
+fn what_shows_is_kept_between_starts() {
+    let dir = std::env::temp_dir().join(format!("weather-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let what = |kit: &Kit| match &kit.chart_buttons()[0].label[0] {
+        dhruva_plugin_testkit::protocol::Cell::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut kit = plugin()
+        .data_dir(&dir)
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    press(&mut kit, "open-file");
+    pick(&mut kit, "what", "groups", "pressure");
+    assert_eq!(what(&kit), "Pressure");
+    drop(kit);
+    let kit = plugin().data_dir(&dir).start().unwrap();
+    assert_eq!(what(&kit), "Pressure");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn current_without_a_current_model_opens_get_with_one_chosen() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    press(&mut kit, "open-file");
+    pick(&mut kit, "what", "groups", "current");
+    assert_eq!(kit.opened_panels(), ["get"]);
+    let get = kit.panel("get").unwrap();
+    let UiKind::Choice {
+        options, selected, ..
+    } = &find(&get, "model").unwrap().kind
+    else {
+        panic!("a choice");
+    };
+    assert_eq!(options[*selected as usize], "SMOC");
 }

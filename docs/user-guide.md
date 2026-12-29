@@ -31,6 +31,8 @@ Open **Menu → Weather**.
   work: "Set area", or "Too big: zoom in" (a download is kept up to 48
   MB). Everything that starts a job is grey ("Busy") while one runs.
 - **Open file…**: use a GRIB file you already have. It works offline.
+- **Get another forecast**: once one is saved, the panel is shorter and
+  this opens the form again.
 - **Saved**: forecasts kept on the device, with the space used at the
   bottom. "loaded" means the forecast is loaded for the chart; switch its
   layers on under **Layers**. **Update** gets the newest run of that model
@@ -50,7 +52,22 @@ the progress, with **Cancel**. When it ends it says the result ("GFS
 A file with more than the plugin shows lists the rest as "Not shown:
 air temp, humidity, other (3)".
 
-Turn the weather layers on and off under **Layers** on the chart.
+## On the chart
+
+With a forecast saved, two buttons sit on the chart.
+
+- **What shows** (for example "Wind" or "Waves"): pick wind, gusts, waves,
+  rain, pressure or currents. The list shows the value in the middle of
+  the chart. You can draw wind as barbs or colours, and keep pressure
+  lines on top.
+- **Which forecast** (for example "GFS, 6 h"): the model and how old its
+  run is, with the age shown only after 24 hours. Pick another saved
+  model, or see when it was made and how far it reaches. **Update**,
+  **Get another** and **Delete** are here too. Delete asks first and
+  removes all saved forecasts of that model.
+
+Where the chart is outside every saved forecast, a third button says "No
+forecast here. Get it".
 
 ## Sources
 

@@ -47,6 +47,23 @@ pub trait FieldSink {
     fn remove_dataset(&mut self, dataset: &str) -> Result<(), SinkError>;
 }
 
+/// The plugin's name for one of the engine's quantities; `None` for one it
+/// never publishes.
+pub fn from_sdk(q: Sdk) -> Option<Quantity> {
+    [
+        Quantity::Wind,
+        Quantity::PressureMsl,
+        Quantity::Gust,
+        Quantity::WaveHeight,
+        Quantity::WaveDir,
+        Quantity::WavePeriod,
+        Quantity::Rain,
+        Quantity::Current,
+    ]
+    .into_iter()
+    .find(|p| sdk_quantity(*p) == q)
+}
+
 fn sdk_quantity(q: Quantity) -> Sdk {
     match q {
         Quantity::Wind => Sdk::WindMps,

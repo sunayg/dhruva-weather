@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Buttons on the chart for what shows and which forecast, each with a short
+  list to pick from. No need to open Layers.
 - A shorter panel: the area is what the chart shows, or around the route;
   days are 2, 3, 5, 7 or 10; "Wind only" replaces the separate choices.
   Typing a step length is gone: it is 3 h (AIFS 6 h).

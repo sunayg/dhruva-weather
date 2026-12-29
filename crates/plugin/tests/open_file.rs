@@ -21,14 +21,8 @@ const ALL: &[Permission] = &[
     Permission::Notices,
 ];
 
-/// The kit's warnings, less the one for a hint newer than the pinned API:
-/// `area` = `view`. Drop this when the SDK and test kit revision moves to one
-/// that knows the hint.
 fn warnings(kit: &Kit) -> Vec<String> {
     kit.warnings()
-        .into_iter()
-        .filter(|w| !w.contains("hint \"area\" on node \"area\" is not known"))
-        .collect()
 }
 
 fn wasm_path() -> PathBuf {
@@ -93,7 +87,7 @@ fn said(kit: &Kit) -> Vec<String> {
         n.children.iter().for_each(|c| walk(c, out));
     }
     let mut out = Vec::new();
-    if let Some(p) = kit.panel("weather") {
+    if let Some(p) = kit.panel("main") {
         walk(&p, &mut out);
     }
     out
@@ -117,7 +111,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 out.extend(files_under(&p));
-            } else {
+            } else if p.file_name().is_none_or(|n| n != "view.json") {
+                // What shows is kept apart from the forecasts.
                 out.push(p);
             }
         }

@@ -6,6 +6,7 @@
 //! plugin itself (the guest exports) only builds for the component target.
 
 pub mod area;
+pub mod chart;
 pub mod datasets;
 pub mod download;
 pub mod grids;
