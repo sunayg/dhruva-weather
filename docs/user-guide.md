@@ -34,8 +34,9 @@ Open **Menu → Weather**.
 - **Get another forecast**: once one is saved, the panel is shorter and
   this opens the form again.
 - **Saved**: forecasts kept on the device, with the space used at the
-  bottom. "loaded" means the forecast is loaded for the chart; switch its
-  layers on under **Layers**. **Update** gets the newest run of that model
+  bottom. "loaded" means the forecast is ready for the chart; **What
+  shows** picks what is drawn, and **Layers** has one switch for all of
+  Weather. **Update** gets the newest run of that model
   for the same area, days and contents. The old one is deleted only when
   the new one is saved and on the chart whole, and has all the old one
   had. If the download fails or is stopped, the old one stays. The same

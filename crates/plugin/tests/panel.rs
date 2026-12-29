@@ -685,3 +685,19 @@ fn the_area_and_model_last_used_come_back_after_a_restart() {
     assert!(!has(&kit, "resume"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn what_is_picked_is_what_the_chart_is_told_to_draw() {
+    use dhruva_plugin_testkit::protocol::LookName;
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    let looks =
+        |kit: &Kit| -> Vec<LookName> { kit.shown_fields().into_iter().map(|(_, l)| l).collect() };
+    assert!(looks(&kit).is_empty());
+    press(&mut kit, "open-file");
+    assert!(looks(&kit).contains(&LookName::Barbs), "{:?}", looks(&kit));
+    pick(&mut kit, "what", "groups", "pressure");
+    assert_eq!(looks(&kit), [LookName::Isolines]);
+}
