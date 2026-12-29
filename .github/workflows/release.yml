@@ -1,85 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# A tag vX.Y.Z builds the plugin, signs the package with the Dhruva project
-# plugin key and attaches it to the GitHub Release.
-#
-# Any v* tag starts this job. The `release` environment's rules (approval,
-# and a limit to v* tags) are the gate, so set them before the first tag.
-# The zip is not byte-reproducible (the packer stamps new file times); the
-# signature covers plugin.toml, which holds the sha256 of every file.
-#
-# The `release` environment holds two secrets, set up by the maintainer, never in the repository:
-#   DHRUVA_PLUGIN_SIGNING_KEY       the minisign secret key file, as text
-#   DHRUVA_PLUGIN_SIGNING_PASSWORD  its password (leave unset for a key made with -W)
-name: Release
+# A one-time check of the signing secrets. It signs a test text and checks
+# the signature against the public key the app ships. It publishes nothing,
+# keeps no files and cannot write to the repository.
+name: Signing check (publishes nothing)
 on:
   push:
-    tags: ["v*"]
+    tags: ["v0.0.0-signing-test"]
+permissions:
+  contents: read
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: release
-    permissions:
-      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Check the secret is there
-        env:
-          KEY: ${{ secrets.DHRUVA_PLUGIN_SIGNING_KEY }}
-        run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::DHRUVA_PLUGIN_SIGNING_KEY is missing from the 'release' environment. Nothing was built or published."
-            exit 1
-          fi
-      - name: Check the tag matches plugin.toml
-        run: |
-          want="${GITHUB_REF_NAME#v}"
-          have="$(sed -n 's/^version *= *"\(.*\)" *$/\1/p' plugin.toml | head -n 1)"
-          if [ "$want" != "$have" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match version $have in plugin.toml"
-            exit 1
-          fi
-      - run: sudo apt-get install -y minisign zip
-      - run: rustup show
-      - name: Build
-        run: |
-          cargo fetch --locked
-          cargo build --release --locked --target wasm32-wasip2 -p weather-plugin
-          mkdir -p target/plugins
-          cp target/wasm32-wasip2/release/weather_plugin.wasm target/plugins/weather.wasm
-      - run: scripts/test-pack.sh
-      - name: Pack and sign
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - name: Sign a test text and check it against the app's public key
         env:
           KEY: ${{ secrets.DHRUVA_PLUGIN_SIGNING_KEY }}
           PASSWORD: ${{ secrets.DHRUVA_PLUGIN_SIGNING_PASSWORD }}
         run: |
+          [ -n "$KEY" ] || { echo "::error::DHRUVA_PLUGIN_SIGNING_KEY is missing."; exit 1; }
+          [ -n "$PASSWORD" ] || echo "::notice::No password is set."
           umask 077
           keyfile="$RUNNER_TEMP/plugin-signing.key"
+          trap 'rm -f "$keyfile"' EXIT
           printf '%s\n' "$KEY" > "$keyfile"
-          printf '%s\n' "$PASSWORD" | scripts/pack.sh -k "$keyfile" -o "$PWD/dist.dhruvaplugin"
-          rm -f "$keyfile"
-          id="$(sed -n 's/^id *= *"\(.*\)" *$/\1/p' plugin.toml | head -n 1)"
-          mkdir dist
-          mv dist.dhruvaplugin "dist/$id-${GITHUB_REF_NAME#v}.dhruvaplugin"
-      - name: Check the signature against the shipped project key
-        run: |
-          pkg="$(ls dist/*.dhruvaplugin)"
-          mkdir check
-          unzip -q "$pkg" -d check
-          minisign -V -p target/pack/dhruva-plugins.pub -m check/plugin.toml -x check/plugin.toml.minisig
-      - name: Attach to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # Notes: only this version's section of CHANGELOG.md.
-          v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '/^## /{p = ($2 == v); next} p' CHANGELOG.md > notes.md
-          [ -s notes.md ] || echo "Weather $v" > notes.md
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.dhruvaplugin --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist/*.dhruvaplugin --title "Weather ${GITHUB_REF_NAME#v}" --notes-file notes.md
-          fi
-      - name: Remove the key file
-        if: always()
-        run: rm -f "$RUNNER_TEMP/plugin-signing.key"
+          echo "Signing check, not a release." > "$RUNNER_TEMP/check.txt"
+          printf '%s\n' "$PASSWORD" | minisign -S -s "$keyfile" -m "$RUNNER_TEMP/check.txt"
+          minisign -V -P RWT6wxxrms9edlaI+vLHG+yCtIAthaiNSm2TdvWKsYVCCgj3/x9HPN1M -m "$RUNNER_TEMP/check.txt"
