@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- The saved list shows how old a forecast is, not how long ago it was
+  downloaded: a 10 h old one fetched just now said "now".
 - **Get forecast** opens for the place on screen, not the last area. From
   "No forecast here" it does so also with an active route.
 - Wind starts with colours under the barbs.

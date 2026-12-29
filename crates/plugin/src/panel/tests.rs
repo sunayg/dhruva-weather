@@ -75,6 +75,34 @@ fn text_of(n: &Node, id: &str) -> String {
     }
 }
 
+/// The one row that says what a saved forecast is.
+fn saved_row<'a>(n: &'a Node, dataset: &str) -> &'a UiRow {
+    let id = format!("{}{dataset}-info", ids::DS);
+    match &find(n, &id).unwrap_or_else(|| panic!("no node {id}")).kind {
+        UiKind::Rows(r) => &r.rows[0],
+        other => panic!("{id} is no row: {:?}", std::mem::discriminant(other)),
+    }
+}
+
+/// The words of a row's detail; its age is in [`age_of`].
+fn detail_of(row: &UiRow) -> Vec<&str> {
+    row.detail
+        .iter()
+        .filter_map(|c| match c {
+            Cell::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a row's age counts from, UTC ms.
+fn age_of(row: &UiRow) -> Option<i64> {
+    row.detail.iter().find_map(|c| match c {
+        Cell::Age(a) => Some(a.since_ms),
+        _ => None,
+    })
+}
+
 /// The reason a node is off, as the node itself says it.
 fn off_of(n: &Node, id: &str) -> Option<String> {
     find(n, id)
@@ -500,18 +528,12 @@ fn saved_rows_footer_and_marks() {
     let id_g = g.index.id.clone();
     st.set_saved(view(vec![e, g], &[&id_g], 200.0));
     let t = tree(&st);
-    let row = format!("{}{id_g}", ids::DS);
-    assert_eq!(text_of(&t, &format!("{row}-title")), "GFS");
-    assert_eq!(
-        text_of(&t, &format!("{row}-info")),
-        "06Z · 3 h ago · 8.4 MB · loaded"
-    );
-    let other = "ds-ecmwf0p25-2026121800-bbbbbbbb";
-    assert_eq!(text_of(&t, &format!("{other}-title")), "ECMWF");
-    assert_eq!(
-        text_of(&t, &format!("{other}-info")),
-        "00Z · 3 d ago · 41 MB"
-    );
+    let row = saved_row(&t, &id_g);
+    assert_eq!(row.title, "GFS");
+    assert_eq!(detail_of(row), ["8.4 MB", "loaded"]);
+    let row = saved_row(&t, "ecmwf0p25-2026121800-bbbbbbbb");
+    assert_eq!(row.title, "ECMWF");
+    assert_eq!(detail_of(row), ["41 MB"]);
     assert_eq!(text_of(&t, ids::FOOTER), "49 of 200 MB");
     assert_eq!(text_of(&t, &format!("del-{id_g}")), "Delete");
     assert!(!has(&t, ids::OFFER), "under the limit: no offer");
@@ -839,8 +861,35 @@ fn files_without_a_model_keep_their_name() {
         200.0,
     ));
     let t = tree(&st);
-    assert_eq!(text_of(&t, "ds-file-0123abcd-title"), "club.grb2");
-    assert_eq!(text_of(&t, "ds-file-0123abcd-info"), "1 h ago · 1.2 MB");
+    let row = saved_row(&t, "file-0123abcd");
+    assert_eq!(row.title, "club.grb2");
+    assert_eq!(detail_of(row), ["1.2 MB"]);
+}
+
+/// A 10 h old run fetched a minute ago said "now": that reads as fresh.
+#[test]
+fn a_saved_row_shows_the_age_of_the_run_not_of_the_download() {
+    let run = NOW - 10 * HOUR;
+    let row_for = |run_ms: i64| {
+        let mut st = PanelState::default();
+        st.set_saved(view(
+            vec![saved(
+                index("x", "ECMWF IFS 0.25°", Some("ecmwf0p25"), run_ms, NOW),
+                1_700_000,
+            )],
+            &[],
+            200.0,
+        ));
+        saved_row(&tree(&st), "x").clone()
+    };
+    let row = row_for(run);
+    // The app counts the age, and warns past 24 h, as on the chart button.
+    assert_eq!(age_of(&row), Some(run));
+    assert!(matches!(&row.detail[0], Cell::Age(a) if a.old_after_ms == Some(24 * 3_600_000)));
+    // No run time: say so, and never give the download's age instead.
+    let row = row_for(0);
+    assert_eq!(age_of(&row), None);
+    assert_eq!(detail_of(&row), ["age not known", "1.7 MB"]);
 }
 
 /// No sentence is a sentence: the table's words, no more.
@@ -1180,8 +1229,7 @@ fn a_saved_row_says_loaded_never_on_chart() {
     let id = g.index.id.clone();
     st.set_saved(view(vec![g], &[&id], 200.0));
     let t = tree(&st);
-    let info = text_of(&t, &format!("ds-{id}-info"));
-    assert!(info.ends_with(" · loaded"), "{info}");
+    assert_eq!(detail_of(saved_row(&t, &id)).last(), Some(&"loaded"));
     assert!(!words(&t).iter().any(|w| w.contains("on chart")));
 }
 
