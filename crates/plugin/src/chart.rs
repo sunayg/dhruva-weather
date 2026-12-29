@@ -3,7 +3,7 @@
 //! and "which forecast". Pure functions of the saved forecasts and the
 //! [`View`]; `plugin.rs` gathers both and hands the results to the app.
 
-use crate::datasets::DatasetIndex;
+use crate::datasets::{self, DatasetIndex};
 use crate::download;
 use crate::grids::Quantity;
 use crate::panel;
@@ -80,6 +80,25 @@ fn newest<'a>(saved: &'a [DatasetIndex], source: &str) -> Option<&'a DatasetInde
         .max_by_key(|d| (d.run_ms, d.saved_ms))
 }
 
+/// The oldest run of a source that still draws somewhere: its last step is
+/// not past and no newer one has all of it. The age and Update go by this, so
+/// an old forecast never looks fresh.
+fn oldest_drawn<'a>(
+    saved: &'a [DatasetIndex],
+    source: &str,
+    now_ms: i64,
+) -> Option<&'a DatasetIndex> {
+    let mine = || saved.iter().filter(move |d| d.source == source);
+    mine()
+        .filter(|d| d.fields.iter().any(|f| f.last_ms >= now_ms))
+        .filter(|d| {
+            !mine()
+                .any(|n| (n.run_ms, n.saved_ms) > (d.run_ms, d.saved_ms) && datasets::covers(n, d))
+        })
+        .min_by_key(|d| (d.run_ms, d.saved_ms))
+        .or_else(|| newest(saved, source))
+}
+
 /// The ids of a source's fields of one quantity, newest run first.
 fn ids_of(fields: &[Field], source: &str, quantity: Quantity) -> Vec<String> {
     let mut v: Vec<&Field> = fields
@@ -110,8 +129,12 @@ fn group_name(g: Group) -> &'static str {
 }
 
 /// The buttons on the chart: none with nothing to show.
-pub fn buttons(view: &View, saved: &[DatasetIndex]) -> Vec<ChartButton> {
-    let Some(shown) = view.source.as_deref().and_then(|s| newest(saved, s)) else {
+pub fn buttons(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Vec<ChartButton> {
+    let Some(shown) = view
+        .source
+        .as_deref()
+        .and_then(|s| oldest_drawn(saved, s, now_ms))
+    else {
         return Vec::new();
     };
     let button = |id: &str, label: Vec<Cell>, opens: &str| ChartButton {
@@ -216,13 +239,15 @@ pub fn which_panel(
     view: &View,
     saved: &[DatasetIndex],
     fields: &[Field],
+    now_ms: i64,
     delete_ask: bool,
+    busy: bool,
     messages: Vec<Node>,
 ) -> Node {
     let mut models: Vec<&DatasetIndex> = Vec::new();
     for d in saved {
         if !models.iter().any(|m| m.source == d.source) {
-            models.extend(newest(saved, &d.source));
+            models.extend(oldest_drawn(saved, &d.source, now_ms));
         }
     }
     models.sort_by(|a, b| (b.run_ms, &a.source).cmp(&(a.run_ms, &b.source)));
@@ -264,13 +289,20 @@ pub fn which_panel(
         }),
         vec![],
     ));
-    let shown = view.source.as_deref().and_then(|s| newest(saved, s));
+    let shown = view
+        .source
+        .as_deref()
+        .and_then(|s| oldest_drawn(saved, s, now_ms));
+    // One job at a time.
+    let when_free = |n: Node| {
+        if busy { n.off(panel::text::BUSY) } else { n }
+    };
     if let Some(d) = shown.filter(|d| d.model.is_some() && d.request.is_some()) {
-        kids.push(button_node(
+        kids.push(when_free(button_node(
             "update",
             format!("Update {}", name_of(d)),
             ButtonStyle::Primary,
-        ));
+        )));
     }
     kids.push(button_node(
         "get-another",
@@ -296,17 +328,18 @@ pub fn which_panel(
                 ],
             ));
         } else {
-            kids.push(button_node(
+            kids.push(when_free(button_node(
                 "delete",
                 format!("Delete {}", name_of(d)),
                 ButtonStyle::Normal,
-            ));
+            )));
         }
     }
     node("root", UiKind::Column, kids)
 }
 
 /// A press or a pick in the What or Which panel.
+#[allow(clippy::too_many_arguments)] // What a press may read or change.
 pub fn handle(
     panel: &str,
     id: &str,
@@ -314,6 +347,7 @@ pub fn handle(
     view: &mut View,
     saved: &[DatasetIndex],
     fields: &[Field],
+    now_ms: i64,
     delete_asking: &mut bool,
 ) -> Outcome {
     let press = matches!(action, UiAction::Press);
@@ -343,9 +377,8 @@ pub fn handle(
             view.downloaded(source, fields);
             Outcome::Changed
         }
-        (WHICH, "update", _) if press => {
-            newest(saved, &shown).map_or(Outcome::None, |d| Outcome::Update(d.id.clone()))
-        }
+        (WHICH, "update", _) if press => oldest_drawn(saved, &shown, now_ms)
+            .map_or(Outcome::None, |d| Outcome::Update(d.id.clone())),
         (WHICH, "get-another", _) if press => Outcome::Open(GET),
         (WHICH, "delete", _) if press => {
             *delete_asking = true;
@@ -375,6 +408,7 @@ mod tests {
     use crate::datasets::{Area, FieldEntry, SavedRequest};
 
     const H: i64 = 3_600_000;
+    const NOW: i64 = 40 * H;
 
     fn entry(quantity: Quantity, run_ms: i64) -> FieldEntry {
         FieldEntry {
@@ -492,7 +526,7 @@ mod tests {
 
     #[test]
     fn the_buttons_say_what_and_how_old() {
-        let b = buttons(&gfs_view(), &saved());
+        let b = buttons(&gfs_view(), &saved(), NOW);
         let ids: Vec<&str> = b.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["what", "which", "get-here"]);
         assert_eq!(texts(&b[0].label), ["Wind"]);
@@ -508,7 +542,7 @@ mod tests {
 
     #[test]
     fn with_nothing_saved_there_are_no_buttons() {
-        assert!(buttons(&View::default(), &[]).is_empty());
+        assert!(buttons(&View::default(), &[], NOW).is_empty());
     }
 
     #[test]
@@ -537,7 +571,7 @@ mod tests {
     fn a_model_has_one_row_with_made_until_and_the_wind_here() {
         let mut s = saved();
         s.push(dataset("gfs-2", Some("gfs"), 0, &[Quantity::Wind]));
-        let t = which_panel(&gfs_view(), &s, &published(&s), false, vec![]);
+        let t = which_panel(&gfs_view(), &s, &published(&s), NOW, false, false, vec![]);
         let r = rows(&t, "models");
         let titles: Vec<&str> = r.rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["ECMWF", "GFS"], "newest first, one row each");
@@ -560,7 +594,7 @@ mod tests {
     fn delete_asks_first() {
         let s = saved();
         let mut v = gfs_view();
-        let t = which_panel(&v, &s, &published(&s), true, vec![]);
+        let t = which_panel(&v, &s, &published(&s), NOW, true, false, vec![]);
         assert!(find(&t, "delete").is_none());
         assert!(
             matches!(&find(&t, "delete-ask").unwrap().kind, UiKind::Text(t)
@@ -568,7 +602,7 @@ mod tests {
         );
         let (mut asking, fields) = (false, published(&s));
         let press = |n: &str, asking: &mut bool, v: &mut View| {
-            handle("which", n, &UiAction::Press, v, &s, &fields, asking)
+            handle("which", n, &UiAction::Press, v, &s, &fields, NOW, asking)
         };
         assert_eq!(press("delete", &mut asking, &mut v), Outcome::Redraw);
         assert!(asking);
@@ -588,7 +622,7 @@ mod tests {
             source: Some("club.grb2".into()),
             ..View::default()
         };
-        let t = which_panel(&v, &s, &published(&s), false, vec![]);
+        let t = which_panel(&v, &s, &published(&s), NOW, false, false, vec![]);
         assert!(find(&t, "update").is_none());
         assert_eq!(rows(&t, "models").rows[0].title, "club.grb2");
     }
@@ -601,7 +635,7 @@ mod tests {
         let mut ask = false;
         let pick = |id: &str| UiAction::PickRow(id.to_string());
         let mut act = |panel: &str, node: &str, a: UiAction, v: &mut View| {
-            handle(panel, node, &a, v, &s, &fields, &mut ask)
+            handle(panel, node, &a, v, &s, &fields, NOW, &mut ask)
         };
         assert_eq!(
             act("what", "groups", pick("gusts"), &mut v),
@@ -630,5 +664,62 @@ mod tests {
             act("which", "get-another", UiAction::Press, &mut v),
             Outcome::Open("get")
         );
+    }
+
+    /// Two GFS forecasts: an older one east of the newer one's area.
+    fn two_areas() -> Vec<DatasetIndex> {
+        let old = dataset("gfs-here", Some("gfs"), 6 * H, &[Quantity::Wind]);
+        let mut new = dataset("gfs-there", Some("gfs"), 30 * H, &[Quantity::Wind]);
+        for f in &mut new.fields {
+            (f.west, f.east) = (20.0, 30.0);
+        }
+        vec![old, new]
+    }
+
+    #[test]
+    fn the_age_is_that_of_the_oldest_area_still_drawn() {
+        let s = two_areas();
+        let b = buttons(&gfs_view(), &s, NOW);
+        assert!(matches!(&b[1].label[1], Cell::Age(a) if a.since_ms == 6 * H));
+        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, false, false, vec![]);
+        let made = &rows(&n, "models").rows[0].detail[1];
+        assert!(matches!(made, Cell::Time(t) if *t == 6 * H));
+        // Update fetches that one.
+        let out = handle(
+            WHICH,
+            "update",
+            &UiAction::Press,
+            &mut gfs_view(),
+            &s,
+            &published(&s),
+            NOW,
+            &mut false,
+        );
+        assert_eq!(out, Outcome::Update("gfs-here".into()));
+    }
+
+    #[test]
+    fn an_old_one_that_is_covered_or_over_does_not_age_the_button() {
+        let since = |s: &[DatasetIndex], now| match &buttons(&gfs_view(), s, now)[1].label[1] {
+            Cell::Age(a) => a.since_ms,
+            other => panic!("{other:?}"),
+        };
+        let mut s = two_areas();
+        // Its last step is past: it draws nothing.
+        assert_eq!(since(&s, 6 * H + 73 * H), 30 * H);
+        // The new one has all of its area.
+        for f in &mut s[1].fields {
+            (f.west, f.east) = (-10.0, 0.0);
+        }
+        assert_eq!(since(&s, NOW), 30 * H);
+    }
+
+    #[test]
+    fn update_and_delete_are_off_while_a_job_runs() {
+        let s = saved();
+        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, false, true, vec![]);
+        for id in ["update", "delete"] {
+            assert!(find(&n, id).unwrap().off.is_some(), "{id}");
+        }
     }
 }

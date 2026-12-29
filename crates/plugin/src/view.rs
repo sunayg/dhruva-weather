@@ -127,9 +127,13 @@ impl View {
     /// wind left (or current). `fields` is everything saved, not only what
     /// has reached the engine yet.
     pub fn settle(&mut self, fields: &[Field]) {
-        if let Some(s) = &self.source
-            && fields.iter().any(|f| &f.source == s)
+        if let Some(s) = self.source.clone()
+            && fields.iter().any(|f| f.source == s)
         {
+            // The one that had the quantity on show may be gone.
+            if !has(fields, &s, self.group) {
+                self.downloaded(&s, fields);
+            }
             return;
         }
         let next = newest_with(fields, Group::Wind)
@@ -161,6 +165,18 @@ impl View {
         self.group = group;
         Pick::Shown
     }
+}
+
+/// Whether to tell the app what to draw. A call inside a job switches the
+/// plugin back on, so a job that brought nothing new and only took fields
+/// away says nothing: the app drops those itself.
+pub fn needs_show(
+    in_job: bool,
+    new_data: bool,
+    list: &[FieldShow],
+    last: Option<&[FieldShow]>,
+) -> bool {
+    !in_job || new_data || last.is_none_or(|l| list.iter().any(|f| !l.contains(f)))
 }
 
 /// The fields to draw: all areas and runs of the model on show, newest
@@ -398,5 +414,33 @@ mod tests {
         assert_eq!(serde_json::from_str::<View>(&text).unwrap(), v);
         // An older or damaged file is the default, field by field.
         assert_eq!(serde_json::from_str::<View>("{}").unwrap(), View::default());
+    }
+
+    #[test]
+    fn a_quantity_the_model_lost_goes_back_to_wind() {
+        let mut v = view("GFS", Group::Waves);
+        v.settle(&model("GFS", 6 * H, &[Quantity::Wind]));
+        assert_eq!(v.group, Group::Wind);
+    }
+
+    #[test]
+    fn a_job_that_only_took_fields_away_does_not_ask_again() {
+        let list = |ids: &[&str]| -> Vec<FieldShow> {
+            ids.iter()
+                .map(|id| FieldShow {
+                    field: (*id).to_string(),
+                    look: Look::Barbs,
+                })
+                .collect()
+        };
+        let last = list(&["a", "b"]);
+        // In a job, asking turns a switched-off plugin back on.
+        assert!(!needs_show(true, false, &list(&["a"]), Some(&last)));
+        assert!(!needs_show(true, false, &last, Some(&last)));
+        assert!(needs_show(true, false, &list(&["c"]), Some(&last)));
+        // A download or an opened file is asked to be seen.
+        assert!(needs_show(true, true, &last, Some(&last)));
+        // Outside a job it turns nothing on.
+        assert!(needs_show(false, false, &last, Some(&last)));
     }
 }

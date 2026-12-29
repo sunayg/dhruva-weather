@@ -629,7 +629,7 @@ pub fn keep_check(
 
 /// True when `new` has all that `old` has: every quantity, over all of its
 /// area and at least as far ahead.
-fn covers(new: &DatasetIndex, old: &DatasetIndex) -> bool {
+pub(crate) fn covers(new: &DatasetIndex, old: &DatasetIndex) -> bool {
     // Two runs of one request can differ in the last digits.
     const EPS: f64 = 1e-3;
     old.fields.iter().all(|o| {

@@ -69,7 +69,9 @@ With a forecast saved, two buttons sit on the chart.
   lines on top.
 - **Which forecast** (for example "GFS, 6 h"): the model and how old its
   run is, with the age shown only after 24 hours. Pick another saved
-  model, or see when it was made and how far it reaches. **Update**,
+  model, or see when it was made and how far it reaches. With several areas
+  of one model, the age is that of the oldest one still drawn, and
+  **Update** refreshes that one first. **Update**,
   **Get another** and **Delete** are here too. Delete asks first and
   removes all saved forecasts of that model.
 

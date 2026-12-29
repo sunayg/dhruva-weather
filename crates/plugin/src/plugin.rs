@@ -13,7 +13,7 @@ use crate::panel::{self, Effect, Inputs, PanelState, SavedView};
 use crate::publish::{self, Clock, FieldSink, Publisher, SinkError};
 use crate::settings::Settings;
 use crate::store::{self, Store, StoreError};
-use crate::view::{Field, Look, View, show_list};
+use crate::view::{Field, Look, View, needs_show, show_list};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldMeta;
 use dhruva_plugin_sdk::dhruva::plugin::fields::{FieldLook, FieldShow};
 use dhruva_plugin_sdk::dhruva::plugin::storage as raw;
@@ -173,6 +173,10 @@ struct State {
     /// The Which panel is asking about a delete.
     /// A job is in this call: presses come to it while it waits.
     in_job: bool,
+    /// The job that is ending brought a new forecast.
+    new_data: bool,
+    /// What `fields.show` was last given.
+    last_shown: Option<Vec<crate::view::FieldShow>>,
     delete_asking: bool,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
     last_bar_ms: Option<u64>,
@@ -539,7 +543,7 @@ fn show_panel() {
     let settings = Settings::parse(&settings::get());
     let published = published_fields();
     let inp = Inputs::new(&settings, wall_ms());
-    let (main, get, what, which, buttons, shown) = STATE.with(|s| {
+    let (main, get, what, which, buttons, list) = STATE.with(|s| {
         let st = s.borrow();
         (
             panel::render_main(&st.panel, &inp),
@@ -549,10 +553,12 @@ fn show_panel() {
                 &st.view,
                 &st.saved,
                 &published,
+                inp.now_ms,
                 st.delete_asking,
+                st.panel.is_running(),
                 panel::report_nodes(&st.panel, &inp),
             ),
-            chart::buttons(&st.view, &st.saved),
+            chart::buttons(&st.view, &st.saved, inp.now_ms),
             show_list(&st.view, &published),
         )
     });
@@ -564,17 +570,24 @@ fn show_panel() {
     if let Err(e) = ui::set_chart_buttons(&buttons) {
         warn(format!("Cannot set the chart buttons: {e:?}"));
     }
-    let shown: Vec<FieldShow> = shown
-        .into_iter()
+    let shown: Vec<FieldShow> = list
+        .iter()
         .map(|f| FieldShow {
-            field: f.field,
+            field: f.field.clone(),
             look: field_look(f.look),
         })
         .collect();
-    match fields::show(&shown) {
-        // An app without the call yet draws by its own layer switches.
-        Ok(()) | Err(HostError::Unavailable(_)) => {}
-        Err(e) => warn(format!("Cannot draw the forecast: {e:?}")),
+    let ask = STATE.with(|s| {
+        let st = s.borrow();
+        needs_show(st.in_job, st.new_data, &list, st.last_shown.as_deref())
+    });
+    if ask {
+        match fields::show(&shown) {
+            // An app without the call yet draws by its own layer switches.
+            Ok(()) | Err(HostError::Unavailable(_)) => {}
+            Err(e) => warn(format!("Cannot draw the forecast: {e:?}")),
+        }
+        STATE.with(|s| s.borrow_mut().last_shown = Some(list));
     }
 }
 
@@ -630,6 +643,12 @@ fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
     refresh_saved();
     refresh_route();
     let new = text.ok().and_then(new_dataset);
+    STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.new_data = new.is_some();
+        // A question about what was saved before is no longer the same one.
+        st.delete_asking = false;
+    });
     update_view(|view, fields| {
         if let Some(source) = new.and_then(|id| source_of(&id)) {
             view.downloaded(&source, fields);
@@ -684,6 +703,7 @@ fn chart_press(panel: &str, node: &str, action: UiAction) {
             &mut st.view,
             &st.saved,
             &fields,
+            wall_ms(),
             &mut st.delete_asking,
         )
     });
@@ -867,8 +887,11 @@ impl Guest for Weather {
         // The structured answer goes into the panel's state; what goes back
         // to the engine is one short line, which the app shows on the job
         // chip when the panel is closed (or the reason, if it failed).
-        STATE.with(|s| s.borrow_mut().in_job = false);
         job_ended(job, &name, &result);
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            (st.in_job, st.new_data) = (false, false);
+        });
         match &result {
             Ok(Value::Text(t)) => panel::job_line(&name, Ok(t)),
             Ok(_) => Ok("Done".to_string()),
