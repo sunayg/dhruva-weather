@@ -433,23 +433,18 @@ struct Last {
     model: String,
     days: u32,
     wind_only: bool,
-    area: datasets::Area,
 }
 
 const LAST_FILE: &str = "last.json";
 
 fn save_last(a: &download::DownloadArgs) {
-    let Some(r) = a.area else { return };
+    if a.area.is_none() {
+        return;
+    }
     let last = Last {
         model: a.model.clone(),
         days: a.days,
         wind_only: download::params_text(&a.params) == "wind",
-        area: datasets::Area {
-            south: r.south,
-            west: r.west,
-            north: r.north,
-            east: r.east,
-        },
     };
     let Ok(text) = serde_json::to_vec(&last) else {
         return;
@@ -479,7 +474,7 @@ fn restore_panel() {
     STATE.with(|s| {
         let mut st = s.borrow_mut();
         if let Some(l) = last {
-            st.panel.recall(&l.model, l.days, l.wind_only, l.area);
+            st.panel.recall(&l.model, l.days, l.wind_only);
         }
         if let Some(a) = asked {
             st.panel.restore(&a);

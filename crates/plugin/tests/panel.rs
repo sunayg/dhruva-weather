@@ -230,15 +230,11 @@ fn area_defaults_to_route_when_active_else_pick() {
     press(&mut kit, "download");
     assert!(!has(&kit, "msg-0"));
     assert!(kit.started_jobs().is_empty());
-    // Picking sets it.
+    // Picking sets it. The box is not handed back: with none, the app takes
+    // what is on screen, so the panel never moves the chart to an old area.
     set_spain(&mut kit);
-    let n = node(&kit, "area");
-    match &n.kind {
-        UiKind::Area { at: Some(b), .. } => {
-            assert_eq!((b.south_deg, b.north_deg, b.west_deg, b.east_deg), SPAIN)
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(area_at(&kit).is_none());
+    assert_eq!(off(&kit, "download"), None);
     assert_eq!(said(&kit, "area"), "Area");
 
     // An active route: its box and 2°, "around route".
@@ -613,6 +609,14 @@ fn current_without_a_current_model_opens_get_with_one_chosen() {
     assert_eq!(options[*selected as usize], "SMOC");
 }
 
+/// The box the area item asks the chart to show.
+fn area_at(kit: &Kit) -> Option<GeoBox> {
+    match &node(kit, "area").kind {
+        UiKind::Area { at, .. } => *at,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A folder for a kit's data, empty at the start.
 fn folder(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("weather-{}-{name}", std::process::id()));
@@ -627,15 +631,8 @@ fn put(dir: &std::path::Path, name: &str, bytes: &[u8]) {
     std::fs::write(p, bytes).unwrap();
 }
 
-fn box_of(kit: &Kit) -> GeoBox {
-    match &node(kit, "area").kind {
-        UiKind::Area { at, .. } => (*at).expect("a box"),
-        other => panic!("{other:?}"),
-    }
-}
-
 #[test]
-fn after_a_kill_the_panel_has_the_area_and_resume() {
+fn after_a_kill_the_panel_offers_resume() {
     let dir = folder("kill");
     let asked = br#"{"model":"gfs","run":"2026122100","asked_ms":5,
         "area":{"south":44.0,"west":-6.0,"north":46.0,"east":-4.0},
@@ -644,9 +641,7 @@ fn after_a_kill_the_panel_has_the_area_and_resume() {
     let mut kit = plugin().data_dir(&dir).start().unwrap();
     assert_eq!(said(&kit, "model"), "GFS");
     assert_eq!(said(&kit, "days"), "3");
-    let b = box_of(&kit);
-    assert_eq!((b.south_deg, b.west_deg), (44.0, -6.0));
-    assert_eq!((b.north_deg, b.east_deg), (46.0, -4.0));
+    assert!(area_at(&kit).is_none(), "the panel opens for the view");
     assert!(has(&kit, "resume"));
     // Resume asks for that run; nothing is recorded, so it shows what it asked.
     kit.ui(PANEL, "resume", UiAction::Press).unwrap();
@@ -670,7 +665,7 @@ fn parts_from_0_1_1_without_a_request_are_dropped() {
 }
 
 #[test]
-fn the_area_and_model_last_used_come_back_after_a_restart() {
+fn a_restart_keeps_the_model_and_days_but_not_the_area() {
     let dir = folder("last");
     let mut kit = plugin().data_dir(&dir).start().unwrap();
     set_spain(&mut kit);
@@ -683,8 +678,9 @@ fn the_area_and_model_last_used_come_back_after_a_restart() {
     let kit = plugin().data_dir(&dir).start().unwrap();
     assert_eq!(said(&kit, "model"), model);
     assert_eq!(said(&kit, "days"), "3");
-    let b = box_of(&kit);
-    assert_eq!((b.south_deg, b.north_deg), (SPAIN.0, SPAIN.1));
+    // "No forecast here. Get it" must offer this place, not the last one.
+    assert!(area_at(&kit).is_none());
+    assert_eq!(off(&kit, "download").as_deref(), Some("Set area"));
     assert!(!has(&kit, "resume"));
     let _ = std::fs::remove_dir_all(&dir);
 }

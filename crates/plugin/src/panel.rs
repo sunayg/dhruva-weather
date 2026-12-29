@@ -494,26 +494,20 @@ impl PanelState {
         self.choose_model(id, download::catalogue());
     }
 
-    /// Takes up what was last asked for, after a restart.
-    pub fn recall(&mut self, model: &str, days: u32, wind_only: bool, area: SavedArea) {
+    /// Takes up what was last asked for, after a restart. Not its area: the
+    /// next forecast is for what is on screen then.
+    pub fn recall(&mut self, model: &str, days: u32, wind_only: bool) {
         let cat = download::catalogue();
         let Some(m) = cat.get(model) else { return };
         self.model = m.id.clone();
         self.days = days.clamp(1, max_days(m));
         self.wind_only = wind_only;
-        self.use_route = false;
-        self.drawn = Some(Region {
-            south: area.south,
-            north: area.north,
-            west: area.west,
-            east: area.east,
-        });
     }
 
     /// Shows a download the app was closed or killed in, to resume.
     pub fn restore(&mut self, asked: &Asked) {
         let r = &asked.request;
-        self.recall(&asked.model, r.days, r.params == "wind", r.area);
+        self.recall(&asked.model, r.days, r.params == "wind");
         let mut args = update_args(&asked.model, r);
         args.push(("run".to_string(), Value::Text(asked.run.clone())));
         self.report = Report {
@@ -1357,7 +1351,10 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
                     text::AREA
                 }
                 .to_string(),
-                at: st.area().map(|r| geo_box(&r)),
+                // Only the route's box moves the chart. With none, the app
+                // takes what is on screen: an old box handed back would
+                // jump the chart to it.
+                at: st.route.filter(|_| st.use_route).map(|r| geo_box(&r)),
             }),
             vec![],
         )

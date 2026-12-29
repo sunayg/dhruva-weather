@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- **Get forecast** opens for the place on screen, not the last area.
 - Wind starts with colours under the barbs.
 - A forecast that has run out says when it ended, with **Update** first.
 - A Wi-Fi sign-in page is named as that, not as a damaged file.
