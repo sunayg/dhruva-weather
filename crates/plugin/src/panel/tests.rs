@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::datasets::{DatasetIndex, Listing, SavedRequest};
-use sources::Catalogue;
 use std::collections::HashSet;
 
 const NOW: i64 = 1_800_000_000_000; // a Thursday, UTC
@@ -194,116 +193,6 @@ fn ended(st: &mut PanelState, name: &str, j: serde_json::Value) {
 // ---------------------------------------------------------------- the wording table
 
 #[test]
-fn headings_and_defaults_use_the_table_words() {
-    let st = PanelState::default();
-    let t = tree(&st);
-    assert_eq!(text_of(&t, ids::GET), "Get forecast");
-    assert_eq!(text_of(&t, ids::SAVED), "Saved");
-    assert_eq!(text_of(&t, ids::AREA), "Area");
-    assert_eq!(text_of(&t, ids::MODEL), "GFS 0.25° (NOAA)");
-    assert_eq!(text_of(&t, ids::MODEL_NOTE), "0.25° · 16 days · NOAA");
-    assert_eq!(text_of(&t, ids::LENGTH), "Length (days)");
-    assert_eq!(length(&t), (3.0, 16.0));
-    assert_eq!(text_of(&t, ids::MORE), "More");
-    assert_eq!(text_of(&t, ids::DOWNLOAD), "Download");
-    assert_eq!(text_of(&t, ids::OPEN_FILE), "Open file…");
-    // No area: no size yet, and the area widget says "Not set" itself.
-    assert!(!has(&t, ids::SIZE));
-    match &find(&t, ids::AREA).unwrap().kind {
-        UiKind::Area(a) => assert!(a.at.is_none()),
-        _ => panic!("an area widget"),
-    }
-}
-
-/// The length slider's value and top.
-fn length(n: &Node) -> (f64, f64) {
-    match &find(n, ids::LENGTH).unwrap().kind {
-        UiKind::Number(x) => (x.value, x.max),
-        _ => panic!("a number"),
-    }
-}
-
-#[test]
-fn the_length_shows_its_value_once_and_never_offers_more_than_the_model() {
-    let mut st = PanelState::default();
-    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
-    let t = tree(&st);
-    assert_eq!(text_of(&t, ids::LENGTH), "Length (days)");
-    assert_eq!(length(&t).0, 1.0);
-    // A model that goes one day offers one day, and no slider.
-    let one = Catalogue::parse(
-        r#"[[model]]
-id = "x"
-server = "bosun"
-title = "X"
-resolution_deg = 0.25
-max_hours = 24
-steps_h = [3]
-fields = 5
-licence_text = "X"
-group = "wind"
-community = true
-"#,
-    )
-    .unwrap();
-    let inp1 = Inputs {
-        cat: &one,
-        ask_above_mb: 10.0,
-        now_ms: NOW,
-    };
-    let mut st = PanelState::default();
-    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp1);
-    let t = render(&st, &inp1);
-    match &find(&t, ids::LENGTH).unwrap().kind {
-        UiKind::Number(x) => assert_eq!((x.max, x.slider), (1.0, false)),
-        _ => panic!("a number"),
-    }
-}
-
-#[test]
-fn size_and_privacy_lines() {
-    let mut st = PanelState::default();
-    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
-    let t = tree(&st);
-    let size = text_of(&t, ids::SIZE);
-    assert!(
-        size.starts_with("About ") && size.ends_with(" MB"),
-        "{size}"
-    );
-    assert_eq!(text_of(&t, ids::PRIVACY), "NOAA sees the area");
-    // A community server's model names its server.
-    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
-    let t = tree(&st);
-    assert_eq!(text_of(&t, ids::PRIVACY), "grib.bosun.io sees the area");
-    assert_eq!(
-        text_of(&t, ids::MODEL_NOTE),
-        "0.25° · 15 days · ECMWF IFS, CC BY 4.0 · community server"
-    );
-}
-
-#[test]
-fn more_opens_step_and_parameters_for_noaa_only() {
-    let mut st = PanelState::default();
-    let t = tree(&st);
-    for id in [ids::STEP, ids::GUST, ids::PRESSURE, ids::WAVES, ids::RAIN] {
-        assert!(!has(&t, id), "{id} is closed");
-    }
-    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-    let t = tree(&st);
-    assert_eq!(text_of(&t, ids::STEP), "Every 3 h");
-    assert_eq!(text_of(&t, ids::GUST), "Gusts");
-    assert_eq!(text_of(&t, ids::PRESSURE), "Pressure");
-    assert_eq!(text_of(&t, ids::WAVES), "Waves");
-    assert_eq!(text_of(&t, ids::RAIN), "Rain");
-    // Bosun sends its whole set: no More at all.
-    st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
-    let t = tree(&st);
-    for id in [ids::MORE, ids::STEP, ids::GUST, ids::RAIN] {
-        assert!(!has(&t, id), "{id} is NOAA only");
-    }
-}
-
-#[test]
 fn models_wind_first_then_currents_and_gfs_is_chosen() {
     let st = PanelState::default();
     let t = tree(&st);
@@ -328,7 +217,7 @@ fn models_wind_first_then_currents_and_gfs_is_chosen() {
             .all(|m| m.group == Group::Currents)
     );
     assert_eq!(models[c.selected as usize].id, "gfs");
-    assert_eq!(c.options[c.selected as usize], "GFS 0.25° (NOAA)");
+    assert_eq!(c.options[c.selected as usize], "GFS");
 }
 
 #[test]
@@ -336,7 +225,7 @@ fn the_ask_says_the_size_and_offers_download_or_cancel() {
     let mut st = PanelState::default();
     st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
     drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    choose_days(&mut st, "5");
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     assert!(matches!(e, Effect::None), "nothing starts before the yes");
     let t = tree(&st);
@@ -612,13 +501,13 @@ fn saved_rows_footer_and_marks() {
     st.set_saved(view(vec![e, g], &[&id_g], 200.0));
     let t = tree(&st);
     let row = format!("{}{id_g}", ids::DS);
-    assert_eq!(text_of(&t, &format!("{row}-title")), "GFS 0.25°");
+    assert_eq!(text_of(&t, &format!("{row}-title")), "GFS");
     assert_eq!(
         text_of(&t, &format!("{row}-info")),
         "06Z · 3 h ago · 8.4 MB · loaded"
     );
     let other = "ds-ecmwf0p25-2026121800-bbbbbbbb";
-    assert_eq!(text_of(&t, &format!("{other}-title")), "ECMWF IFS 0.25°");
+    assert_eq!(text_of(&t, &format!("{other}-title")), "ECMWF");
     assert_eq!(
         text_of(&t, &format!("{other}-info")),
         "00Z · 3 d ago · 41 MB"
@@ -637,7 +526,7 @@ fn over_the_limit_offers_the_oldest_one_that_is_not_shown() {
     let t = tree(&st);
     assert_eq!(
         text_of(&t, ids::OFFER),
-        "Over 40 MB. Delete oldest (ECMWF IFS 00Z, 41 MB)?"
+        "Over 40 MB. Delete oldest (ECMWF 00Z, 41 MB)?"
     );
     assert_eq!(text_of(&t, ids::OFFER_DELETE), "Delete");
     let (name, args) = start(st.handle(ids::OFFER_DELETE, UiAction::Press, &inp()));
@@ -704,28 +593,6 @@ fn the_area_is_the_route_when_there_is_one_else_the_widget() {
     assert!(arg(&args, "around_route").is_none());
     assert!(matches!(arg(&args, "west"), Some(Value::Float(w)) if *w == -12.0));
     assert!(matches!(arg(&args, "north"), Some(Value::Float(n)) if *n == 46.0));
-    // Drawing an area replaces the route, and a route never replaces it.
-    drawn(&mut st, 10.0, 12.0, 20.0, 22.0);
-    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
-    st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
-    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
-    st.set_route(None);
-    assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
-    assert!(!has(&tree(&st), ids::USE_ROUTE));
-    // "Use route" goes back, only while a route is active.
-    st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
-    assert_eq!(text_of(&tree(&st), ids::USE_ROUTE), "Use route");
-    st.handle(ids::USE_ROUTE, UiAction::Press, &inp());
-    let t = tree(&st);
-    assert_eq!(text_of(&t, ids::AREA), "Area · around route");
-    assert!(!has(&t, ids::USE_ROUTE), "nothing to go back from");
-    // No route and nothing drawn: not set.
-    let mut st = PanelState::default();
-    st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
-    st.set_route(None);
-    assert!(
-        matches!(&find(&tree(&st), ids::AREA).unwrap().kind, UiKind::Area(a) if a.at.is_none())
-    );
 }
 
 #[test]
@@ -751,28 +618,11 @@ fn download_without_an_area_is_off_and_starts_nothing() {
 }
 
 #[test]
-fn a_small_download_starts_at_once_with_the_choices() {
-    let mut st = PanelState::default();
-    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
-    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-    st.handle(ids::RAIN, UiAction::SetBool(false), &inp());
-    st.handle(ids::STEP, UiAction::SetChoice(2), &inp());
-    st.handle(ids::LENGTH, UiAction::SetNumber(2.0), &inp());
-    let (name, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
-    assert_eq!(name, "download");
-    assert!(matches!(arg(&args, "model"), Some(Value::Text(m)) if m == "gfs"));
-    assert!(matches!(arg(&args, "days"), Some(Value::Int(2))));
-    assert!(matches!(arg(&args, "step_h"), Some(Value::Int(6))));
-    assert!(matches!(arg(&args, "params"), Some(Value::Text(p)) if p == "gust,pressure,waves"));
-    assert!(arg(&args, "confirmed").is_none());
-}
-
-#[test]
 fn the_yes_starts_the_confirmed_download_and_cancel_drops_the_ask() {
     let mut st = PanelState::default();
     st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
     drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    choose_days(&mut st, "5");
     st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     st.handle(ids::ASK_NO, UiAction::Press, &inp());
     let t = tree(&st);
@@ -806,25 +656,6 @@ fn open_file_starts_its_job() {
 }
 
 #[test]
-fn a_new_model_keeps_length_and_step_inside_what_it_can_do() {
-    let mut st = PanelState::default();
-    st.handle(ids::LENGTH, UiAction::SetNumber(16.0), &inp());
-    assert_eq!(length(&tree(&st)).0, 16.0);
-    // ARPEGE goes four days.
-    let models = ordered_models(download::catalogue());
-    let i = models.iter().position(|m| m.id == "arpege0p25").unwrap();
-    st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
-    assert_eq!(length(&tree(&st)).0, 4.0);
-    // AIFS has only 6 h.
-    let i = models.iter().position(|m| m.id == "ecmwfaifs0p25").unwrap();
-    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
-    st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
-    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
-    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
-    assert!(matches!(arg(&args, "step_h"), Some(Value::Int(6))));
-}
-
-#[test]
 fn use_gfs_chooses_gfs_and_clears_the_failure() {
     let mut st = PanelState::default();
     st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
@@ -840,7 +671,7 @@ fn use_gfs_chooses_gfs_and_clears_the_failure() {
     assert_eq!(st.model_id(), "gfs");
     let t = tree(&st);
     assert!(!has(&t, ids::USE_GFS) && !has(&t, "msg-0"));
-    assert_eq!(text_of(&t, ids::MODEL), "GFS 0.25° (NOAA)");
+    assert_eq!(text_of(&t, ids::MODEL), "GFS");
 }
 
 #[test]
@@ -927,8 +758,8 @@ fn ids_stay_unique_and_short_in_every_state() {
     states.push(("fresh".into(), st.clone()));
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
     states.push(("route".into(), st.clone()));
-    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-    states.push(("more".into(), st.clone()));
+    st.handle(ids::WIND_ONLY, UiAction::SetBool(true), &inp());
+    states.push(("wind only".into(), st.clone()));
     st.set_saved(view(rows.clone(), &[&id_g], 40.0));
     states.push(("saved and offer".into(), st.clone()));
     st.handle(&format!("del-{id_g}"), UiAction::Press, &inp());
@@ -936,7 +767,7 @@ fn ids_stay_unique_and_short_in_every_state() {
     let mut ask = PanelState::default();
     ask.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
     drawn(&mut ask, 15.0, 65.0, -70.0, -20.0);
-    ask.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    choose_days(&mut ask, "5");
     ask.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     states.push(("ask".into(), ask));
     let mut run = PanelState::default();
@@ -975,12 +806,12 @@ fn ids_stay_unique_and_short_in_every_state() {
     let mut s = PanelState::default();
     s.set_saved(view(many, &[], 20.0));
     states.push(("many".into(), s));
-    // "Use route" (a route and a drawn area), and a failed delete's line.
+    // A route and a view, and a failed delete's line.
     let mut s = PanelState::default();
     s.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
     drawn(&mut s, 10.0, 12.0, 20.0, 22.0);
-    assert!(has(&tree(&s), ids::USE_ROUTE));
-    states.push(("use route".into(), s.clone()));
+    assert!(has(&tree(&s), ids::WHERE));
+    states.push(("route and view".into(), s.clone()));
     s.set_saved(view(rows.clone(), &[], 200.0));
     s.job_ended(
         1,
@@ -1017,8 +848,9 @@ fn files_without_a_model_keep_their_name() {
 fn no_text_is_longer_than_the_table_needs() {
     let mut st = PanelState::default();
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
-    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-    for w in words(&tree(&st)) {
+    // The model's about line is the one place for sentences.
+    let about = text_of(&tree(&st), ids::MODEL_NOTE);
+    for w in words(&tree(&st)).into_iter().filter(|w| *w != about) {
         assert!(w.split(' ').count() <= 6, "{w:?} is long");
         assert!(!w.contains("Please") && !w.ends_with('.'), "{w:?}");
     }
@@ -1030,7 +862,7 @@ fn big_ecmwf() -> PanelState {
     let mut st = PanelState::default();
     st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
     drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(5.0), &inp());
+    choose_days(&mut st, "5");
     st
 }
 
@@ -1043,27 +875,18 @@ fn low() -> Inputs<'static> {
 
 #[test]
 fn the_ask_goes_when_a_choice_changes_and_a_bigger_download_is_asked_again() {
-    // The parameters change the size: every toggle drops the ask.
-    for toggle in [ids::GUST, ids::PRESSURE, ids::WAVES, ids::RAIN] {
-        let mut st = PanelState::default();
-        drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-        st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
-        st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-        st.handle(ids::DOWNLOAD, UiAction::Press, &low());
-        assert!(has(&tree(&st), ids::ASK), "{toggle}: asked");
-        st.handle(toggle, UiAction::SetBool(false), &inp());
-        assert!(!has(&tree(&st), ids::ASK), "{toggle}: the ask is gone");
-    }
-    // A change the panel did not see is sized again on the yes: a bigger
-    // download is asked again, never started on the old yes.
+    // "Wind only" changes the size: it drops the ask.
     let mut st = PanelState::default();
     drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
-    st.handle(ids::MORE, UiAction::SetBool(true), &inp());
-    st.handle(ids::WAVES, UiAction::SetBool(false), &inp());
+    st.handle(ids::DOWNLOAD, UiAction::Press, &low());
+    assert!(has(&tree(&st), ids::ASK), "asked");
+    st.handle(ids::WIND_ONLY, UiAction::SetBool(true), &inp());
+    assert!(!has(&tree(&st), ids::ASK), "the ask is gone");
+    // A change the panel did not see is sized again on the yes: a bigger
+    // download is asked again, never started on the old yes.
     st.handle(ids::DOWNLOAD, UiAction::Press, &low());
     let asked = text_of(&tree(&st), ids::ASK);
-    st.params.waves = true;
+    st.wind_only = false;
     let e = st.handle(ids::ASK_YES, UiAction::Press, &low());
     assert!(matches!(e, Effect::None), "bigger: asked again");
     assert_ne!(text_of(&tree(&st), ids::ASK), asked);
@@ -1100,7 +923,7 @@ fn a_changed_route_never_swaps_the_area_under_a_press() {
     // The yes of an ask, too.
     let mut st = big_ecmwf();
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
-    st.handle(ids::USE_ROUTE, UiAction::Press, &inp());
+    st.handle(ids::WHERE, UiAction::SetChoice(1), &inp());
     st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     st.mark_shown();
     st.set_route(Some(region(10.0, 14.0, 0.0, 4.0)));
@@ -1147,8 +970,8 @@ fn a_press_that_waited_for_a_job_starts_nothing() {
         st.handle(ids::ASK_YES, UiAction::Press, &soon),
         Effect::None
     ));
-    st.handle(ids::LENGTH, UiAction::SetNumber(2.0), &soon);
-    assert_eq!(length(&tree(&st)).0, 2.0);
+    choose_days(&mut st, "2");
+    assert_eq!(text_of(&tree(&st), ids::DAYS), "2");
 }
 
 #[test]
@@ -1195,11 +1018,12 @@ fn nothing_is_off_when_a_download_can_start() {
     for n in nodes(&t) {
         assert_eq!(n.off, None, "{} is off", n.id);
     }
-    assert!(n_hints_empty(&t));
-}
-
-fn n_hints_empty(t: &Node) -> bool {
-    nodes(t).iter().all(|n| n.hints.is_empty())
+    // The only hint is the area's: the app picks it on the chart.
+    assert!(
+        nodes(&t)
+            .iter()
+            .all(|n| n.hints.is_empty() || n.id == ids::AREA)
+    );
 }
 
 #[test]
@@ -1266,12 +1090,12 @@ fn resume_and_delete_oldest_are_off_busy_too() {
 fn a_size_over_the_limit_says_too_big_and_download_is_off() {
     let mut st = PanelState::default();
     drawn(&mut st, 15.0, 65.0, -70.0, -20.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(16.0), &inp());
+    choose_days(&mut st, "10");
     let t = tree(&st);
-    assert_eq!(text_of(&t, ids::SIZE), "Too big: smaller area");
+    assert_eq!(text_of(&t, ids::DOWNLOAD), "Get forecast");
     assert_eq!(
         off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Too big: smaller area")
+        Some("Too big: zoom in")
     );
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     assert!(matches!(e, Effect::None));
@@ -1285,7 +1109,7 @@ fn a_request_the_planner_refuses_turns_download_off_with_a_short_phrase() {
     let mut st = PanelState::default();
     st.handle(ids::MODEL, UiAction::SetChoice(0), &inp());
     drawn(&mut st, -60.0, 60.0, -90.0, 90.0);
-    st.handle(ids::LENGTH, UiAction::SetNumber(3.0), &inp());
+    choose_days(&mut st, "3");
     let t = tree(&st);
     assert_eq!(
         off_of(&t, ids::DOWNLOAD).as_deref(),
@@ -1298,8 +1122,8 @@ fn a_request_the_planner_refuses_turns_download_off_with_a_short_phrase() {
     );
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
     assert!(matches!(e, Effect::None));
-    // A shorter forecast is taken.
-    st.handle(ids::LENGTH, UiAction::SetNumber(1.0), &inp());
+    // A smaller area is taken.
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
     assert_eq!(off_of(&tree(&st), ids::DOWNLOAD), None);
 }
 
@@ -1307,10 +1131,10 @@ fn a_request_the_planner_refuses_turns_download_off_with_a_short_phrase() {
 fn a_size_the_job_would_take_still_shows_its_megabytes() {
     let st = big_ecmwf();
     let t = tree(&st);
-    let size = text_of(&t, ids::SIZE);
+    let words_ = text_of(&t, ids::DOWNLOAD);
     assert!(
-        size.starts_with("About ") && size.ends_with(" MB"),
-        "{size}"
+        words_.starts_with("Get forecast, ") && words_.ends_with(" MB"),
+        "{words_}"
     );
     assert_eq!(off_of(&t, ids::DOWNLOAD), None, "above 10 MB only asks");
 }
@@ -1375,7 +1199,7 @@ fn a_finished_download_says_what_is_ready() {
             serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
                 "on_chart":[{"label":"Wind"}]})
         ),
-        Ok("GFS 0.25° 06Z ready".to_string())
+        Ok("GFS 06Z ready".to_string())
     );
     assert_eq!(
         line(
@@ -1599,4 +1423,169 @@ fn a_silent_server_is_named() {
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "ECMWF is not answering");
     assert_eq!(text_of(&t, ids::USE_GFS), "Use NOAA GFS");
+}
+
+// ---------------------------------------------------------------- the short panel
+
+fn options(n: &Node, id: &str) -> Vec<String> {
+    match &find(n, id).unwrap_or_else(|| panic!("no node {id}")).kind {
+        UiKind::Choice(c) => c.options.clone(),
+        other => panic!("{id} is no choice: {:?}", std::mem::discriminant(other)),
+    }
+}
+
+fn choose_days(st: &mut PanelState, days: &str) {
+    let i = options(&tree(st), ids::DAYS)
+        .iter()
+        .position(|o| o == days)
+        .unwrap_or_else(|| panic!("no {days}"));
+    st.handle(ids::DAYS, UiAction::SetChoice(i as u32), &inp());
+}
+
+fn model_at(st: &mut PanelState, id: &str) {
+    let i = ordered_models(download::catalogue())
+        .iter()
+        .position(|m| m.id == id)
+        .unwrap();
+    st.handle(ids::MODEL, UiAction::SetChoice(i as u32), &inp());
+}
+
+fn route() -> Region {
+    region(40.0, 46.0, -12.0, -4.0)
+}
+
+#[test]
+fn the_panel_has_at_most_seven_items_before_saved() {
+    let mut st = PanelState::default();
+    st.set_route(Some(route()));
+    let t = tree(&st);
+    let get = &find(&t, ids::GET).unwrap().children;
+    let ids_: Vec<&str> = get.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        ids_,
+        [
+            "area",
+            "where",
+            "model",
+            "model-note",
+            "days",
+            "wind-only",
+            "actions"
+        ]
+    );
+    for gone in [
+        "more", "step", "gust", "pressure", "waves", "rain", "length",
+    ] {
+        assert!(!has(&t, gone), "{gone}");
+    }
+}
+
+#[test]
+fn the_area_asks_the_app_for_the_view() {
+    let t = tree(&PanelState::default());
+    assert_eq!(
+        find(&t, ids::AREA).unwrap().hints,
+        vec![("area".to_string(), "view".to_string())]
+    );
+}
+
+#[test]
+fn opening_with_a_route_starts_around_route_and_a_set_area_switches_to_this_view() {
+    let mut st = PanelState::default();
+    assert!(!has(&tree(&st), ids::WHERE), "no route, no choice");
+    st.set_route(Some(route()));
+    let t = tree(&st);
+    assert_eq!(options(&t, ids::WHERE), ["This view", "Around route"]);
+    assert_eq!(text_of(&t, ids::WHERE), "Around route");
+    assert_eq!(st.area(), Some(route()));
+    drawn(&mut st, 50.0, 52.0, 0.0, 2.0);
+    assert_eq!(text_of(&tree(&st), ids::WHERE), "This view");
+    assert_eq!(st.area(), Some(region(50.0, 52.0, 0.0, 2.0)));
+    st.handle(ids::WHERE, UiAction::SetChoice(1), &inp());
+    assert_eq!(st.area(), Some(route()));
+    st.handle(ids::WHERE, UiAction::SetChoice(0), &inp());
+    assert_eq!(st.area(), Some(region(50.0, 52.0, 0.0, 2.0)));
+}
+
+#[test]
+fn the_button_says_the_size_and_too_big_says_zoom_in() {
+    let mut st = PanelState::default();
+    let t = tree(&st);
+    assert_eq!(text_of(&t, ids::DOWNLOAD), "Get forecast");
+    assert_eq!(off_of(&t, ids::DOWNLOAD).as_deref(), Some("Set area"));
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let label = text_of(&tree(&st), ids::DOWNLOAD);
+    assert!(
+        label.starts_with("Get forecast, ") && label.ends_with(" MB"),
+        "{label}"
+    );
+    drawn(&mut st, -60.0, 60.0, -170.0, 170.0);
+    choose_days(&mut st, "10");
+    let t = tree(&st);
+    assert_eq!(
+        off_of(&t, ids::DOWNLOAD).as_deref(),
+        Some("Too big: zoom in")
+    );
+}
+
+#[test]
+fn days_fall_back_to_the_most_the_model_has() {
+    let mut st = PanelState::default();
+    let t = tree(&st);
+    assert_eq!(options(&t, ids::DAYS), ["2", "3", "5", "7", "10"]);
+    assert_eq!(text_of(&t, ids::DAYS), "3");
+    choose_days(&mut st, "10");
+    model_at(&mut st, "arpege0p25");
+    let t = tree(&st);
+    assert_eq!(options(&t, ids::DAYS), ["2", "3", "4"]);
+    assert_eq!(text_of(&t, ids::DAYS), "4");
+}
+
+#[test]
+fn every_model_has_a_short_name_and_an_about_line() {
+    for m in download::catalogue().models() {
+        assert!(
+            !m.short.is_empty() && m.short.chars().count() <= 12,
+            "{}: {:?}",
+            m.id,
+            m.short
+        );
+        assert!(!m.about.is_empty() && m.about.len() <= 120, "{}", m.id);
+    }
+    let t = tree(&PanelState::default());
+    assert_eq!(text_of(&t, ids::MODEL), "GFS");
+    assert_eq!(options(&t, ids::MODEL)[0], "ECMWF");
+    assert_eq!(
+        text_of(&t, ids::MODEL_NOTE),
+        "American, 0.25°, up to 16 days. From NOAA. nomads.ncep.noaa.gov sees the area."
+    );
+}
+
+#[test]
+fn wind_only_is_for_noaa_and_asks_for_wind_alone() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert!(
+        matches!(arg(&args, "params"), Some(Value::Text(p)) if p == "gust,pressure,waves,rain")
+    );
+    st.handle(ids::WIND_ONLY, UiAction::SetBool(true), &inp());
+    let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+    assert!(matches!(arg(&args, "params"), Some(Value::Text(p)) if p == "wind"));
+    model_at(&mut st, "ecmwf0p25");
+    assert!(!has(&tree(&st), ids::WIND_ONLY));
+}
+
+#[test]
+fn the_step_is_3_h_or_6_h_for_aifs() {
+    for (model, step) in [("gfs", 3), ("ecmwf0p25", 3), ("ecmwfaifs0p25", 6)] {
+        let mut st = PanelState::default();
+        drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+        model_at(&mut st, model);
+        let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
+        assert!(
+            matches!(arg(&args, "step_h"), Some(Value::Int(h)) if *h == step),
+            "{model}"
+        );
+    }
 }

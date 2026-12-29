@@ -26,15 +26,10 @@ pub mod ids {
     pub const AREA: &str = "area";
     pub const MODEL: &str = "model";
     pub const MODEL_NOTE: &str = "model-note";
-    pub const LENGTH: &str = "length";
-    pub const MORE: &str = "more";
-    pub const STEP: &str = "step";
-    pub const GUST: &str = "gust";
-    pub const PRESSURE: &str = "pressure";
-    pub const WAVES: &str = "waves";
-    pub const RAIN: &str = "rain";
-    pub const SIZE: &str = "size";
-    pub const PRIVACY: &str = "privacy";
+    /// "This view" or "Around route"; only with an active route.
+    pub const WHERE: &str = "where";
+    pub const DAYS: &str = "days";
+    pub const WIND_ONLY: &str = "wind-only";
     pub const PROGRESS: &str = "progress";
     pub const ASK: &str = "ask";
     pub const ASK_ROW: &str = "ask-row";
@@ -45,7 +40,6 @@ pub mod ids {
     pub const OPEN_FILE: &str = "open-file";
     pub const RESUME: &str = "resume";
     pub const USE_GFS: &str = "use-gfs";
-    pub const USE_ROUTE: &str = "use-route";
     pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
@@ -72,15 +66,13 @@ pub mod text {
     pub const SAVED: &str = "Saved";
     pub const AREA: &str = "Area";
     pub const AREA_ROUTE: &str = "Area · around route";
+    pub const WHERE: &str = "Where";
+    pub const THIS_VIEW: &str = "This view";
+    pub const AROUND_ROUTE: &str = "Around route";
     pub const MODEL: &str = "Model";
-    pub const LENGTH: &str = "Length (days)";
-    pub const USE_ROUTE: &str = "Use route";
-    pub const MORE: &str = "More";
-    pub const STEP: &str = "Step";
-    pub const GUSTS: &str = "Gusts";
-    pub const PRESSURE: &str = "Pressure";
-    pub const WAVES: &str = "Waves";
-    pub const RAIN: &str = "Rain";
+    pub const DAYS: &str = "Days ahead";
+    pub const WIND_ONLY: &str = "Wind only";
+    pub const GET_BUTTON: &str = "Get forecast";
     pub const DOWNLOAD: &str = "Download";
     pub const OPEN_FILE: &str = "Open file…";
     pub const CANCEL: &str = "Cancel";
@@ -203,27 +195,21 @@ pub struct SavedView {
     pub offer: Option<OfferView>,
 }
 
+/// "ECMWF" for a model's title; anything else as it is.
+fn short_name(title: &str) -> String {
+    download::catalogue()
+        .models()
+        .iter()
+        .find(|m| m.title == title)
+        .map_or_else(|| title.to_string(), |m| m.short.clone())
+}
+
 fn title_of(index: &DatasetIndex) -> String {
     if index.model.is_some() {
-        short_title(&index.name)
+        short_name(&index.name)
     } else {
         index.name.clone()
     }
-}
-
-/// "GFS 0.25° (NOAA)" is "GFS 0.25°".
-fn short_title(title: &str) -> String {
-    title.split_once(" (").map_or(title, |(h, _)| h).to_string()
-}
-
-/// "GFS 0.25° (NOAA)" is "GFS": no resolution, no extra.
-fn base_name(title: &str) -> String {
-    let t = short_title(title);
-    let mut words: Vec<&str> = t.split(' ').collect();
-    if words.len() > 1 && words.last().is_some_and(|w| w.ends_with('°')) {
-        words.pop();
-    }
-    words.join(" ")
 }
 
 fn run_hour(index: &DatasetIndex) -> Option<u32> {
@@ -275,7 +261,7 @@ impl SavedView {
         let offer = keep.offer.and_then(|o| {
             let s = listing.datasets.iter().find(|s| s.index.id == o.dataset)?;
             let name = if s.index.model.is_some() {
-                base_name(&s.index.name)
+                short_name(&s.index.name)
             } else {
                 s.index.name.clone()
             };
@@ -307,10 +293,11 @@ impl SavedView {
 pub struct PanelState {
     model: String,
     days: u32,
-    more: bool,
-    step_h: u32,
-    params: ParamSet,
-    /// The box the person drew or typed.
+    /// NOAA only: leave out all but the wind, for a slow link.
+    wind_only: bool,
+    /// Around the route rather than the view, while there is a route.
+    use_route: bool,
+    /// The view's box, as the app sent it (or the one typed).
     drawn: Option<Region>,
     /// The box around the active route, with its margin.
     route: Option<Region>,
@@ -337,9 +324,8 @@ impl Default for PanelState {
         PanelState {
             model: GFS_MODEL.to_string(),
             days: 3,
-            more: false,
-            step_h: 3,
-            params: ParamSet::default(),
+            wind_only: false,
+            use_route: true,
             drawn: None,
             route: None,
             ask: None,
@@ -366,8 +352,18 @@ fn max_days(m: &Model) -> u32 {
     (m.max_hours / 24).max(1)
 }
 
-/// The step a community server's request is made with: it has no choice.
-fn community_step(m: &Model) -> u32 {
+/// The lengths offered, cut to what the model has.
+fn day_options(m: &Model) -> Vec<u32> {
+    let max = max_days(m);
+    let mut v: Vec<u32> = [2, 3, 5, 7, 10].into_iter().filter(|d| *d <= max).collect();
+    if max < 10 && v.last() != Some(&max) {
+        v.push(max);
+    }
+    v
+}
+
+/// The step every request is made with: 3 h, or the model's own (AIFS, 6 h).
+fn step_of(m: &Model) -> u32 {
     if m.steps_h.contains(&3) {
         3
     } else {
@@ -405,8 +401,8 @@ impl PanelState {
         }
     }
 
-    /// The active route's box changed (or there is none). A drawn area is
-    /// never dropped for it: "Use route" goes back.
+    /// The active route's box changed (or there is none). The view's box is
+    /// never dropped for it.
     pub fn set_route(&mut self, route: Option<Region>) {
         self.route = route;
     }
@@ -426,13 +422,17 @@ impl PanelState {
         self.ended_ms = Some(now_ms);
     }
 
-    /// The area in use: the one drawn, else the route's.
+    /// The area in use: around the route, or the view's.
     pub fn area(&self) -> Option<Region> {
-        self.drawn.or(self.route)
+        if self.around_route() {
+            self.route
+        } else {
+            self.drawn
+        }
     }
 
     fn around_route(&self) -> bool {
-        self.drawn.is_none() && self.route.is_some()
+        self.use_route && self.route.is_some()
     }
 
     pub fn is_running(&self) -> bool {
@@ -455,9 +455,6 @@ impl PanelState {
         let Some(m) = cat.get(id) else { return };
         self.model = m.id.clone();
         self.days = self.days.clamp(1, max_days(m));
-        if !m.steps_h.contains(&self.step_h) {
-            self.step_h = community_step(m);
-        }
         self.report = Report::default();
         self.ask = None;
     }
@@ -481,16 +478,11 @@ impl PanelState {
                 a.push((n.to_string(), Value::Float(v)));
             }
         }
+        a.push(("step_h".to_string(), Value::Int(i64::from(step_of(m)))));
         if m.server == Server::Nomads {
-            a.push(("step_h".to_string(), Value::Int(i64::from(self.step_h))));
             a.push((
                 "params".to_string(),
-                Value::Text(download::params_text(&self.params)),
-            ));
-        } else {
-            a.push((
-                "step_h".to_string(),
-                Value::Int(i64::from(community_step(m))),
+                Value::Text(download::params_text(&self.params())),
             ));
         }
         if confirmed {
@@ -499,16 +491,33 @@ impl PanelState {
         a
     }
 
+    /// What is asked of NOAA besides wind.
+    fn params(&self) -> ParamSet {
+        let on = !self.wind_only;
+        ParamSet {
+            gust: on,
+            pressure: on,
+            waves: on,
+            rain: on,
+        }
+    }
+
     /// The request the choices make, when there is an area.
     fn request(&self, cat: &Catalogue) -> Option<sources::Request> {
         let m = self.model(cat);
         let area = self.area()?;
-        let (step, params) = if m.server == Server::Nomads {
-            (self.step_h, self.params)
+        let params = if m.server == Server::Nomads {
+            self.params()
         } else {
-            (community_step(m), ParamSet::default())
+            ParamSet::default()
         };
-        Some(download::make_request(m, area, self.days, step, params))
+        Some(download::make_request(
+            m,
+            area,
+            self.days,
+            step_of(m),
+            params,
+        ))
     }
 
     /// About how big the download is, in MB.
@@ -540,6 +549,7 @@ impl PanelState {
         match (node, &action) {
             (ids::AREA, UiAction::SetArea(b)) => {
                 self.drawn = Some(region_of(b));
+                self.use_route = false;
                 self.ask = None;
             }
             (ids::MODEL, UiAction::SetChoice(i)) => {
@@ -548,32 +558,18 @@ impl PanelState {
                     self.choose_model(&id, cat);
                 }
             }
-            (ids::LENGTH, UiAction::SetNumber(v)) if v.is_finite() => {
-                let max = max_days(self.model(cat));
-                self.days = (v.round().max(1.0) as u32).clamp(1, max);
+            (ids::WHERE, UiAction::SetChoice(i)) => {
+                self.use_route = *i == 1;
                 self.ask = None;
             }
-            (ids::MORE, UiAction::SetBool(on)) => self.more = *on,
-            (ids::STEP, UiAction::SetChoice(i)) => {
-                if let Some(h) = self.model(cat).steps_h.get(*i as usize) {
-                    self.step_h = *h;
+            (ids::DAYS, UiAction::SetChoice(i)) => {
+                if let Some(d) = day_options(self.model(cat)).get(*i as usize) {
+                    self.days = *d;
                     self.ask = None;
                 }
             }
-            (ids::GUST, UiAction::SetBool(on)) => {
-                self.params.gust = *on;
-                self.ask = None;
-            }
-            (ids::PRESSURE, UiAction::SetBool(on)) => {
-                self.params.pressure = *on;
-                self.ask = None;
-            }
-            (ids::WAVES, UiAction::SetBool(on)) => {
-                self.params.waves = *on;
-                self.ask = None;
-            }
-            (ids::RAIN, UiAction::SetBool(on)) => {
-                self.params.rain = *on;
+            (ids::WIND_ONLY, UiAction::SetBool(on)) => {
+                self.wind_only = *on;
                 self.ask = None;
             }
             _ if !press => {}
@@ -589,10 +585,6 @@ impl PanelState {
             // The area changed (the route) since it was shown: show it first.
             (ids::DOWNLOAD | ids::ASK_YES, _)
                 if self.shown.is_some_and(|k| k != self.area_key()) => {}
-            (ids::USE_ROUTE, _) => {
-                self.drawn = None;
-                self.ask = None;
-            }
             // Off (no area, too big): a press that crossed an update.
             (ids::DOWNLOAD, _) if self.download_off(inp).is_some() => {}
             (ids::DOWNLOAD, _) => {
@@ -693,6 +685,9 @@ impl PanelState {
         self.ask = None;
         if name == "download" {
             self.started = Some(args);
+            // The next forecast starts from what is on screen then.
+            self.drawn = None;
+            self.use_route = true;
         }
     }
 
@@ -929,7 +924,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                 r.lines
                     .push((Tone::Warn, text::SAVED_NOT_ON_CHART.to_string()));
             } else {
-                let name = s(j, "name").map(|n| base_name(&n)).unwrap_or_default();
+                let name = s(j, "name").map(|n| short_name(&n)).unwrap_or_default();
                 let run = s(j, "run").and_then(|t| run_text(&t));
                 let what = [Some(name), run]
                     .into_iter()
@@ -974,7 +969,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                     id,
                     text: format!(
                         "Delete oldest ({}, {} MB)?",
-                        base_name(&name),
+                        short_name(&name),
                         fmt_mb(j["offer"]["size_mb"].as_f64().unwrap_or(0.0))
                     ),
                 });
@@ -1060,7 +1055,7 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
             {
                 return Ok(text::SAVED_NOT_ON_CHART.to_string());
             }
-            let what = s(&j, "name").map(|n| short_title(&n));
+            let what = s(&j, "name").map(|n| short_name(&n));
             let run = s(&j, "run").and_then(|t| run_text(&t));
             Ok(match (what, run) {
                 (Some(w), Some(r)) => format!("{w} {r} ready"),
@@ -1126,25 +1121,14 @@ fn ago(now_ms: i64, then_ms: i64) -> String {
     }
 }
 
-/// "0.25° · 16 days · NOAA"; a community server's adds "· community server".
+/// Whose model, how fine and how far, and who learns the area.
 fn model_note(m: &Model) -> String {
-    let res = format!("{}°", m.resolution_deg);
-    let days = max_days(m);
-    let who = m
-        .licence_text
-        .split(", via ")
-        .next()
-        .unwrap_or(&m.licence_text);
-    let mut t = format!("{res} · {days} days · {who}");
-    if m.server == Server::Bosun {
-        t.push_str(" · community server");
-    }
-    t
+    format!("{} {} sees the area.", m.about, who(m))
 }
 
 fn who(m: &Model) -> &'static str {
     match m.server {
-        Server::Nomads => "NOAA",
+        Server::Nomads => Server::Nomads.host(),
         Server::Bosun => Server::Bosun.host(),
     }
 }
@@ -1229,32 +1213,44 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     let cat = inp.cat;
     let models = ordered_models(cat);
     let m = st.model(cat);
-    let noaa = m.server == Server::Nomads;
     let mut kids = Vec::new();
 
-    kids.push(node(
-        ids::AREA,
-        UiKind::Area(UiArea {
-            label: if st.around_route() {
-                text::AREA_ROUTE
-            } else {
-                text::AREA
-            }
-            .to_string(),
-            at: st.area().map(|r| geo_box(&r)),
-        }),
-        vec![],
-    ));
+    kids.push(
+        node(
+            ids::AREA,
+            UiKind::Area(UiArea {
+                label: if st.around_route() {
+                    text::AREA_ROUTE
+                } else {
+                    text::AREA
+                }
+                .to_string(),
+                at: st.area().map(|r| geo_box(&r)),
+            }),
+            vec![],
+        )
+        // The app picks the area on the live chart; without that, this is
+        // the area field.
+        .hint("area", "view"),
+    );
 
-    if st.route.is_some() && st.drawn.is_some() {
-        kids.push(button(ids::USE_ROUTE, text::USE_ROUTE, ButtonStyle::Normal));
+    if st.route.is_some() {
+        kids.push(node(
+            ids::WHERE,
+            UiKind::Choice(UiChoice {
+                label: text::WHERE.to_string(),
+                options: vec![text::THIS_VIEW.to_string(), text::AROUND_ROUTE.to_string()],
+                selected: u32::from(st.around_route()),
+            }),
+            vec![],
+        ));
     }
 
     kids.push(node(
         ids::MODEL,
         UiKind::Choice(UiChoice {
             label: text::MODEL.to_string(),
-            options: models.iter().map(|x| x.title.clone()).collect(),
+            options: models.iter().map(|x| x.short.clone()).collect(),
             selected: models.iter().position(|x| x.id == m.id).unwrap_or(0) as u32,
         }),
         vec![],
@@ -1262,51 +1258,19 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     kids.push(label(ids::MODEL_NOTE, &model_note(m), TextStyle::Caption));
 
     let days = st.days.clamp(1, max_days(m));
+    let options = day_options(m);
     kids.push(node(
-        ids::LENGTH,
-        UiKind::Number(UiNumber {
-            label: text::LENGTH.to_string(),
-            value: f64::from(days),
-            min: 1.0,
-            max: f64::from(max_days(m)),
-            step: 1.0,
-            quantity: Quantity::Count,
-            slider: max_days(m) > 1,
+        ids::DAYS,
+        UiKind::Choice(UiChoice {
+            label: text::DAYS.to_string(),
+            selected: options.iter().rposition(|d| *d <= days).unwrap_or(0) as u32,
+            options: options.iter().map(u32::to_string).collect(),
         }),
         vec![],
     ));
 
-    if noaa {
-        kids.push(toggle(ids::MORE, text::MORE, st.more));
-        if st.more {
-            kids.push(node(
-                ids::STEP,
-                UiKind::Choice(UiChoice {
-                    label: text::STEP.to_string(),
-                    options: m.steps_h.iter().map(|h| format!("Every {h} h")).collect(),
-                    selected: m.steps_h.iter().position(|h| *h == st.step_h).unwrap_or(0) as u32,
-                }),
-                vec![],
-            ));
-            kids.push(toggle(ids::GUST, text::GUSTS, st.params.gust));
-            kids.push(toggle(ids::PRESSURE, text::PRESSURE, st.params.pressure));
-            kids.push(toggle(ids::WAVES, text::WAVES, st.params.waves));
-            kids.push(toggle(ids::RAIN, text::RAIN, st.params.rain));
-        }
-    }
-
-    if let Some(mb) = st.size_mb(cat) {
-        let size = if st.download_off(inp) == Some(text::TOO_BIG) {
-            text::TOO_BIG.to_string()
-        } else {
-            format!("About {} MB", fmt_mb(mb))
-        };
-        kids.push(label(ids::SIZE, &size, TextStyle::Body));
-        kids.push(label(
-            ids::PRIVACY,
-            &format!("{} sees the area", who(m)),
-            TextStyle::Caption,
-        ));
+    if m.server == Server::Nomads {
+        kids.push(toggle(ids::WIND_ONLY, text::WIND_ONLY, st.wind_only));
     }
 
     let busy = st.running.is_some();
@@ -1346,8 +1310,18 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         }
         _ => {
             // While a job runs the whole row is off, with one reason.
-            let download = button(ids::DOWNLOAD, text::DOWNLOAD, ButtonStyle::Primary)
-                .off_if(if busy { None } else { st.download_off(inp) });
+            let off = st.download_off(inp);
+            let words = match st.size_mb(cat) {
+                Some(mb) if off != Some(text::TOO_BIG) => {
+                    format!("{}, {} MB", text::GET_BUTTON, fmt_mb(mb))
+                }
+                _ => text::GET_BUTTON.to_string(),
+            };
+            let download = button(ids::DOWNLOAD, &words, ButtonStyle::Primary).off_if(if busy {
+                None
+            } else {
+                off
+            });
             let row = node(
                 ids::ACTIONS,
                 UiKind::Row,

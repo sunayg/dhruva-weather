@@ -21,6 +21,16 @@ const ALL: &[Permission] = &[
     Permission::Notices,
 ];
 
+/// The kit's warnings, less the one for a hint newer than the pinned API:
+/// `area` = `view`. Drop this when the SDK and test kit revision moves to one
+/// that knows the hint.
+fn warnings(kit: &Kit) -> Vec<String> {
+    kit.warnings()
+        .into_iter()
+        .filter(|w| !w.contains("hint \"area\" on node \"area\" is not known"))
+        .collect()
+}
+
 fn wasm_path() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -553,5 +563,5 @@ fn what_is_not_shown_has_plain_names_never_grib_codes() {
     );
     assert!(said.iter().all(|t| !t.contains("discipline")), "{said:?}");
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
-    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
+    assert!(warnings(&kit).is_empty(), "{:?}", warnings(&kit));
 }

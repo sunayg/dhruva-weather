@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+- A shorter panel: the area is what the chart shows, or around the route;
+  days are 2, 3, 5, 7 or 10; "Wind only" replaces the separate choices.
+  Typing a step length is gone: it is 3 h (AIFS 6 h).
+- **Update** on a saved forecast. An older forecast goes only when the new
+  one is saved, on the chart whole and has all of it.
+- Plain words: short model names, "No internet", "ECMWF is not answering",
+  "Too big: zoom in".
 - An area smaller than one forecast grid square works. It gave "No usable
   fields", or made NOAA send the whole world.
 - A request that gets no answer is tried twice more before the download

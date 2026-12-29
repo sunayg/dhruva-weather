@@ -226,7 +226,7 @@ fn bosun_download_single_file_published() {
     ]);
     let mut kit = plugin(&replies).start().expect("the plugin starts");
     let r = line(kit.job(1, "download", &bosun_args(&[])));
-    assert_eq!(r, Ok("ECMWF IFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("ECMWF 00Z ready".to_string()));
     let fields = kit.published_fields();
     let id = fields[0].dataset.clone();
     assert!(id.starts_with("ecmwf0p25-2026122100-"), "{id}");
@@ -290,7 +290,7 @@ fn nomads_download_publishes_every_step() {
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2, "{fields:?}");
     for f in &fields {
@@ -352,7 +352,7 @@ fn bosun_outdated_offers_gfs() {
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
 }
 
 #[test]
@@ -427,7 +427,7 @@ fn resume_fetches_only_missing() {
         "download",
         &gfs_args(&[("run", Value::Text(RUN.into()))]),
     ));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2);
     assert!(fields.iter().all(|f| f.valid_times_ms.len() == 5));
@@ -465,7 +465,7 @@ fn cancel_keeps_finished_steps_and_old_forecast() {
     old.retain(|(n, _)| *n != "run");
     old.push(("run", Value::Text("2026122018".into())));
     let r = line(kit.job(1, "download", &old));
-    assert_eq!(r, Ok("GFS 0.25° 18Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 18Z ready".to_string()));
     let old_id = kit.published_fields()[0].dataset.clone();
     let shown = kit.published_fields().len();
     assert_eq!(shown, 2);
@@ -518,6 +518,6 @@ fn download_around_the_active_route() {
         "{:?}",
         kit.unrecorded_fetches()
     );
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     assert!(!kit.published_fields().is_empty());
 }

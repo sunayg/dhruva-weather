@@ -621,7 +621,7 @@ pub const NO_INTERNET: &str = "No internet";
 pub const NOT_ANSWERING: &str = "is not answering";
 const NET_OFF: &str = "Internet off for plugins";
 /// Why a download over the size the plugin can keep is refused.
-pub const TOO_BIG: &str = "Too big: smaller area";
+pub const TOO_BIG: &str = "Too big: zoom in";
 
 /// Runs a download. Always answers with a result; a problem is in `reason`.
 /// The job chip says how it ended when the panel is closed.
@@ -2175,7 +2175,7 @@ mod tests {
             let mut net = FakeNet::new(&rig.store, rig.log.clone());
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{r:?}");
-            assert_eq!(reason(&r), "Too big: smaller area");
+            assert_eq!(reason(&r), "Too big: zoom in");
             assert!(!r.offer_gfs);
             assert!(rig.requests().is_empty());
             assert!(rig.names().is_empty());
@@ -2193,7 +2193,7 @@ mod tests {
         big.confirmed = true;
         let mut net = FakeNet::new(&rig.store, rig.log.clone());
         let r = rig.run(&mut net, &big, 10.0);
-        assert_eq!(reason(&r), "Too big: smaller area", "{r:?}");
+        assert_eq!(reason(&r), "Too big: zoom in", "{r:?}");
         assert!(rig.requests().is_empty());
     }
 

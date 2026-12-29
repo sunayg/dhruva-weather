@@ -22,20 +22,30 @@ The package is signed by the Dhruva project. The install screen says so.
 
 Open **Menu → Weather**.
 
-- **Get forecast**: set the **Area** (around your active route if there
-  is one), pick a **Model**, set the **Length**, then **Download**. The
-  panel shows the size first, and asks again above 10 MB. **Download**
-  is grey, with the reason under it, when it can't work: "Set area", or
-  "Too big: smaller area" (a download is kept up to 48 MB). Everything
-  that starts a job is grey ("Busy") while one runs.
+- **Get forecast**: the area is what the chart shows (move or zoom the
+  chart to choose it). With an active route you can pick **Around
+  route** instead. Choose a **Model**, the **Days ahead**, and press
+  **Get forecast**: the button says how big the download is, and it asks
+  again above 10 MB. **Wind only** (GFS) makes it smaller, for a slow
+  link. The button is grey, with the reason under it, when it can't
+  work: "Set area", or "Too big: zoom in" (a download is kept up to 48
+  MB). Everything that starts a job is grey ("Busy") while one runs.
 - **Open file…**: use a GRIB file you already have. It works offline.
 - **Saved**: forecasts kept on the device, with the space used at the
   bottom. "loaded" means the forecast is loaded for the chart; switch its
-  layers on under **Layers**. **Delete** asks first.
+  layers on under **Layers**. **Update** gets the newest run of that model
+  for the same area, days and contents. The old one is deleted only when
+  the new one is saved and on the chart whole, and has all the old one
+  had. If the download fails or is stopped, the old one stays. The same
+  happens when you get a forecast that covers an older one of the same
+  model. **Delete** asks first.
+
+"No internet" means the server could not be reached; "ECMWF is not
+answering" means it was reached and gave nothing.
 
 Close the panel while a download runs and a small chip on the chart keeps
 the progress, with **Cancel**. When it ends it says the result ("GFS
-0.25° 06Z ready", "Stopped: 12 of 41 steps") or why it failed.
+06Z ready", "Stopped: 12 of 41 steps") or why it failed.
 
 A file with more than the plugin shows lists the rest as "Not shown:
 air temp, humidity, other (3)".
@@ -61,7 +71,7 @@ request, the panel offers **Use NOAA GFS**.
 ## Privacy
 
 - **grib.bosun.io sees the area you ask for**, with the model and the
-  length, and your address, as any web server does. NOAA sees the same.
+  days, and your address, as any web server does. NOAA sees the same.
 - The plugin never asks for the boat's position. The area comes from the
   active route or from the area you pick.
 - Nothing is sent when you open a file.
