@@ -692,6 +692,8 @@ fn ui_press(panel: String, node: String, action: UiAction) {
     drain();
     match panel.as_str() {
         PANEL | chart::GET | chart::HERE if node == panel::ids::GET_ANOTHER => {
+            STATE.with(|s| s.borrow_mut().panel.close_models());
+            show_panel();
             open_panel(chart::GET)
         }
         chart::GET | chart::HERE => panel_press(&panel, &node, action),

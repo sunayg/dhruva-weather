@@ -50,7 +50,7 @@ model, the one on the chart ticked. A row says how old the forecast is
 - **Get another** opens the form again.
 - **Delete** asks first, and removes all saved forecasts of that model.
 
-A forecast that has run out stays in the list, with "ended" and the time.
+A forecast that has run out stays in the list, with "Ended" and the time.
 
 When something goes wrong the panel says so in a few words: "No
 internet", "NOAA is not answering", "NOAA is busy. Try again in a few

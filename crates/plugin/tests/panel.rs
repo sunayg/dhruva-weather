@@ -419,6 +419,21 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
 }
 
 #[test]
+fn get_another_starts_at_the_form_not_a_list_left_open() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    press(&mut kit, "open-file");
+    // The list is opened in the form, and the panel closed on it.
+    kit.ui("get", "model", UiAction::PickRow("gfs".into()))
+        .unwrap();
+    assert!(in_panel(&kit, "get", "pick-wind"));
+    press(&mut kit, "get-another");
+    assert!(!in_panel(&kit, "get", "pick-wind") && in_panel(&kit, "get", "download"));
+}
+
+#[test]
 fn delete_asks_in_place() {
     let mut kit = plugin()
         .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))

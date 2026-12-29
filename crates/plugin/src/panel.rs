@@ -469,7 +469,8 @@ impl PanelState {
         };
     }
 
-    fn close_models(&mut self) {
+    /// The form starts at the form again, not at a list left open.
+    pub(crate) fn close_models(&mut self) {
         (self.picking, self.all_models) = (false, false);
     }
 
