@@ -157,7 +157,7 @@ fn text(t: impl Into<String>) -> Cell {
     Cell::Text(t.into())
 }
 
-fn age(run_ms: i64) -> Cell {
+pub(crate) fn age(run_ms: i64) -> Cell {
     Cell::Age(Age {
         since_ms: run_ms,
         old_after_ms: Some(OLD_AFTER_MS),
@@ -190,7 +190,7 @@ pub fn buttons(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Vec<ChartBut
         button("what", vec![text(group_name(view.group))], WHAT),
         button(
             "which",
-            vec![text(format!("{},", name_of(shown))), age(shown.run_ms)],
+            vec![text(name_of(shown)), age(shown.run_ms)],
             WHICH,
         ),
         get,
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(ids, ["what", "which", "get-here"]);
         assert_eq!(texts(&b[0].label), ["Wind"]);
         assert_eq!(b[0].opens.as_deref(), Some("what"));
-        assert_eq!(texts(&b[1].label), ["GFS,"]);
+        assert_eq!(texts(&b[1].label), ["GFS"]);
         assert!(matches!(&b[1].label[1], Cell::Age(a)
                 if a.since_ms == 6 * H && a.old_after_ms == Some(24 * H as u64)));
         assert_eq!(b[1].opens.as_deref(), Some("which"));

@@ -6,7 +6,7 @@
 //!
 //! The panel's words and flows are also tested natively in `src/panel/`.
 
-use dhruva_plugin_testkit::protocol::{GeoBox, UiAction, UiKind, UiNode, Value};
+use dhruva_plugin_testkit::protocol::{Cell, GeoBox, UiAction, UiKind, UiNode, Value};
 use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission};
 use sources::{Area, Catalogue, ParamSet, Request, RunInfo, plan};
 use std::path::PathBuf;
@@ -380,11 +380,19 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
     assert!(r.starts_with("Opened: wind, pressure"), "{r}");
     assert!(said(&kit, "msg-0").starts_with("Opened: wind, pressure"));
     let id = dataset(&kit);
-    assert_eq!(said(&kit, &format!("ds-{id}-title")), "gfs-biscay.grb2");
-    let info = said(&kit, &format!("ds-{id}-info"));
+    let UiKind::Rows { rows, .. } = node(&kit, &format!("ds-{id}-info")).kind.clone() else {
+        panic!("no row for the file");
+    };
+    assert_eq!(rows[0].title, "gfs-biscay.grb2");
+    // The run's age, not "now" for a file opened just now.
     assert!(
-        info.ends_with(" · loaded") && info.contains("now"),
-        "{info}"
+        matches!(&rows[0].detail[0], Cell::Age(a) if a.since_ms > 0),
+        "{:?}",
+        rows[0].detail
+    );
+    assert_eq!(
+        rows[0].detail.last(),
+        Some(&Cell::Text("loaded".to_string()))
     );
     assert!(said(&kit, "footer").ends_with(" of 200 MB"));
     // The job's progress went to the bar without a refusal.

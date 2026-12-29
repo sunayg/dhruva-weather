@@ -11,7 +11,7 @@
 //! widgets already show (the area widget says "Not set" itself, a slider
 //! shows its value).
 
-use crate::chart::Ended;
+use crate::chart::{self, Ended};
 use crate::datasets::{
     Area as SavedArea, Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check,
 };
@@ -59,7 +59,7 @@ pub mod ids {
     pub const FULL_OFFER: &str = "full-offer";
     pub const FULL_DELETE: &str = "full-delete";
     pub const FOOTER: &str = "footer";
-    /// `ds-<id>`: one saved forecast (its parts add `-title`, `-info`, `-row`).
+    /// `ds-<id>`: one saved forecast (its parts add `-info`, `-row`).
     pub const DS: &str = "ds-";
     /// `del-<id>`: Delete. `del-yes-<id>` and `del-no-<id>` answer the ask.
     pub const DEL: &str = "del-";
@@ -88,7 +88,6 @@ pub mod text {
     pub const CANCEL: &str = "Cancel";
     pub const RESUME: &str = "Resume";
     pub const FORECAST: &str = "Forecast";
-    pub const AROUND: &str = "Around";
     pub const USE_GFS: &str = "Use NOAA GFS";
     pub const DELETE: &str = "Delete";
     pub const UPDATE: &str = "Update";
@@ -103,6 +102,7 @@ pub mod text {
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
     /// Not "on chart": the app does not tell the plugin if a layer is shown.
     pub const LOADED: &str = "loaded";
+    pub const NO_AGE: &str = "age not known";
     pub const CANT_START: &str = "Can't start";
     pub const STOPPED: &str = "Stopped";
 }
@@ -180,9 +180,6 @@ struct Running {
 pub struct SavedRow {
     pub id: String,
     pub title: String,
-    /// The hour of the model run, UTC.
-    pub run_hour: Option<u32>,
-    pub saved_ms: i64,
     pub size_mb: f64,
     pub on_chart: bool,
     pub model: Option<String>,
@@ -270,8 +267,6 @@ impl SavedView {
             .map(|s| SavedRow {
                 id: s.index.id.clone(),
                 title: title_of(&s.index),
-                run_hour: run_hour(&s.index),
-                saved_ms: s.index.saved_ms,
                 size_mb: s.bytes as f64 / MB,
                 on_chart: on_chart.contains(&s.index.id),
                 model: s.index.model.clone(),
@@ -1211,15 +1206,6 @@ fn fmt_mb(v: f64) -> String {
     }
 }
 
-fn ago(now_ms: i64, then_ms: i64) -> String {
-    let h = (now_ms - then_ms).max(0) / 3_600_000;
-    match h {
-        0 => "now".to_string(),
-        1..=47 => format!("{h} h ago"),
-        _ => format!("{} d ago", h / 24),
-    }
-}
-
 /// Whose model, how fine and how far, and who learns the area.
 fn model_note(m: &Model) -> String {
     format!("{} {} sees the area.", m.about, who(m))
@@ -1337,7 +1323,7 @@ pub fn render_main(state: &PanelState, inp: &Inputs) -> Node {
         text::GET_ANOTHER,
         ButtonStyle::Primary,
     ));
-    kids.push(saved_section(state, inp));
+    kids.push(saved_section(state));
     node(ids::ROOT, UiKind::Column, kids)
 }
 
@@ -1351,7 +1337,7 @@ pub fn render(state: &PanelState, inp: &Inputs) -> Node {
     node(
         ids::ROOT,
         UiKind::Column,
-        vec![get_section(state, inp), saved_section(state, inp)],
+        vec![get_section(state, inp), saved_section(state)],
     )
 }
 
@@ -1494,7 +1480,7 @@ pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
     kids
 }
 
-fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
+fn saved_section(st: &PanelState) -> Node {
     let mut kids = Vec::new();
     if let Some(m) = &st.saved_msg {
         kids.push(status(ids::SAVED_MSG, Tone::Warn, m));
@@ -1504,7 +1490,7 @@ fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
         kids.push(button(ids::OFFER_DELETE, text::DELETE, ButtonStyle::Danger));
     }
     for row in &st.saved.rows {
-        kids.push(saved_row(st, row, inp));
+        kids.push(saved_row(st, row));
     }
     kids.push(label(
         ids::FOOTER,
@@ -1524,17 +1510,22 @@ fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
     }
 }
 
-fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
-    let mut parts = Vec::new();
-    if let Some(h) = row.run_hour {
-        parts.push(format!("{h:02}Z"));
+fn saved_row(st: &PanelState, row: &SavedRow) -> Node {
+    // The age is the model run's, never the download's: an old forecast must
+    // not look fresh. The app counts it, so it stays right while the panel
+    // is open. A file may not say when it was made.
+    let mut detail = vec![if row.run_ms > 0 {
+        chart::age(row.run_ms)
+    } else {
+        Cell::Text(text::NO_AGE.to_string())
+    }];
+    if let Some((lat_deg, lon_deg)) = row.around {
+        // A position is written by the app, the person's way.
+        detail.push(Cell::Position(LatLon { lat_deg, lon_deg }));
     }
-    parts.push(ago(inp.now_ms, row.saved_ms));
-    parts.push(format!("{} MB", fmt_mb(row.size_mb)));
-    let mut info = parts.join(" · ");
+    detail.push(Cell::Text(format!("{} MB", fmt_mb(row.size_mb))));
     if row.on_chart {
-        info.push_str(" · ");
-        info.push_str(text::LOADED);
+        detail.push(Cell::Text(text::LOADED.to_string()));
     }
     let id = &row.id;
     let buttons = if st.delete_ask.as_deref() == Some(id) {
@@ -1580,39 +1571,25 @@ fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
             delete
         }
     };
-    let mut kids = vec![label(
-        &format!("{}{id}-title", ids::DS),
-        &row.title,
-        TextStyle::Body,
-    )];
-    if let Some((lat, lon)) = row.around {
-        // A position is written by the app, the person's way.
-        let at = format!("{}{id}-around", ids::DS);
-        kids.push(node(
-            &at,
+    let info = format!("{}{id}-info", ids::DS);
+    let kids = vec![
+        node(
+            &info,
             UiKind::Rows(UiRows {
                 label: String::new(),
                 rows: vec![UiRow {
-                    id: at.clone(),
-                    title: text::AROUND.to_string(),
-                    detail: vec![Cell::Position(LatLon {
-                        lat_deg: lat,
-                        lon_deg: lon,
-                    })],
+                    id: info.clone(),
+                    title: row.title.clone(),
+                    detail,
                     value: None,
                     level: Level::Info,
                 }],
                 selected: None,
             }),
             vec![],
-        ));
-    }
-    kids.push(label(
-        &format!("{}{id}-info", ids::DS),
-        &info,
-        TextStyle::Caption,
-    ));
-    kids.push(buttons);
+        ),
+        buttons,
+    ];
     node(&format!("{}{id}", ids::DS), UiKind::Column, kids)
 }
 
