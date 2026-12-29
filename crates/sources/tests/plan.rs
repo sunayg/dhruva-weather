@@ -58,8 +58,9 @@ fn nomads_plan_one_fetch_per_step_with_area() {
     assert!(f.url.contains("file=gfs.t00z.pgrb2.0p25.f003"));
     assert!(f.url.contains("var_UGRD=on") && f.url.contains("var_VGRD=on"));
     assert!(f.url.contains("var_PRMSL=on") && f.url.contains("var_GUST=on"));
-    assert!(f.url.contains("leftlon=-10") && f.url.contains("rightlon=0"));
-    assert!(f.url.contains("toplat=50") && f.url.contains("bottomlat=40"));
+    // The area, and a little over one grid square more on every side.
+    assert!(f.url.contains("leftlon=-10.262&") && f.url.contains("rightlon=0.263&"));
+    assert!(f.url.contains("toplat=50.263&") && f.url.ends_with("bottomlat=39.737"));
     assert!(
         f.expect_bytes > 5_000 && f.expect_bytes < 30_000,
         "{}",
@@ -112,7 +113,7 @@ fn bosun_plan_single_url_with_ccsds() {
     assert_eq!(fetches.len(), 1);
     assert_eq!(
         fetches[0].url,
-        "https://grib.bosun.io/grib?model=ecmwf0p25&latmin=40&latmax=50&lonmin=-10&lonmax=0&length=120&encoding=ccsds"
+        "https://grib.bosun.io/grib?model=ecmwf0p25&latmin=39.737&latmax=50.263&lonmin=-10.262&lonmax=0.263&length=120&encoding=ccsds"
     );
     assert!(fetches[0].expect_bytes > 100_000);
 }
@@ -176,17 +177,21 @@ fn area_crossing_180_gives_lonmin_gt_lonmax_for_bosun_and_two_requests_for_nomad
     };
     let b = plan(&req("ecmwf0p25", area, 48, 3), &cat, run(), None).unwrap();
     assert_eq!(b.len(), 1);
-    assert!(b[0].url.contains("lonmin=175&lonmax=-175"), "{}", b[0].url);
+    assert!(
+        b[0].url.contains("lonmin=174.738&lonmax=-174.738"),
+        "{}",
+        b[0].url
+    );
 
     let n = plan(&req("gfs", area, 6, 3), &cat, run(), None).unwrap();
     assert_eq!(n.len(), 3 * 2); // 0, 3, 6 h, two pieces each
     assert!(
-        n[0].url.contains("leftlon=175") && n[0].url.contains("rightlon=180"),
+        n[0].url.contains("leftlon=174.738&") && n[0].url.contains("rightlon=180&"),
         "{}",
         n[0].url
     );
     assert!(
-        n[1].url.contains("leftlon=-180") && n[1].url.contains("rightlon=-175"),
+        n[1].url.contains("leftlon=-180&") && n[1].url.contains("rightlon=-174.738&"),
         "{}",
         n[1].url
     );
@@ -228,10 +233,10 @@ fn param(url: &str, key: &str) -> f64 {
 fn estimate_10x10_5days_about_half_mb() {
     let cat = Catalogue::builtin();
     let n = estimate_bytes(&req("gfs", box10(), 120, 3), &cat);
-    assert!((400_000..=700_000).contains(&n), "{n}");
+    assert!((400_000..=800_000).contains(&n), "{n}");
     // ECMWF over the same box measured 580 KB on the real server.
     let e = estimate_bytes(&req("ecmwf0p25", box10(), 120, 3), &cat);
-    assert!((500_000..=800_000).contains(&e), "{e}");
+    assert!((500_000..=900_000).contains(&e), "{e}");
     // Bigger area, bigger estimate; more steps, bigger estimate.
     let bigger = Area {
         south: 30.0,
@@ -633,4 +638,85 @@ fn a_run_is_read_from_the_dataset_name_text() {
     }
     // Leap day.
     assert!(RunInfo::from_ymdh("2028022900").is_some());
+}
+
+fn sides(url: &str) -> (f64, f64, f64, f64) {
+    if url.contains("grib.bosun.io") {
+        (
+            param(url, "latmin"),
+            param(url, "latmax"),
+            param(url, "lonmin"),
+            param(url, "lonmax"),
+        )
+    } else {
+        (
+            param(url, "bottomlat"),
+            param(url, "toplat"),
+            param(url, "leftlon"),
+            param(url, "rightlon"),
+        )
+    }
+}
+
+/// A harbour-sized area lies inside one forecast grid square. grib.bosun.io
+/// answers it with a single point (which cannot be drawn) and NOAA with the
+/// whole world: the request must reach a grid line on both sides of the area.
+#[test]
+fn an_area_smaller_than_a_grid_square_still_gets_two_rows_and_columns() {
+    let cat = Catalogue::builtin();
+    let harbour = Area {
+        south: 18.90,
+        north: 18.98,
+        west: 72.80,
+        east: 72.86,
+    };
+    for m in cat.models() {
+        let mut r = req(&m.id, harbour, 24, m.steps_h[0]);
+        r.params.waves = true;
+        for f in plan(&r, &cat, run(), None).unwrap() {
+            let (s, n, w, e) = sides(&f.url);
+            // Two grid lines are inside, wherever the grid starts.
+            assert!(n - s > 2.0 * m.resolution_deg, "{}: {}", m.id, f.url);
+            assert!(e - w > 2.0 * m.resolution_deg, "{}: {}", m.id, f.url);
+            // And the area is covered to its edges.
+            assert!(s <= 18.90 - m.resolution_deg && n >= 18.98 + m.resolution_deg);
+            assert!(w <= 72.80 - m.resolution_deg && e >= 72.86 + m.resolution_deg);
+        }
+    }
+}
+
+#[test]
+fn a_small_area_at_the_180_meridian_or_a_pole_stays_on_the_map() {
+    let cat = Catalogue::builtin();
+    let at = |south, north, west, east| Area {
+        south,
+        north,
+        west,
+        east,
+    };
+    for (area, pieces) in [
+        (at(-17.0, -16.95, 179.95, 180.0), 1),
+        (at(-17.0, -16.95, -180.0, -179.95), 1),
+        (at(-17.0, -16.95, 179.98, -179.98), 2),
+        (at(-17.0, -16.95, 180.0, -179.95), 2),
+        (at(89.95, 90.0, 10.0, 10.05), 1),
+        (at(-60.0, 60.0, -180.0, 180.0), 1),
+        // Nearly all the way round: the two sides must not pass each other.
+        (at(0.0, 1.0, 0.1, 0.0), 2),
+    ] {
+        let fetches = plan(&req("gfs", area, 3, 3), &cat, run(), None).unwrap();
+        assert_eq!(fetches.len(), 2 * pieces, "{area:?}");
+        for f in &fetches {
+            let (s, n, w, e) = sides(&f.url);
+            assert!(
+                (-90.0..=90.0).contains(&s) && (-90.0..=90.0).contains(&n),
+                "{}",
+                f.url
+            );
+            assert!((-180.0..=180.0).contains(&w), "{}", f.url);
+            assert!((-180.0..=180.0).contains(&e), "{}", f.url);
+            // At least one grid square: the edge itself is a grid line.
+            assert!(n - s >= 0.25 && e - w >= 0.25, "{}", f.url);
+        }
+    }
 }

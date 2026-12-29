@@ -39,6 +39,36 @@ impl Area {
         self.width_deg() * self.height_deg()
     }
 
+    /// The box to ask a server for: this one with a little over one grid
+    /// square of `res` degrees more on every side.
+    ///
+    /// Servers send the grid points inside the box. An area smaller than a
+    /// grid square has one or none: grib.bosun.io then sends one point, which
+    /// cannot be drawn, and NOAA one point or the whole world. With the
+    /// margin there are always two rows and two columns, wherever the grid
+    /// starts, and the forecast reaches the edges of the area.
+    ///
+    /// The margin stops at the poles and at 180°, so an area that does not
+    /// cross 180° never starts to.
+    pub(crate) fn with_margin(&self, res: f64) -> Area {
+        // 5% over, for the rounding in the URL and in the catalogue.
+        let m = res * 1.05;
+        let mut a = *self;
+        a.south = (a.south - m).max(-90.0);
+        a.north = (a.north + m).min(90.0);
+        if a.crosses_180() {
+            // Nearly all the way round: the sides must not pass each other.
+            if a.width_deg() + 2.0 * m < 360.0 {
+                a.west -= m;
+                a.east += m;
+            }
+        } else {
+            a.west = (a.west - m).max(-180.0);
+            a.east = (a.east + m).min(180.0);
+        }
+        a
+    }
+
     fn validate(&self) -> Result<(), PlanError> {
         let ok_lat = |v: f64| (-90.0..=90.0).contains(&v);
         let ok_lon = |v: f64| (-180.0..=180.0).contains(&v);
@@ -275,6 +305,7 @@ fn num(v: f64) -> String {
 /// two per step when the area crosses 180°). A community server: one `Fetch`, or area
 /// tiles when `expect_bytes / link_bps` is over 300 s (`link_bps` is bits per second).
 /// Everything that can be refused is refused here, before any request.
+/// The servers are asked for a little more than the area ([`Area::with_margin`]).
 pub fn plan(
     req: &Request,
     cat: &Catalogue,
@@ -299,6 +330,10 @@ pub fn plan(
         });
     }
     let steps = forecast_hours(model, req.hours, req.step_h)?;
+    let req = &Request {
+        area: req.area.with_margin(model.resolution_deg),
+        ..req.clone()
+    };
     if req.hours >= 72
         && let Some(limit) = model.area_limits.max_sq_deg_72h
         && req.area.sq_deg() > limit

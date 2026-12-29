@@ -275,7 +275,8 @@ fn ask_above_10_mb_needs_confirm() {
     a.push(("confirmed", Value::Bool(true)));
     let r = line(kit.job(2, "download", &a));
     assert_eq!(r, Err("No answer from grib.bosun.io".to_string()));
-    assert_eq!(kit.unrecorded_fetches().len(), 1);
+    // `/models`, and the two tries after it.
+    assert_eq!(kit.unrecorded_fetches().len(), 3);
 }
 
 #[test]

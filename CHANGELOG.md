@@ -2,6 +2,14 @@
 
 # Changelog
 
+## Unreleased
+
+- An area smaller than one forecast grid square works. It gave "No usable
+  fields", or made NOAA send the whole world.
+- A request that gets no answer is tried twice more before the download
+  stops, and the message says why: timed out, cannot connect or cut off.
+- What an older cut-short download left is deleted when a new one starts.
+
 ## 0.1.0
 
 First release.
