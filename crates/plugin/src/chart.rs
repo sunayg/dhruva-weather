@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The plugin's buttons on the chart and its two pick panels, "what to show"
-//! and "which forecast". Pure functions of the saved forecasts and the
+//! The plugin's buttons on the chart, the "what to show" panel and the Weather
+//! panel's list of saved models. Pure functions of the saved forecasts and the
 //! [`View`]; `plugin.rs` gathers both and hands the results to the app.
 
 use crate::datasets::{self, DatasetIndex};
 use crate::download;
 use crate::grids::Quantity;
+use crate::offers::PANEL;
 use crate::panel;
 use crate::view::{Field, Group, Pick, View};
 use dhruva_plugin_sdk::prelude::*;
 
-/// The two pick panels.
+/// The "what to show" panel.
 pub const WHAT: &str = "what";
-pub const WHICH: &str = "which";
 /// The "Get forecast" panel.
 pub const GET: &str = "get";
 /// The Get form for the place on screen (see `PanelState::as_here`).
@@ -113,30 +113,24 @@ fn oldest_drawn<'a>(
         .or_else(|| newest(saved, source))
 }
 
-/// The model on show with no step left.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ended {
-    pub name: String,
-    /// Its last step, UTC ms.
-    pub at_ms: i64,
-    /// The forecast Update fetches again, if it can be.
-    pub update: Option<String>,
-}
-
-/// Whether the model on show has no data left now.
-pub fn ended(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Option<Ended> {
-    let source = view.source.as_deref()?;
-    let at_ms = saved
+fn last_step(saved: &[DatasetIndex], source: &str) -> Option<i64> {
+    saved
         .iter()
         .filter(|d| d.source == source)
         .flat_map(|d| d.fields.iter().map(|f| f.last_ms))
-        .max()?;
-    let d = newest(saved, source).filter(|_| at_ms < now_ms)?;
-    Some(Ended {
-        name: name_of(d),
-        at_ms,
-        update: (d.model.is_some() && d.request.is_some()).then(|| d.id.clone()),
-    })
+        .max()
+}
+
+/// The models with no data left now, by source.
+pub fn ended_sources(saved: &[DatasetIndex], now_ms: i64) -> Vec<String> {
+    let mut v: Vec<String> = saved
+        .iter()
+        .map(|d| d.source.clone())
+        .filter(|s| last_step(saved, s).is_some_and(|t| t < now_ms))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// The ids of a source's fields of one quantity, newest run first.
@@ -157,7 +151,16 @@ fn text(t: impl Into<String>) -> Cell {
     Cell::Text(t.into())
 }
 
-pub(crate) fn age(run_ms: i64) -> Cell {
+/// How old a forecast is. A file may not say when it was made.
+fn age_cell(run_ms: i64) -> Cell {
+    if run_ms > 0 {
+        age(run_ms)
+    } else {
+        text(panel::text::NO_AGE)
+    }
+}
+
+fn age(run_ms: i64) -> Cell {
     Cell::Age(Age {
         since_ms: run_ms,
         old_after_ms: Some(OLD_AFTER_MS),
@@ -190,8 +193,8 @@ pub fn buttons(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Vec<ChartBut
         button("what", vec![text(group_name(view.group))], WHAT),
         button(
             "which",
-            vec![text(name_of(shown)), age(shown.run_ms)],
-            WHICH,
+            vec![text(name_of(shown)), age_cell(shown.run_ms)],
+            PANEL,
         ),
         get,
     ]
@@ -217,6 +220,7 @@ fn button_node(id: &str, label: impl Into<String>, style: ButtonStyle) -> Node {
 pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node {
     let shown = view.source.as_deref().unwrap_or_default();
     let choices = saved_fields(saved);
+    let saved_current = choices.iter().any(|f| f.quantity == Quantity::Current);
     let rows = GROUPS
         .iter()
         .map(|(g, id, title)| {
@@ -230,7 +234,9 @@ pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node
                 id: (*id).to_string(),
                 title: (*title).to_string(),
                 detail: Vec::new(),
-                value: here(ids),
+                // Currents come from their own models: offer to get one.
+                value: here(ids)
+                    .or_else(|| (*g == Group::Current && !saved_current).then(|| text("Get one"))),
                 level: Level::Info,
             }
         })
@@ -239,43 +245,44 @@ pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node
         .iter()
         .find(|x| x.0 == view.group)
         .map(|x| x.1.to_string());
-    node(
-        "root",
-        UiKind::Column,
-        vec![
-            node(
-                "groups",
-                UiKind::Rows(UiRows {
-                    label: "Show".to_string(),
-                    rows,
-                    selected,
-                }),
-                vec![],
-            ),
-            node(
-                "wind-look",
-                UiKind::Choice(UiChoice {
-                    label: "Wind as".to_string(),
-                    options: vec!["Barbs".to_string(), "Colours".to_string()],
-                    selected: u32::from(!view.wind_barbs),
-                }),
-                vec![],
-            ),
-            node(
-                "lines",
-                UiKind::Toggle(UiToggle {
-                    label: "Pressure lines on top".to_string(),
-                    on: view.pressure_lines,
-                }),
-                vec![],
-            ),
-        ],
-    )
+    let mut kids = vec![node(
+        "groups",
+        UiKind::Rows(UiRows {
+            label: String::new(),
+            rows,
+            selected,
+        }),
+        vec![],
+    )];
+    // Only what applies to what is shown.
+    if view.group == Group::Wind {
+        kids.push(node(
+            "wind-look",
+            UiKind::Choice(UiChoice {
+                label: "Wind as".to_string(),
+                options: vec!["Barbs".to_string(), "Colours and barbs".to_string()],
+                selected: u32::from(!view.wind_barbs),
+            }),
+            vec![],
+        ));
+    }
+    if !matches!(view.group, Group::Pressure | Group::Current) {
+        kids.push(node(
+            "lines",
+            UiKind::Toggle(UiToggle {
+                label: "Pressure lines on top".to_string(),
+                on: view.pressure_lines,
+            }),
+            vec![],
+        ));
+    }
+    node("root", UiKind::Column, kids)
 }
 
-/// "Which forecast": one row per model, then Update, Get another and Delete.
-/// `messages` is what the last job said.
-pub fn which_panel(
+/// The Weather panel with something saved: one row a model, then Update, Get
+/// another and Delete. `messages` is what the last job said and what there is
+/// to say about storage.
+pub fn weather_panel(
     view: &View,
     saved: &[DatasetIndex],
     fields: &[Field],
@@ -294,33 +301,28 @@ pub fn which_panel(
     let rows = models
         .iter()
         .map(|d| {
-            let until = saved
-                .iter()
-                .filter(|x| x.source == d.source)
-                .flat_map(|x| x.fields.iter().map(|f| f.last_ms))
-                .max()
-                .unwrap_or(d.run_ms);
+            let until = last_step(saved, &d.source).unwrap_or(d.run_ms);
+            let ended = until < now_ms;
             let mut wind = ids_of(fields, &d.source, Quantity::Wind);
             if wind.is_empty() {
                 wind = ids_of(fields, &d.source, Quantity::Current);
             }
-            let mut detail = vec![
-                text("Made"),
-                Cell::Time(d.run_ms),
-                age(d.run_ms),
-                text("Until"),
-                Cell::Time(until),
-            ];
-            let areas = areas_of(saved, &d.source);
-            if areas > 1 {
-                detail.push(text(format!("{areas} areas")));
-            }
+            let detail = if ended {
+                vec![text("ended"), Cell::Time(until)]
+            } else {
+                let mut detail = vec![age_cell(d.run_ms), text("ends"), Cell::Time(until)];
+                let areas = areas_of(saved, &d.source);
+                if areas > 1 {
+                    detail.push(text(format!("{areas} areas")));
+                }
+                detail
+            };
             UiRow {
                 id: d.source.clone(),
                 title: name_of(d),
                 detail,
-                value: here(wind),
-                level: Level::Info,
+                value: here(wind).filter(|_| !ended),
+                level: if ended { Level::Warning } else { Level::Info },
             }
         })
         .collect();
@@ -328,7 +330,7 @@ pub fn which_panel(
     kids.push(node(
         "models",
         UiKind::Rows(UiRows {
-            label: "Which forecast".to_string(),
+            label: String::new(),
             rows,
             selected: view.source.clone(),
         }),
@@ -342,31 +344,35 @@ pub fn which_panel(
     let when_free = |n: Node| {
         if busy { n.off(panel::text::BUSY) } else { n }
     };
+    let mut actions = Vec::new();
     if let Some(d) = shown.filter(|d| d.model.is_some() && d.request.is_some()) {
-        kids.push(when_free(button_node(
+        actions.push(when_free(button_node(
             "update",
-            format!("Update {}", name_of(d)),
+            format!("{} {}", panel::text::UPDATE, name_of(d)),
             ButtonStyle::Primary,
         )));
     }
-    kids.push(button_node(
-        "get-another",
-        "Get another",
+    actions.push(button_node(
+        panel::ids::GET_ANOTHER,
+        panel::text::GET_ANOTHER,
         ButtonStyle::Normal,
     ));
+    kids.push(node("actions", UiKind::Row, actions));
+    let line = |id: &str, words: String, style: TextStyle| {
+        node(id, UiKind::Text(UiText { text: words, style }), vec![])
+    };
     if let Some(d) = shown {
         if delete_ask {
-            kids.push(node(
-                "delete-ask",
-                UiKind::Text(UiText {
-                    text: match areas_of(saved, &d.source) {
-                        1 => format!("Delete {}?", name_of(d)),
-                        n => format!("Delete {}, {n} areas?", name_of(d)),
-                    },
-                    style: TextStyle::Body,
-                }),
-                vec![],
-            ));
+            let ask = match areas_of(saved, &d.source) {
+                1 => format!("{} {}?", panel::text::DELETE, name_of(d)),
+                n => format!("{} {}, {n} areas?", panel::text::DELETE, name_of(d)),
+            };
+            kids.push(line("delete-ask", ask, TextStyle::Body));
+            // A file the person opened is not from the internet.
+            if d.model.is_some() && d.hash.is_empty() {
+                let why = panel::text::DELETE_WHY.to_string();
+                kids.push(line("delete-why", why, TextStyle::Caption));
+            }
             kids.push(node(
                 "delete-row",
                 UiKind::Row,
@@ -376,17 +382,18 @@ pub fn which_panel(
                 ],
             ));
         } else {
-            kids.push(when_free(button_node(
+            let delete = button_node(
                 "delete",
-                format!("Delete {}", name_of(d)),
+                format!("{} {}", panel::text::DELETE, name_of(d)),
                 ButtonStyle::Normal,
-            )));
+            );
+            kids.push(when_free(delete.hint("look", "quiet")));
         }
     }
     node("root", UiKind::Column, kids)
 }
 
-/// A press or a pick in the What or Which panel.
+/// A press or a pick in the What or Weather panel.
 #[allow(clippy::too_many_arguments)] // What a press may read or change.
 pub fn handle(
     panel: &str,
@@ -418,25 +425,25 @@ pub fn handle(
             view.pressure_lines = *on;
             Outcome::Changed
         }
-        (WHICH, "models", UiAction::PickRow(source))
+        (PANEL, "models", UiAction::PickRow(source))
             if saved.iter().any(|d| &d.source == source) =>
         {
             *delete_asking = false;
             view.downloaded(source, fields);
             Outcome::Changed
         }
-        (WHICH, "update", _) if press => oldest_drawn(saved, &shown, now_ms)
+        (PANEL, "update", _) if press => oldest_drawn(saved, &shown, now_ms)
             .map_or(Outcome::None, |d| Outcome::Update(d.id.clone())),
-        (WHICH, "get-another", _) if press => Outcome::Open(GET),
-        (WHICH, "delete", _) if press => {
+        (PANEL, panel::ids::GET_ANOTHER, _) if press => Outcome::Open(GET),
+        (PANEL, "delete", _) if press => {
             *delete_asking = true;
             Outcome::Redraw
         }
-        (WHICH, "delete-no", _) if press => {
+        (PANEL, "delete-no", _) if press => {
             *delete_asking = false;
             Outcome::Redraw
         }
-        (WHICH, "delete-yes", _) if press && *delete_asking => {
+        (PANEL, "delete-yes", _) if press && *delete_asking => {
             *delete_asking = false;
             Outcome::Delete(
                 saved
@@ -582,7 +589,7 @@ mod tests {
         assert_eq!(texts(&b[1].label), ["GFS"]);
         assert!(matches!(&b[1].label[1], Cell::Age(a)
                 if a.since_ms == 6 * H && a.old_after_ms == Some(24 * H as u64)));
-        assert_eq!(b[1].opens.as_deref(), Some("which"));
+        assert_eq!(b[1].opens.as_deref(), Some("main"));
         assert!(b[2].outside_only);
         assert_eq!(texts(&b[2].label), ["No forecast here. Get it"]);
         assert_eq!(b[2].opens.as_deref(), Some("here"));
@@ -598,6 +605,7 @@ mod tests {
         let s = saved();
         let t = what_panel(&gfs_view(), &s, &published(&s));
         let r = rows(&t, "groups");
+        assert_eq!(r.label, "");
         let titles: Vec<&str> = r.rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(
             titles,
@@ -606,51 +614,131 @@ mod tests {
         assert_eq!(r.selected.as_deref(), Some("wind"));
         assert!(matches!(&r.rows[0].value, Some(Cell::FieldHere(f)) if f == &["gfs-1:0"]));
         assert!(matches!(&r.rows[1].value, Some(Cell::FieldHere(f)) if f == &["gfs-1:1"]));
-        assert!(r.rows[5].value.is_none(), "no current saved");
+        assert!(matches!(&r.rows[5].value, Some(Cell::Text(t)) if t == "Get one"));
+        assert!(r.rows[2].value.is_none(), "no waves saved");
         let UiKind::Choice(c) = &find(&t, "wind-look").unwrap().kind else {
             panic!("a choice");
         };
-        assert_eq!(c.options, ["Barbs", "Colours"]);
+        assert_eq!(c.options, ["Barbs", "Colours and barbs"]);
         assert!(matches!(&find(&t, "lines").unwrap().kind, UiKind::Toggle(t)
             if t.label == "Pressure lines on top"));
     }
 
     #[test]
-    fn a_model_has_one_row_with_made_until_and_the_wind_here() {
-        let mut s = saved();
-        s.push(dataset("gfs-2", Some("gfs"), 0, &[Quantity::Wind]));
-        let t = which_panel(&gfs_view(), &s, &published(&s), NOW, false, false, vec![]);
-        let r = rows(&t, "models");
-        let titles: Vec<&str> = r.rows.iter().map(|r| r.title.as_str()).collect();
-        assert_eq!(titles, ["ECMWF", "GFS"], "newest first, one row each");
-        let gfs = &r.rows[1];
-        assert_eq!(texts(&gfs.detail), ["Made", "Until"]);
-        assert!(matches!(&gfs.detail[1], Cell::Time(t) if *t == 6 * H));
-        assert!(matches!(&gfs.detail[4], Cell::Time(t) if *t == 78 * H));
-        assert!(matches!(&gfs.value, Some(Cell::FieldHere(f)) if f == &["gfs-1:0", "gfs-2:0"]));
-        assert_eq!(r.selected.as_deref(), Some(gfs.id.as_str()));
-        let label = |id: &str| match &find(&t, id).unwrap().kind {
-            UiKind::Button(b) => b.label.clone(),
-            _ => panic!("{id}"),
+    fn what_to_show_leaves_out_what_does_not_apply() {
+        let s = saved();
+        let has = |group: Group| {
+            let mut v = gfs_view();
+            v.group = group;
+            let t = what_panel(&v, &s, &published(&s));
+            (find(&t, "wind-look").is_some(), find(&t, "lines").is_some())
         };
-        assert_eq!(label("update"), "Update GFS");
-        assert_eq!(label("delete"), "Delete GFS");
-        assert_eq!(label("get-another"), "Get another");
+        assert_eq!(has(Group::Wind), (true, true));
+        assert_eq!(has(Group::Gusts), (false, true));
+        assert_eq!(has(Group::Pressure), (false, false));
+        assert_eq!(has(Group::Current), (false, false));
+    }
+    fn main_panel(v: &View, s: &[DatasetIndex], now: i64, ask: bool, busy: bool) -> Node {
+        weather_panel(v, s, &published(s), now, ask, busy, vec![])
     }
 
+    fn label(t: &Node, id: &str) -> String {
+        match &find(t, id).unwrap_or_else(|| panic!("no {id}")).kind {
+            UiKind::Button(b) => b.label.clone(),
+            UiKind::Text(x) => x.text.clone(),
+            _ => panic!("{id}"),
+        }
+    }
+
+    #[test]
+    fn a_model_has_one_row_with_its_age_its_end_and_the_wind_here() {
+        let mut s = saved();
+        s.push(dataset(
+            "gfs-2",
+            Some("gfs"),
+            18 * H,
+            &[Quantity::Wind, Quantity::Gust],
+        ));
+        let t = main_panel(&gfs_view(), &s, NOW, false, false);
+        let r = rows(&t, "models");
+        assert_eq!(r.label, "");
+        let titles: Vec<&str> = r.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["GFS", "ECMWF"], "newest first, one row each");
+        let gfs = &r.rows[0];
+        assert!(
+            matches!(&gfs.detail[..], [Cell::Age(a), Cell::Text(w), Cell::Time(e)]
+                if a.since_ms == 18 * H && w == "ends" && *e == 90 * H),
+            "{:?} cells",
+            gfs.detail.len()
+        );
+        assert!(matches!(&gfs.value, Some(Cell::FieldHere(f)) if f == &["gfs-2:0", "gfs-1:0"]));
+        assert_eq!(r.selected.as_deref(), Some(gfs.id.as_str()));
+        assert_eq!(label(&t, "update"), "Update GFS");
+        assert_eq!(label(&t, "get-another"), "Get another");
+        assert_eq!(label(&t, "delete"), "Delete GFS");
+        let delete = find(&t, "delete").unwrap();
+        assert_eq!(delete.hints, [("look".to_string(), "quiet".to_string())]);
+        let row: Vec<&str> = find(&t, "actions")
+            .unwrap()
+            .children
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect();
+        assert_eq!(row, ["update", "get-another"]);
+        let order: Vec<&str> = t.children.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(order, ["models", "actions", "delete"]);
+    }
+
+    #[test]
+    fn a_model_that_has_ended_stays_in_the_list_and_says_when() {
+        let s = saved();
+        // GFS ends at 78 h, ECMWF at 84 h.
+        let t = main_panel(&gfs_view(), &s, 79 * H, false, false);
+        let r = rows(&t, "models");
+        let gfs = &r.rows[1];
+        assert!(matches!(&gfs.detail[..], [Cell::Text(w), Cell::Time(e)]
+                if w == "ended" && *e == 78 * H));
+        assert!(matches!(gfs.level, Level::Warning));
+        assert!(gfs.value.is_none());
+        assert!(matches!(r.rows[0].level, Level::Info));
+        assert_eq!(label(&t, "update"), "Update GFS");
+        assert_eq!(ended_sources(&s, 78 * H), Vec::<String>::new());
+        assert_eq!(ended_sources(&s, 79 * H), [s[0].source.clone()]);
+    }
+
+    #[test]
+    fn a_file_with_no_run_time_says_its_age_is_not_known() {
+        let s = vec![dataset("club.grb2", None, 0, &[Quantity::Wind])];
+        let v = View {
+            source: Some("club.grb2".into()),
+            ..View::default()
+        };
+        let t = main_panel(&v, &s, H, false, false);
+        assert_eq!(
+            texts(&rows(&t, "models").rows[0].detail),
+            ["age not known", "ends"]
+        );
+        assert_eq!(
+            texts(&buttons(&v, &s, H)[1].label),
+            ["club.grb2", "age not known"]
+        );
+    }
     #[test]
     fn delete_asks_first() {
         let s = saved();
         let mut v = gfs_view();
-        let t = which_panel(&v, &s, &published(&s), NOW, true, false, vec![]);
+        let t = main_panel(&v, &s, NOW, true, false);
         assert!(find(&t, "delete").is_none());
-        assert!(
-            matches!(&find(&t, "delete-ask").unwrap().kind, UiKind::Text(t)
-            if t.text == "Delete GFS?")
+        assert_eq!(label(&t, "delete-ask"), "Delete GFS?");
+        assert_eq!(
+            label(&t, "delete-why"),
+            "You need internet to get it again."
         );
+        assert_eq!(label(&t, "delete-yes"), "Delete");
+        assert_eq!(label(&t, "delete-no"), "Keep");
         let (mut asking, fields) = (false, published(&s));
         let press = |n: &str, asking: &mut bool, v: &mut View| {
-            handle("which", n, &UiAction::Press, v, &s, &fields, NOW, asking)
+            handle("main", n, &UiAction::Press, v, &s, &fields, NOW, asking)
         };
         assert_eq!(press("delete", &mut asking, &mut v), Outcome::Redraw);
         assert!(asking);
@@ -662,7 +750,6 @@ mod tests {
             Outcome::Delete(vec!["gfs-1".to_string()])
         );
     }
-
     #[test]
     fn an_opened_file_has_no_update() {
         let s = vec![dataset("club.grb2", None, H, &[Quantity::Wind])];
@@ -670,9 +757,25 @@ mod tests {
             source: Some("club.grb2".into()),
             ..View::default()
         };
-        let t = which_panel(&v, &s, &published(&s), NOW, false, false, vec![]);
+        let t = main_panel(&v, &s, NOW, false, false);
         assert!(find(&t, "update").is_none());
+        assert!(find(&t, "get-another").is_some());
         assert_eq!(rows(&t, "models").rows[0].title, "club.grb2");
+        let ask = main_panel(&v, &s, NOW, true, false);
+        assert!(
+            find(&ask, "delete-why").is_none(),
+            "a file is not from the net"
+        );
+        // Also when the file says which model it is from: an opened file
+        // has the hash of its content.
+        let mut named = vec![dataset("gfs-file", Some("gfs"), H, &[Quantity::Wind])];
+        named[0].hash = "0123456789abcdef".to_string();
+        let v = View {
+            source: Some(named[0].source.clone()),
+            ..View::default()
+        };
+        let ask = main_panel(&v, &named, NOW, true, false);
+        assert!(find(&ask, "delete-why").is_none());
     }
 
     #[test]
@@ -699,17 +802,17 @@ mod tests {
         act("what", "wind-look", UiAction::SetChoice(1), &mut v);
         assert!(v.pressure_lines && !v.wind_barbs);
         assert_eq!(
-            act("which", "models", pick(&s[1].source), &mut v),
+            act("main", "models", pick(&s[1].source), &mut v),
             Outcome::Changed
         );
         assert_eq!(v.source.as_deref(), Some(s[1].source.as_str()));
         assert_eq!(v.group, Group::Wind, "ECMWF has no gusts");
         assert_eq!(
-            act("which", "update", UiAction::Press, &mut v),
+            act("main", "update", UiAction::Press, &mut v),
             Outcome::Update("ecmwf-1".to_string())
         );
         assert_eq!(
-            act("which", "get-another", UiAction::Press, &mut v),
+            act("main", "get-another", UiAction::Press, &mut v),
             Outcome::Open("get")
         );
     }
@@ -729,12 +832,12 @@ mod tests {
         let s = two_areas();
         let b = buttons(&gfs_view(), &s, NOW);
         assert!(matches!(&b[1].label[1], Cell::Age(a) if a.since_ms == 6 * H));
-        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, false, false, vec![]);
-        let made = &rows(&n, "models").rows[0].detail[1];
-        assert!(matches!(made, Cell::Time(t) if *t == 6 * H));
+        let n = main_panel(&gfs_view(), &s, NOW, false, false);
+        let age = &rows(&n, "models").rows[0].detail[0];
+        assert!(matches!(age, Cell::Age(a) if a.since_ms == 6 * H));
         // Update fetches that one.
         let out = handle(
-            WHICH,
+            "main",
             "update",
             &UiAction::Press,
             &mut gfs_view(),
@@ -765,29 +868,18 @@ mod tests {
     #[test]
     fn update_and_delete_are_off_while_a_job_runs() {
         let s = saved();
-        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, false, true, vec![]);
+        let n = main_panel(&gfs_view(), &s, NOW, false, true);
         for id in ["update", "delete"] {
             assert!(find(&n, id).unwrap().off.is_some(), "{id}");
         }
     }
 
     #[test]
-    fn a_forecast_with_nothing_left_has_ended() {
-        let s = saved();
-        // GFS runs from 6 h to 78 h.
-        assert_eq!(ended(&gfs_view(), &s, 78 * H), None);
-        let e = ended(&gfs_view(), &s, 79 * H).expect("ended");
-        assert_eq!((e.name.as_str(), e.at_ms), ("GFS", 78 * H));
-        assert_eq!(e.update.as_deref(), Some("gfs-1"));
-    }
-
-    #[test]
     fn two_areas_of_one_model_say_so() {
         let s = two_areas();
-        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, true, false, vec![]);
+        let n = main_panel(&gfs_view(), &s, NOW, true, false);
         let row = &rows(&n, "models").rows[0];
         assert!(texts(&row.detail).contains(&"2 areas".to_string()));
-        assert!(matches!(&find(&n, "delete-ask").unwrap().kind,
-            UiKind::Text(t) if t.text == "Delete GFS, 2 areas?"));
+        assert_eq!(label(&n, "delete-ask"), "Delete GFS, 2 areas?");
     }
 }

@@ -178,6 +178,8 @@ struct State {
     /// What `fields.show` was last given.
     last_shown: Option<Vec<crate::view::FieldShow>>,
     delete_asking: bool,
+    /// The models with no data left, as last shown.
+    ended: Vec<String>,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
     last_bar_ms: Option<u64>,
     /// The text the bar last showed: a new text is always sent.
@@ -540,24 +542,29 @@ fn show_panel() {
     let inp = Inputs::new(&settings, wall_ms());
     STATE.with(|s| {
         let st = &mut *s.borrow_mut();
-        let ended = chart::ended(&st.view, &st.saved, inp.now_ms);
-        st.panel.set_forecast_ended(ended);
+        st.ended = chart::ended_sources(&st.saved, inp.now_ms);
     });
-    let (main, get, what, which, buttons, list) = STATE.with(|s| {
+    let (main, get, what, buttons, list) = STATE.with(|s| {
         let st = s.borrow();
-        (
-            panel::render_main(&st.panel, &inp),
-            panel::render_get(&st.panel, &inp),
-            chart::what_panel(&st.view, &st.saved, &published),
-            chart::which_panel(
+        let main = if st.saved.is_empty() {
+            panel::render_get(&st.panel, &inp)
+        } else {
+            let mut messages = panel::report_nodes(&st.panel, &inp);
+            messages.extend(panel::saved_notes(&st.panel));
+            chart::weather_panel(
                 &st.view,
                 &st.saved,
                 &published,
                 inp.now_ms,
                 st.delete_asking,
                 st.panel.is_running(),
-                panel::report_nodes(&st.panel, &inp),
-            ),
+                messages,
+            )
+        };
+        (
+            main,
+            panel::render_get(&st.panel, &inp),
+            chart::what_panel(&st.view, &st.saved, &published),
             chart::buttons(&st.view, &st.saved, inp.now_ms),
             show_list(&st.view, &published),
         )
@@ -574,7 +581,6 @@ fn show_panel() {
     set_panel(chart::HERE, here);
     set_panel(chart::GET, get);
     set_panel(chart::WHAT, what);
-    set_panel(chart::WHICH, which);
     if let Err(e) = ui::set_chart_buttons(&buttons) {
         warn(format!("Cannot set the chart buttons: {e:?}"));
     }
@@ -627,7 +633,7 @@ fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
     });
     let Some(n) = node else { return };
     let n = n.flatten();
-    for panel in [PANEL, chart::GET, chart::HERE, chart::WHICH] {
+    for panel in [PANEL, chart::GET, chart::HERE] {
         if let Err(e) = ui::update_node(panel, &n) {
             warn(format!("Cannot update the progress bar: {e:?}"));
         }
@@ -688,13 +694,14 @@ fn ui_press(panel: String, node: String, action: UiAction) {
         PANEL | chart::GET | chart::HERE if node == panel::ids::GET_ANOTHER => {
             open_panel(chart::GET)
         }
-        PANEL | chart::GET | chart::HERE => panel_press(&panel, &node, action),
-        chart::WHAT | chart::WHICH => chart_press(&panel, &node, action),
+        chart::GET | chart::HERE => panel_press(&panel, &node, action),
+        // What is not the pick panel's own goes on to the form in it.
+        PANEL | chart::WHAT => chart_press(&panel, &node, action),
         _ => {}
     }
 }
 
-/// A press or a pick in the What or Which panel.
+/// A press or a pick in the What or Weather panel.
 fn chart_press(panel: &str, node: &str, action: UiAction) {
     lose_job();
     let published = published_fields();
@@ -923,11 +930,10 @@ impl TimeGuest for Weather {
         let lost = lose_job();
         let dropped = matches!(&e, TimeEvent::FieldDropped(id) if field_dropped(id));
         let drained = drain();
-        // The hour moved on: the forecast on show may be over.
+        // The hour moved on: a forecast may be over.
         let over = STATE.with(|s| {
             let st = s.borrow();
-            chart::ended(&st.view, &st.saved, wall_ms()).is_some()
-                != st.panel.forecast_ended().is_some()
+            chart::ended_sources(&st.saved, wall_ms()) != st.ended
         });
         if lost || dropped || drained || over {
             refresh_saved();

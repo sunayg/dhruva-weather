@@ -20,29 +20,37 @@ The package is signed by the Dhruva project. The install screen says so.
 
 ## The panel
 
-Open **Menu → Weather**.
+Open **Menu → Weather**, or tap the model button on the chart. With
+nothing saved it is the form for getting a forecast:
 
-- **Get forecast**: the area is what the chart shows (move or zoom the
-  chart to choose it). With an active route you can pick **Around
-  route** instead. Choose a **Model**, the **Days ahead**, and press
-  **Get forecast**: the button says how big the download is, and it asks
-  again above 10 MB. **Wind only** (GFS) makes it smaller, for a slow
-  link. The button is grey, with the reason under it, when it can't
-  work: "Set area", or "Too big: zoom in" (a download is kept up to 48
-  MB). Everything that starts a job is grey ("Busy") while one runs.
-- **Open file…**: use a GRIB file you already have. It works offline.
-- **Get another forecast**: once one is saved, the panel is shorter and
-  this opens the form again.
-- **Saved**: forecasts kept on the device, with the space used at the
-  bottom. The age counts from when the forecast was made, not from the
-  download. "loaded" means the forecast is ready for the chart; **What
-  shows** picks what is drawn, and **Layers** has one switch for all of
-  Weather. **Update** gets the newest run of that model
-  for the same area, days and contents. The old one is deleted only when
-  the new one is saved and on the chart whole, and has all the old one
-  had. If the download fails or is stopped, the old one stays. The same
-  happens when you get a forecast that covers an older one of the same
-  model. **Delete** asks first.
+- **Area**: what the chart shows (move or zoom the chart to choose it).
+  With an active route you can pick **Around route** instead.
+- **Model**: the row says which one is picked. Tap it for the list, with a
+  line on each: whose it is, how many days and how fine. **More models**
+  shows the finer and the less used ones.
+- **Days ahead**.
+- **Wind only** (GFS) makes it smaller, for a slow link.
+- **Open a file instead**: use a GRIB file you already have. It works
+  offline.
+- **Get GFS, 3 MB** (the model and the size): it asks again above 10 MB.
+  The button is grey, with the reason under it, when it can't work: "Set
+  area", or "Too big: zoom in" (a download is kept up to 48 MB).
+  Everything that starts a job is grey ("Busy") while one runs.
+
+Once a forecast is saved the panel lists what you have, one row for each
+model, the one on the chart ticked. A row says how old the forecast is
+(counted from when it was made, not from the download), when it ends, and
+"2 areas" when there are several. Tap a row to show that model.
+
+- **Update** gets the newest run of that model for the same area, days and
+  contents. The old one is deleted only when the new one is saved and on
+  the chart whole, and has all the old one had. If the download fails or is
+  stopped, the old one stays. The same happens when you get a forecast that
+  covers an older one of the same model.
+- **Get another** opens the form again.
+- **Delete** asks first, and removes all saved forecasts of that model.
+
+A forecast that has run out stays in the list, with "ended" and the time.
 
 When something goes wrong the panel says so in a few words: "No
 internet", "NOAA is not answering", "NOAA is busy. Try again in a few
@@ -52,9 +60,6 @@ from NOAA is damaged".
 "Can't reach NOAA" or "NOAA sent a web page, not a forecast" often means
 the Wi-Fi wants a sign-in first, as in many marinas. Open a web browser,
 sign in, then try again.
-
-When the forecast on show has run out, the panel starts with when it
-ended and an **Update** button. If a forecast is showing, it also says how old that one is.
 
 If the app is closed or stopped during a download, the panel comes back
 with the same area and model and a **Resume** button. Resume fetches only
@@ -74,14 +79,12 @@ With a forecast saved, two buttons sit on the chart.
 - **What shows** (for example "Wind" or "Waves"): pick wind, gusts, waves,
   rain, pressure or currents. The list shows the value in the middle of
   the chart. Wind shows as colours with barbs; pick **Barbs** for barbs
-  alone. You can keep pressure lines on top.
-- **Which forecast** (for example "GFS, 6 h"): the model and how old its
-  run is, with the age shown only after 24 hours. Pick another saved
-  model, or see when it was made and how far it reaches. With several areas
-  of one model, the age is that of the oldest one still drawn, and
-  **Update** refreshes that one first. **Update**,
-  **Get another** and **Delete** are here too. Delete asks first and
-  removes all saved forecasts of that model.
+  alone. You can keep pressure lines on top. **Layers** has one switch for
+  all of Weather.
+- **The model** (for example "GFS, 6 h"): the model and how old its run
+  is, with the age shown only after 24 hours. It opens the panel above.
+  With several areas of one model, the age is that of the oldest one still
+  drawn, and **Update** refreshes that one first.
 
 Where the chart is outside every saved forecast, a third button says "No
 forecast here. Get it". It opens for what is on screen, also while you follow

@@ -54,6 +54,9 @@ pub struct Model {
     /// One line for the model list.
     #[serde(default)]
     pub about: String,
+    /// The line under the name in the model list, in a sailor's words.
+    #[serde(default)]
+    pub plain: String,
     pub resolution_deg: f64,
     pub max_hours: u32,
     pub steps_h: Vec<u32>,

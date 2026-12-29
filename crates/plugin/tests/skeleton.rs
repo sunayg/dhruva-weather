@@ -99,11 +99,11 @@ fn offers_jobs_and_settings() {
     assert_eq!(offers.commands.len(), 3);
 
     let ids: Vec<_> = offers.panels.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["main", "get", "what", "which", "here"]);
+    assert_eq!(ids, ["main", "get", "what", "here"]);
     assert_eq!(offers.panels[0].title, "Weather");
     // Only the main panel is in the menu.
     let menu: Vec<_> = offers.panels.iter().map(|p| p.menu).collect();
-    assert_eq!(menu, [true, false, false, false, false]);
+    assert_eq!(menu, [true, false, false, false]);
     assert!(offers.layers.is_empty());
     assert_eq!(
         offers.wants,
@@ -136,7 +136,7 @@ fn offers_jobs_and_settings() {
     let panel = kit.panel("main").expect("a panel");
     assert_eq!(panel.id, "root");
     assert!(matches!(panel.kind, UiKind::Column));
-    assert_eq!(panel.children.len(), 2);
+    assert_eq!(panel.children.len(), 1);
 
     // A download with no arguments is a plain error, never a crash.
     match kit.job(1, "download", &[]) {

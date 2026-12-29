@@ -33,7 +33,6 @@ pub fn offers() -> Offers {
             (PANEL, "Weather", true),
             (chart::GET, "Get forecast", false),
             (chart::WHAT, "What to show", false),
-            (chart::WHICH, "Which forecast", false),
             (chart::HERE, "Get forecast", false),
         ]
         .into_iter()

@@ -744,3 +744,13 @@ fn a_web_page_is_a_web_page_whatever_its_status() {
         Err(ReplyError::Http(500))
     );
 }
+
+/// The line a sailor picks a model by, and it must not lie about the days.
+#[test]
+fn every_model_has_a_plain_line_that_agrees_with_its_days() {
+    for m in Catalogue::builtin().models() {
+        assert!(!m.plain.is_empty(), "{}", m.id);
+        let days = format!("{} days", m.max_hours / 24);
+        assert!(m.plain.contains(&days), "{}: {} ({days})", m.id, m.plain);
+    }
+}

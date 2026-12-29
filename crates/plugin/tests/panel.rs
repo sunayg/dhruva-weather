@@ -23,7 +23,15 @@ const MODELS: &str =
 const MODELS_URL: &str = "https://grib.bosun.io/models";
 
 fn warnings(kit: &Kit) -> Vec<String> {
+    // Three hints are newer than this test kit's list; the app takes them.
     kit.warnings()
+        .into_iter()
+        .filter(|w| !["pin", "look", "opens"].iter().any(|h| new_hint(w, h)))
+        .collect()
+}
+
+fn new_hint(warning: &str, hint: &str) -> bool {
+    warning.contains(&format!("hint \"{hint}\"")) && warning.ends_with("is not known")
 }
 
 fn wasm_path() -> PathBuf {
@@ -93,6 +101,8 @@ fn said(kit: &Kit, id: &str) -> String {
             options, selected, ..
         } => options[*selected as usize].clone(),
         UiKind::Section { title } => title.clone(),
+        // The model's one row.
+        UiKind::Rows { rows, .. } => rows[0].title.clone(),
         UiKind::Progress { text, .. } => text.clone(),
         other => panic!("{id} says nothing: {other:?}"),
     }
@@ -123,6 +133,23 @@ fn area(s: f64, n: f64, w: f64, e: f64) -> UiAction {
 
 const SPAIN: (f64, f64, f64, f64) = (44.0, 46.0, -6.0, -4.0);
 
+/// Picks a model that shows in the short list, as a person does.
+fn model(kit: &mut Kit, id: &str) {
+    let now = match &node(kit, "model").kind {
+        UiKind::Rows { rows, .. } => rows[0].id.clone(),
+        other => panic!("{other:?}"),
+    };
+    act(kit, "model", UiAction::PickRow(now));
+    act(kit, "pick-wind", UiAction::PickRow(id.to_string()));
+}
+
+fn listed(kit: &Kit, id: &str) -> Vec<String> {
+    match &node(kit, id).kind {
+        UiKind::Rows { rows, .. } => rows.iter().map(|r| r.title.clone()).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
 fn set_spain(kit: &mut Kit) {
     act(kit, "area", area(SPAIN.0, SPAIN.1, SPAIN.2, SPAIN.3));
 }
@@ -149,11 +176,6 @@ fn days(kit: &mut Kit, days: &str) {
     };
     let i = options.iter().position(|o| o == days).expect("offered");
     act(kit, "days", UiAction::SetChoice(i as u32));
-}
-
-/// The saved forecast the plugin put on the chart first.
-fn dataset(kit: &Kit) -> String {
-    kit.published_fields()[0].dataset.clone()
 }
 
 /// Why a panel item is off, if it is.
@@ -199,19 +221,29 @@ fn bosun_too_large() -> serde_json::Value {
 const ROUTE: [(f64, f64); 3] = [(40.0, -10.0), (44.0, -6.0), (42.0, -8.0)];
 
 #[test]
-fn panel_has_download_and_open_side_by_side() {
+fn with_nothing_saved_the_weather_panel_is_the_form() {
     let kit = plugin().start().expect("the plugin starts");
     let root = panel(&kit);
     assert_eq!(root.id, "root");
-    assert_eq!(said(&kit, "get"), "Get forecast");
-    assert_eq!(said(&kit, "saved"), "Saved");
-    let actions = node(&kit, "actions");
-    assert!(matches!(actions.kind, UiKind::Row));
-    let ids: Vec<_> = actions.children.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(ids, ["download", "open-file"]);
-    assert_eq!(said(&kit, "download"), "Get forecast");
-    assert_eq!(said(&kit, "open-file"), "Open file…");
-    assert_eq!(said(&kit, "footer"), "0 of 200 MB");
+    let ids: Vec<_> = node(&kit, "get")
+        .children
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "area",
+            "model",
+            "days",
+            "wind-only",
+            "open-file",
+            "download"
+        ]
+    );
+    assert_eq!(said(&kit, "download"), "Get GFS");
+    assert_eq!(said(&kit, "open-file"), "Open a file instead");
+    assert!(!has(&kit, "models"));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
 
@@ -258,25 +290,21 @@ fn area_defaults_to_route_when_active_else_pick() {
 }
 
 #[test]
-fn gfs_from_noaa_default_bosun_labelled() {
+fn the_model_list_opens_from_its_row_and_closes_on_a_pick() {
     let mut kit = plugin().start().unwrap();
     assert_eq!(said(&kit, "model"), "GFS");
-    assert_eq!(
-        said(&kit, "model-note"),
-        "American, 0.25°, up to 16 days. From NOAA. nomads.ncep.noaa.gov sees the area."
-    );
-    // GFS is the one choice among the wind models; the currents follow.
-    let n = node(&kit, "model");
-    let UiKind::Choice { options, .. } = &n.kind else {
-        panic!("a choice");
-    };
-    assert!(options.iter().any(|o| o == "GFS"));
-    assert_eq!(options.last().unwrap(), "RTOFS fine");
     assert!(has(&kit, "wind-only"));
-    // A community model says so, and names its server.
-    act(&mut kit, "model", UiAction::SetChoice(0));
+    act(&mut kit, "model", UiAction::PickRow("gfs".into()));
+    assert_eq!(listed(&kit, "pick-wind"), ["GFS", "ECMWF", "ICON"]);
+    assert_eq!(listed(&kit, "pick-cur"), ["SMOC"]);
+    assert!(said(&kit, "model-note").ends_with("sees the area you ask for."));
+    assert!(!has(&kit, "download") && !has(&kit, "days"));
+    press(&mut kit, "more-models");
+    assert_eq!(listed(&kit, "pick-wind").len(), 8);
+    assert_eq!(listed(&kit, "pick-cur"), ["SMOC", "RTOFS", "RTOFS fine"]);
+    act(&mut kit, "pick-wind", UiAction::PickRow("ecmwf0p25".into()));
     assert_eq!(said(&kit, "model"), "ECMWF");
-    assert!(said(&kit, "model-note").ends_with("grib.bosun.io sees the area."));
+    assert!(has(&kit, "download"));
     assert!(
         !has(&kit, "wind-only"),
         "a community server sends its whole set"
@@ -286,7 +314,7 @@ fn gfs_from_noaa_default_bosun_labelled() {
 #[test]
 fn above_limit_asks_in_panel() {
     let mut kit = plugin().start().unwrap();
-    act(&mut kit, "model", UiAction::SetChoice(0));
+    model(&mut kit, "ecmwf0p25");
     act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
     days(&mut kit, "5");
     press(&mut kit, "download");
@@ -330,10 +358,10 @@ fn above_limit_asks_in_panel() {
 #[test]
 fn a_small_download_starts_without_asking() {
     let mut kit = plugin().start().unwrap();
-    act(&mut kit, "model", UiAction::SetChoice(0));
+    model(&mut kit, "ecmwf0p25");
     set_spain(&mut kit);
     days(&mut kit, "2");
-    assert!(said(&kit, "download").starts_with("Get forecast, "));
+    assert!(said(&kit, "download").starts_with("Get "));
     press(&mut kit, "download");
     let jobs = kit.started_jobs();
     assert_eq!(jobs.len(), 1);
@@ -347,7 +375,7 @@ fn failure_offers_gfs_one_tap() {
         .recorded_replies(&bosun_too_large().to_string())
         .start()
         .unwrap();
-    act(&mut kit, "model", UiAction::SetChoice(0));
+    model(&mut kit, "ecmwf0p25");
     set_spain(&mut kit);
     days(&mut kit, "2");
     press(&mut kit, "download");
@@ -379,22 +407,18 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
     let r = line(&jobs[0].result).unwrap();
     assert!(r.starts_with("Opened: wind, pressure"), "{r}");
     assert!(said(&kit, "msg-0").starts_with("Opened: wind, pressure"));
-    let id = dataset(&kit);
-    let UiKind::Rows { rows, .. } = node(&kit, &format!("ds-{id}-info")).kind.clone() else {
-        panic!("no row for the file");
+    let UiKind::Rows { rows, .. } = node(&kit, "models").kind.clone() else {
+        panic!("no list");
     };
+    assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].title, "gfs-biscay.grb2");
-    // The run's age, not "now" for a file opened just now.
+    // The file's run is long past on any day this runs: it says so, and
+    // never "now" for a file opened just now.
     assert!(
-        matches!(&rows[0].detail[0], Cell::Age(a) if a.since_ms > 0),
+        matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "ended"),
         "{:?}",
         rows[0].detail
     );
-    assert_eq!(
-        rows[0].detail.last(),
-        Some(&Cell::Text("loaded".to_string()))
-    );
-    assert!(said(&kit, "footer").ends_with(" of 200 MB"));
     // The job's progress went to the bar without a refusal.
     assert!(!kit.progress().is_empty());
     let logs = kit.logs();
@@ -409,27 +433,26 @@ fn delete_asks_in_place() {
         .start()
         .unwrap();
     press(&mut kit, "open-file");
-    let id = dataset(&kit);
-    // Delete asks in the row: no job.
-    press(&mut kit, &format!("del-{id}"));
+    // Delete asks first: no job.
+    press(&mut kit, "delete");
     assert_eq!(kit.started_jobs().len(), 1);
-    assert_eq!(said(&kit, &format!("ds-{id}-ask")), "Delete?");
-    assert_eq!(said(&kit, &format!("del-yes-{id}")), "Delete");
-    assert_eq!(said(&kit, &format!("del-no-{id}")), "Keep");
-    // Keep: the row is as it was, the forecast is still on the chart.
-    press(&mut kit, &format!("del-no-{id}"));
-    assert!(has(&kit, &format!("del-{id}")) && !has(&kit, &format!("del-yes-{id}")));
+    assert_eq!(said(&kit, "delete-ask"), "Delete gfs-biscay.grb2?");
+    assert!(!has(&kit, "delete-why"), "a file is not from the internet");
+    assert_eq!(said(&kit, "delete-yes"), "Delete");
+    assert_eq!(said(&kit, "delete-no"), "Keep");
+    // Keep: as it was, the forecast is still on the chart.
+    press(&mut kit, "delete-no");
+    assert!(has(&kit, "delete") && !has(&kit, "delete-yes"));
     assert!(!kit.published_fields().iter().all(|f| f.removed));
-    // Delete, then Delete: the job runs and the row goes.
-    press(&mut kit, &format!("del-{id}"));
-    press(&mut kit, &format!("del-yes-{id}"));
+    // Delete, then Delete: the job runs and the form is back.
+    press(&mut kit, "delete");
+    press(&mut kit, "delete-yes");
     let jobs = kit.started_jobs();
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[1].name, "delete-dataset");
     assert!(jobs[1].result.is_ok(), "{:?}", jobs[1].result);
-    assert!(!has(&kit, &format!("ds-{id}")));
+    assert!(!has(&kit, "models") && has(&kit, "download"));
     assert!(kit.published_fields().iter().all(|f| f.removed));
-    assert_eq!(said(&kit, "footer"), "0 of 200 MB");
 }
 
 #[test]
@@ -444,7 +467,7 @@ fn no_duplicate_node_ids() {
         .unwrap();
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
     act(&mut kit, "wind-only", UiAction::SetBool(true));
-    act(&mut kit, "model", UiAction::SetChoice(0));
+    model(&mut kit, "ecmwf0p25");
     days(&mut kit, "5");
     act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
     assert_eq!(said(&kit, "where"), "This view");
@@ -454,9 +477,8 @@ fn no_duplicate_node_ids() {
     act(&mut kit, "where", UiAction::SetChoice(1));
     assert_eq!(said(&kit, "where"), "Around route");
     press(&mut kit, "open-file");
-    let id = dataset(&kit);
-    press(&mut kit, &format!("del-{id}"));
-    assert!(has(&kit, &format!("del-yes-{id}")));
+    press(&mut kit, "delete");
+    assert!(has(&kit, "delete-yes"));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
 
@@ -467,7 +489,7 @@ fn download_too_big_says_why_and_is_off() {
     let mut kit = plugin().start().unwrap();
     act(&mut kit, "area", area(15.0, 65.0, -70.0, -20.0));
     days(&mut kit, "10");
-    assert_eq!(said(&kit, "download"), "Get forecast");
+    assert_eq!(said(&kit, "download"), "Get GFS");
     assert_eq!(off(&kit, "download").as_deref(), Some("Too big: zoom in"));
     assert_eq!(off(&kit, "open-file"), None);
     // The press does nothing: no job, no ask, no line.
@@ -477,7 +499,7 @@ fn download_too_big_says_why_and_is_off() {
     assert!(kit.unrecorded_fetches().is_empty());
     // A smaller area, and Download is on again.
     set_spain(&mut kit);
-    assert!(said(&kit, "download").starts_with("Get forecast, "));
+    assert!(said(&kit, "download").starts_with("Get "));
     assert_eq!(off(&kit, "download"), None);
     assert!(warnings(&kit).is_empty(), "{:?}", warnings(&kit));
 }
@@ -495,10 +517,10 @@ fn nothing_is_off_in_a_ready_panel() {
     let mut offs = Vec::new();
     walk(&panel(&kit), &mut offs);
     assert!(offs.is_empty(), "{offs:?}");
-    // The one hint: the app picks the area on the chart.
+    // The area is picked on the chart; the other three are how it looks.
     let mut hinted = Vec::new();
     hints(&panel(&kit), &mut hinted);
-    assert_eq!(hinted, ["area"]);
+    assert_eq!(hinted, ["area", "model", "open-file", "download"]);
 }
 
 fn hints(n: &UiNode, out: &mut Vec<String>) {
@@ -515,11 +537,10 @@ fn each_job_returns_a_short_line() {
         .start()
         .unwrap();
     press(&mut kit, "open-file");
-    let id = dataset(&kit);
     let opened = line(&kit.started_jobs()[0].result).unwrap();
     assert!(opened.starts_with("Opened: wind, pressure"), "{opened}");
-    press(&mut kit, &format!("del-{id}"));
-    press(&mut kit, &format!("del-yes-{id}"));
+    press(&mut kit, "delete");
+    press(&mut kit, "delete-yes");
     assert_eq!(
         line(&kit.started_jobs()[1].result),
         Ok("Deleted".to_string())
@@ -559,20 +580,20 @@ fn a_saved_forecast_brings_buttons_and_leaves_with_them() {
     assert!(button_ids(&kit).is_empty(), "nothing saved");
     press(&mut kit, "open-file");
     assert_eq!(button_ids(&kit), ["what", "which", "get-here"]);
-    // With a forecast saved the menu offers another, and the form is its own
-    // panel.
+    // With a forecast saved the panel lists it and offers another; the form
+    // is its own panel.
     assert!(!has(&kit, "download") && has(&kit, "get-another"));
     assert!(in_panel(&kit, "get", "download"));
     press(&mut kit, "get-another");
     assert_eq!(kit.opened_panels(), ["get"]);
-    // Delete from "which", asked first.
-    kit.ui("which", "delete", UiAction::Press).unwrap();
-    assert!(in_panel(&kit, "which", "delete-ask"));
-    kit.ui("which", "delete-yes", UiAction::Press).unwrap();
+    // Delete, asked first.
+    press(&mut kit, "delete");
+    assert!(has(&kit, "delete-ask"));
+    press(&mut kit, "delete-yes");
     assert!(kit.published_fields().iter().all(|f| f.removed));
     assert!(button_ids(&kit).is_empty());
     assert!(has(&kit, "download"), "the form is in the menu again");
-    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
+    assert!(warnings(&kit).is_empty(), "{:?}", warnings(&kit));
 }
 
 #[test]
@@ -608,13 +629,10 @@ fn current_without_a_current_model_opens_get_with_one_chosen() {
     pick(&mut kit, "what", "groups", "current");
     assert_eq!(kit.opened_panels(), ["get"]);
     let get = kit.panel("get").unwrap();
-    let UiKind::Choice {
-        options, selected, ..
-    } = &find(&get, "model").unwrap().kind
-    else {
-        panic!("a choice");
+    let UiKind::Rows { rows, .. } = &find(&get, "model").unwrap().kind else {
+        panic!("the model's row");
     };
-    assert_eq!(options[*selected as usize], "SMOC");
+    assert_eq!(rows[0].title, "SMOC");
 }
 
 /// The box the area item asks the chart to show.
@@ -677,7 +695,7 @@ fn a_restart_keeps_the_model_and_days_but_not_the_area() {
     let dir = folder("last");
     let mut kit = plugin().data_dir(&dir).start().unwrap();
     set_spain(&mut kit);
-    act(&mut kit, "model", UiAction::SetChoice(1));
+    model(&mut kit, "gfs");
     days(&mut kit, "3");
     let model = said(&kit, "model");
     // Nothing is recorded: the download fails, and what was asked is kept.
@@ -807,25 +825,18 @@ fn works_without_the_routes_permission() {
 }
 
 #[test]
-fn an_ended_forecast_says_so_first() {
+fn an_ended_forecast_stays_in_the_list_and_says_so() {
     // The test file's forecast is long over.
     let mut kit = plugin()
         .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
         .start()
         .unwrap();
-    assert!(!has(&kit, "ended"));
     press(&mut kit, "open-file");
-    let first = &panel(&kit).children[0];
-    assert_eq!(first.id, "ended");
-    let UiKind::Rows { rows, .. } = &first.kind else {
-        panic!("{:?}", first.kind);
+    let UiKind::Rows { rows, .. } = node(&kit, "models").kind.clone() else {
+        panic!("no list");
     };
-    assert!(rows[0].title.ends_with("ended"), "{}", rows[0].title);
+    assert!(matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "ended"));
+    assert!(rows[0].value.is_none());
     // An opened file has nothing to update from.
-    assert!(
-        !panel(&kit)
-            .children
-            .iter()
-            .any(|n| n.id.starts_with("ended-up"))
-    );
+    assert!(!has(&kit, "update"));
 }
