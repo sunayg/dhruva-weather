@@ -77,6 +77,8 @@ pub struct View {
     pub group: Group,
     pub pressure_lines: bool,
     pub wind_colours: bool,
+    /// The model that showed before a current model took over.
+    pub before_current: Option<String>,
 }
 
 fn has(fields: &[Field], source: &str, group: Group) -> bool {
@@ -96,10 +98,23 @@ fn newest_with(fields: &[Field], group: Group) -> Option<&str> {
 }
 
 impl View {
+    /// Shows `source`, remembering the model a current model takes over from.
+    fn switch(&mut self, source: &str, fields: &[Field]) {
+        let currents_only =
+            |s: &str| !has(fields, s, Group::Wind) && has(fields, s, Group::Current);
+        if let Some(old) = &self.source
+            && currents_only(source)
+            && !currents_only(old)
+        {
+            self.before_current = Some(old.clone());
+        }
+        self.source = Some(source.to_string());
+    }
+
     /// Shows `source`: the quantity stays if it has it, else wind, or
     /// current for a current model.
     pub fn downloaded(&mut self, source: &str, fields: &[Field]) {
-        self.source = Some(source.to_string());
+        self.switch(source, fields);
         if !has(fields, source, self.group) {
             self.group = [Group::Wind, Group::Current, Group::Pressure, Group::Waves]
                 .into_iter()
@@ -132,12 +147,17 @@ impl View {
     pub fn pick(&mut self, group: Group, fields: &[Field]) -> Pick {
         let source = match &self.source {
             Some(s) if has(fields, s, group) => s.clone(),
-            _ => match newest_with(fields, group) {
+            _ => match self
+                .before_current
+                .as_deref()
+                .filter(|s| has(fields, s, group))
+                .or_else(|| newest_with(fields, group))
+            {
                 Some(s) => s.to_string(),
                 None => return Pick::GetOne,
             },
         };
-        self.source = Some(source);
+        self.switch(&source, fields);
         self.group = group;
         Pick::Shown
     }
@@ -342,6 +362,24 @@ mod tests {
         assert_eq!(v.source.as_deref(), Some("SMOC"));
         assert_eq!(v.pick(Group::Wind, &saved()), Pick::Shown);
         assert_eq!((v.source.as_deref(), v.group), (Some("ECMWF"), Group::Wind));
+    }
+
+    #[test]
+    fn wind_after_current_goes_back_to_the_model_before() {
+        // GFS, not the newer ECMWF, however the currents came to show.
+        let fields = saved();
+        let mut v = view("GFS", Group::Wind);
+        v.pick(Group::Current, &fields);
+        assert_eq!(v.pick(Group::Wind, &fields), Pick::Shown);
+        assert_eq!(v.source.as_deref(), Some("GFS"));
+        v.downloaded("SMOC", &fields);
+        v.pick(Group::Gusts, &fields);
+        assert_eq!(v.source.as_deref(), Some("GFS"));
+        // Deleted since: the newest that has it.
+        v.pick(Group::Current, &fields);
+        let left: Vec<Field> = fields.into_iter().filter(|f| f.source != "GFS").collect();
+        v.pick(Group::Wind, &left);
+        assert_eq!(v.source.as_deref(), Some("ECMWF"));
     }
 
     #[test]
