@@ -426,7 +426,7 @@ dependencies = [
 [[package]]
 name = "dhruva-plugin-host"
 version = "0.1.0"
-source = "git+https://github.com/sunayg/dhruva-nav?rev=7cc7edea054477fe176eec4467682e79f5bad032#7cc7edea054477fe176eec4467682e79f5bad032"
+source = "git+https://github.com/sunayg/dhruva-nav?rev=22990736296e724dedf83503abf4b069fc2a0498#22990736296e724dedf83503abf4b069fc2a0498"
 dependencies = [
  "dhruva-plugin-protocol",
  "libc",
@@ -439,7 +439,7 @@ dependencies = [
 [[package]]
 name = "dhruva-plugin-protocol"
 version = "0.1.0"
-source = "git+https://github.com/sunayg/dhruva-nav?rev=7cc7edea054477fe176eec4467682e79f5bad032#7cc7edea054477fe176eec4467682e79f5bad032"
+source = "git+https://github.com/sunayg/dhruva-nav?rev=22990736296e724dedf83503abf4b069fc2a0498#22990736296e724dedf83503abf4b069fc2a0498"
 dependencies = [
  "postcard",
  "rustix",
@@ -449,7 +449,7 @@ dependencies = [
 [[package]]
 name = "dhruva-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/sunayg/dhruva-nav?rev=7cc7edea054477fe176eec4467682e79f5bad032#7cc7edea054477fe176eec4467682e79f5bad032"
+source = "git+https://github.com/sunayg/dhruva-nav?rev=22990736296e724dedf83503abf4b069fc2a0498#22990736296e724dedf83503abf4b069fc2a0498"
 dependencies = [
  "wit-bindgen",
 ]
@@ -457,7 +457,7 @@ dependencies = [
 [[package]]
 name = "dhruva-plugin-testkit"
 version = "0.1.0"
-source = "git+https://github.com/sunayg/dhruva-nav?rev=7cc7edea054477fe176eec4467682e79f5bad032#7cc7edea054477fe176eec4467682e79f5bad032"
+source = "git+https://github.com/sunayg/dhruva-nav?rev=22990736296e724dedf83503abf4b069fc2a0498#22990736296e724dedf83503abf4b069fc2a0498"
 dependencies = [
  "dhruva-plugin-host",
  "dhruva-plugin-protocol",
