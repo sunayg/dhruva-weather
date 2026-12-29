@@ -12,5 +12,5 @@ mod size;
 
 pub use catalogue::{AreaLimits, Catalogue, Group, Model, Server};
 pub use plan::{Area, Fetch, ParamSet, PlanError, Request, RunInfo, nomads_cycle, plan};
-pub use reply::{ReplyError, check_reply, latest_run};
+pub use reply::{ReplyError, check_reply, is_web_page, latest_run};
 pub use size::estimate_bytes;

@@ -105,7 +105,10 @@ fn offers_jobs_and_settings() {
     let menu: Vec<_> = offers.panels.iter().map(|p| p.menu).collect();
     assert_eq!(menu, [true, false, false, false]);
     assert!(offers.layers.is_empty());
-    assert_eq!(offers.wants, [EventKind::FieldsChanged]);
+    assert_eq!(
+        offers.wants,
+        [EventKind::FieldsChanged, EventKind::ChartTime]
+    );
 
     let schema: serde_json::Value = serde_json::from_str(
         offers

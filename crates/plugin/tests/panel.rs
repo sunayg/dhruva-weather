@@ -136,7 +136,7 @@ fn line(v: &Result<Value, CallError>) -> Result<String, String> {
     };
     {
         let (Ok(t) | Err(t)) = &text;
-        assert!(!t.contains('{') && t.chars().count() <= 60, "{t:?}");
+        assert!(!t.contains('{') && t.chars().count() <= 100, "{t:?}");
     }
     text
 }
@@ -322,9 +322,12 @@ fn above_limit_asks_in_panel() {
     );
     assert_eq!(
         line(&jobs[0].result),
-        Err("ECMWF is not answering".to_string())
+        Err("Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first".to_string())
     );
-    assert_eq!(said(&kit, "msg-0"), "ECMWF is not answering");
+    assert_eq!(
+        said(&kit, "msg-0"),
+        "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first"
+    );
     assert!(!has(&kit, "progress"), "the bar is gone when the job ends");
 }
 
@@ -745,4 +748,28 @@ fn works_without_the_routes_permission() {
     assert!(!has(&kit, "where"), "no Around route");
     set_spain(&mut kit);
     assert_eq!(off(&kit, "download"), None);
+}
+
+#[test]
+fn an_ended_forecast_says_so_first() {
+    // The test file's forecast is long over.
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    assert!(!has(&kit, "ended"));
+    press(&mut kit, "open-file");
+    let first = &panel(&kit).children[0];
+    assert_eq!(first.id, "ended");
+    let UiKind::Rows { rows, .. } = &first.kind else {
+        panic!("{:?}", first.kind);
+    };
+    assert!(rows[0].title.ends_with("ended"), "{}", rows[0].title);
+    // An opened file has nothing to update from.
+    assert!(
+        !panel(&kit)
+            .children
+            .iter()
+            .any(|n| n.id.starts_with("ended-up"))
+    );
 }

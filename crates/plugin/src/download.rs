@@ -35,7 +35,7 @@ use dhruva_plugin_sdk::prelude::{HostError, Value};
 use serde::Serialize;
 use sources::{
     Area as GeoBox, Catalogue, Fetch, Group, Model, ParamSet, PlanError, ReplyError, Request,
-    RunInfo, Server, check_reply, estimate_bytes, latest_run, nomads_cycle, plan,
+    RunInfo, Server, check_reply, estimate_bytes, is_web_page, latest_run, nomads_cycle, plan,
 };
 
 use std::cell::Cell;
@@ -599,10 +599,11 @@ impl Task<'_> {
     /// No answer after all the tries. What the engine said only tells whether
     /// there was any internet to ask over.
     fn no_answer(&self, why: &NetError) -> Stop {
-        if *why == NetError::Offline {
-            Stop::NoNet(NO_INTERNET.to_string())
-        } else {
-            Stop::Failed(format!("{} {NOT_ANSWERING}", self.name()))
+        match why {
+            NetError::Offline => Stop::NoNet(NO_INTERNET.to_string()),
+            NetError::TimedOut => Stop::Failed(format!("{} {NOT_ANSWERING}", self.name())),
+            // Most sign-in pages cannot answer for a secure address.
+            _ => Stop::Failed(format!("{CANT_REACH}{}. {SIGN_IN}", self.name())),
         }
     }
 }
@@ -635,7 +636,15 @@ pub const NOT_ANSWERING: &str = "is not answering";
 /// Ends the reason when a server turned us away for now.
 pub const BUSY_SERVER: &str = "is busy. Try again in a few minutes";
 /// Ends the reason when a server has broken down.
-pub const FAULT: &str = "has a fault. Try again later";
+pub const FAULT: &str = "has a fault. Try later, or another model";
+/// Ends the reasons a Wi-Fi that wants a sign-in can give.
+pub const SIGN_IN: &str = "If this Wi-Fi needs a sign-in, do that first";
+const CANT_REACH: &str = "Can't reach ";
+
+/// True when the server was asked and nothing came of it.
+pub fn is_no_answer(why: &str) -> bool {
+    why.ends_with(NOT_ANSWERING) || (why.starts_with(CANT_REACH) && why.ends_with(SIGN_IN))
+}
 const DAMAGED_START: &str = "The file from ";
 const DAMAGED_END: &str = "is damaged";
 
@@ -645,7 +654,8 @@ pub fn is_plain_failure(why: &str) -> bool {
     why == NO_INTERNET
         || why == datasets::FILE_DAMAGED
         || why == datasets::NO_WEATHER
-        || why.ends_with(NOT_ANSWERING)
+        || is_no_answer(why)
+        || why.ends_with(SIGN_IN)
         || why.ends_with(BUSY_SERVER)
         || why.ends_with(FAULT)
         || (why.starts_with(DAMAGED_START) && why.ends_with(DAMAGED_END))
@@ -745,7 +755,10 @@ fn plain_reply(task: &Task, e: &ReplyError) -> String {
     match e {
         ReplyError::Refused(_) => format!("{} {BUSY_SERVER}", task.name()),
         ReplyError::Http(500..=599) => format!("{} {FAULT}", task.name()),
-        ReplyError::NotGrib { .. } => task.damaged(),
+        ReplyError::NotGrib => task.damaged(),
+        ReplyError::WebPage => {
+            format!("{} sent a web page, not a forecast. {SIGN_IN}", task.name())
+        }
         other => reply_text(task.who(), other),
     }
 }
@@ -753,8 +766,8 @@ fn plain_reply(task: &Task, e: &ReplyError) -> String {
 /// What a reply that is not usable is called.
 fn reply_text(who: &str, e: &ReplyError) -> String {
     match e {
-        ReplyError::NotGrib { title: Some(t) } => format!("{who}: not a GRIB file ({t})"),
-        ReplyError::NotGrib { title: None } => format!("{who}: not a GRIB file"),
+        ReplyError::NotGrib => format!("{who}: not a GRIB file"),
+        ReplyError::WebPage => format!("{who}: sent a web page"),
         ReplyError::ServerSaid(t) if !t.is_empty() => format!("{who}: {t}"),
         ReplyError::ServerSaid(_) => format!("{who}: request refused"),
         ReplyError::Refused(_) => format!("{who}: too many requests. Try later."),
@@ -844,6 +857,11 @@ fn bosun_run<S: Store, F: FieldSink>(
             }));
         }
     };
+    if is_web_page(status, &body) {
+        return Err(Box::new(
+            task.server_failed(plain_reply(task, &ReplyError::WebPage)),
+        ));
+    }
     match status {
         200 => {}
         403 | 429 => {
@@ -1120,11 +1138,20 @@ fn fetch_part<S: Store, F: FieldSink>(
             return Err(task.no_answer(&why));
         }
     };
-    // The body is only in the file when the answer was 200.
-    let head = if status == 200 {
-        d.store.read(&tmp, 0, HEAD_BYTES).unwrap_or_default()
-    } else {
-        Vec::new()
+    // The body is only in the file when the answer was 200. A "not allowed"
+    // is asked once more, into memory: it may be a Wi-Fi's sign-in page.
+    let head = match status {
+        200 => d.store.read(&tmp, 0, HEAD_BYTES).unwrap_or_default(),
+        401 | 403 | 407 => {
+            if task.model.server == Server::Nomads {
+                d.pacer.pace();
+            }
+            match d.net.get(&f.url) {
+                Ok((again, body)) if again == status => body,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     };
     let e = match check_reply(task.model.server, status, &head) {
         Ok(()) => {
@@ -1158,7 +1185,9 @@ fn fetch_part<S: Store, F: FieldSink>(
         }
         other => plain_reply(task, other),
     };
-    if probing && matches!(e, ReplyError::Http(404) | ReplyError::NotGrib { .. }) {
+    let not_posted = matches!(e, ReplyError::Http(404) | ReplyError::NotGrib)
+        || (e == ReplyError::WebPage && status == 200);
+    if probing && not_posted {
         return Err(Stop::NotThere(text));
     }
     Err(Stop::Failed(text))
@@ -2054,7 +2083,7 @@ mod tests {
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{id}");
             assert!(
-                reason(&r).ends_with("has a fault. Try again later"),
+                reason(&r).ends_with("has a fault. Try later, or another model"),
                 "{r:?}"
             );
             assert!(!r.offer_gfs, "{id}");
@@ -2110,7 +2139,11 @@ mod tests {
         for (e, want, offer) in [
             (NetError::TooLarge, "grib.bosun.io: reply too large", true),
             (NetError::NotAllowed, "Internet off for plugins", false),
-            (NetError::Failed("x".into()), "ECMWF is not answering", true),
+            (
+                NetError::Failed("x".into()),
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
+                true,
+            ),
         ] {
             let rig = Rig::new();
             let a = bosun_args();
@@ -2168,9 +2201,12 @@ mod tests {
             (NetError::TimedOut, "NOAA is not answering"),
             (
                 NetError::Failed("could not connect".into()),
-                "NOAA is not answering",
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
             ),
-            (NetError::Failed("x".into()), "NOAA is not answering"),
+            (
+                NetError::Failed("x".into()),
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
+            ),
         ] {
             let rig = Rig::new();
             let a = args("gfs");
@@ -2207,7 +2243,8 @@ mod tests {
                 FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Ok(status, Vec::new()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(reason(&r), "NOAA is busy. Try again in a few minutes");
-            assert_eq!(rig.requests().len(), 1);
+            let asked = if status == 403 { 2 } else { 1 };
+            assert_eq!(rig.requests().len(), asked, "{status}");
         }
     }
 
@@ -2350,10 +2387,10 @@ mod tests {
                 Reply::Ok(200, OUTDATED.as_bytes().to_vec()),
                 "grib.bosun.io: model out of date",
             ),
-            (Reply::Down("timeout".into()), "ECMWF is not answering"),
+            (Reply::Net(NetError::TimedOut), "ECMWF is not answering"),
             (
                 Reply::Ok(503, b"busy".to_vec()),
-                "ECMWF has a fault. Try again later",
+                "ECMWF has a fault. Try later, or another model",
             ),
             (
                 Reply::Ok(429, Vec::new()),
@@ -2398,7 +2435,10 @@ mod tests {
         net.routes.get_mut(&fs[1].url).unwrap().pop_front();
         let r = rig.run(&mut net, &a, 10.0);
         assert_eq!(r.status, Status::Failed, "{r:?}");
-        assert_eq!(reason(&r), "The file from NOAA is damaged");
+        assert_eq!(
+            reason(&r),
+            "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first"
+        );
         assert!(!r.offer_gfs);
         // It stops there: the last step, step 1, then the page; the page is
         // not kept, the two good steps are.
@@ -2455,7 +2495,12 @@ mod tests {
             let n = rig.requests().len();
             assert_eq!(
                 n,
-                if model == "gfs" { 4 } else { 2 },
+                match (model, status) {
+                    // A "not allowed" is read once more, for a sign-in page.
+                    ("gfs", 403) => 5,
+                    ("gfs", _) => 4,
+                    _ => 2,
+                },
                 "{:?}",
                 rig.requests()
             );
@@ -2786,7 +2831,11 @@ mod tests {
         for (failure, want, gfs) in [
             (NetError::Offline, "No internet", false),
             (NetError::TimedOut, "ECMWF is not answering", true),
-            (NetError::Failed("x".into()), "ECMWF is not answering", true),
+            (
+                NetError::Failed("x".into()),
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
+                true,
+            ),
         ] {
             let rig = Rig::new();
             let a = bosun_args();
@@ -2810,8 +2859,8 @@ mod tests {
             (silent(), "NOAA is not answering", "ECMWF is not answering"),
             (
                 Reply::Down("could not connect".into()),
-                "NOAA is not answering",
-                "ECMWF is not answering",
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
             ),
             (
                 Reply::Ok(429, Vec::new()),
@@ -2825,16 +2874,31 @@ mod tests {
             ),
             (
                 Reply::Ok(500, Vec::new()),
-                "NOAA has a fault. Try again later",
-                "ECMWF has a fault. Try again later",
+                "NOAA has a fault. Try later, or another model",
+                "ECMWF has a fault. Try later, or another model",
             ),
             (
                 Reply::Ok(503, Vec::new()),
-                "NOAA has a fault. Try again later",
-                "ECMWF has a fault. Try again later",
+                "NOAA has a fault. Try later, or another model",
+                "ECMWF has a fault. Try later, or another model",
             ),
             (
                 Reply::Ok(200, page.clone()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(511, Vec::new()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(403, page.clone()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(200, b"not a forecast".to_vec()),
                 "The file from NOAA is damaged",
                 "The file from ECMWF is damaged",
             ),

@@ -45,8 +45,15 @@ Open **Menu → Weather**.
 
 When something goes wrong the panel says so in a few words: "No
 internet", "NOAA is not answering", "NOAA is busy. Try again in a few
-minutes", "NOAA has a fault. Try again later" or "The file from NOAA is
-damaged". If a forecast is showing, it also says how old that one is.
+minutes", "NOAA has a fault. Try later, or another model" or "The file
+from NOAA is damaged".
+
+"Can't reach NOAA" or "NOAA sent a web page, not a forecast" often means
+the Wi-Fi wants a sign-in first, as in many marinas. Open a web browser,
+sign in, then try again.
+
+When the forecast on show has run out, the panel starts with when it
+ended and an **Update** button. If a forecast is showing, it also says how old that one is.
 
 If the app is closed or stopped during a download, the panel comes back
 with the same area and model and a **Resume** button. Resume fetches only

@@ -53,6 +53,6 @@ pub fn offers() -> Offers {
         ],
         settings_schema: Some(settings::SCHEMA.to_string()),
         // Told when another plugin or the user drops or replaces a field.
-        wants: vec![EventKind::FieldsChanged],
+        wants: vec![EventKind::FieldsChanged, EventKind::ChartTime],
     }
 }

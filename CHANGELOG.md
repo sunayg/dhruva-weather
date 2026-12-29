@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- A forecast that has run out says when it ended, with **Update** first.
+- A Wi-Fi sign-in page is named as that, not as a damaged file.
+- Two saved areas of one model can be told apart, and Delete says it takes
+  both.
 - **Needs the newest Dhruva**: the plugin is 0.2.0 and uses plugin API
   0.2.0. Update the app and the plugin together.
 - Buttons on the chart for what shows and which forecast, each with a short

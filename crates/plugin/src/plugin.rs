@@ -543,6 +543,11 @@ fn show_panel() {
     let settings = Settings::parse(&settings::get());
     let published = published_fields();
     let inp = Inputs::new(&settings, wall_ms());
+    STATE.with(|s| {
+        let st = &mut *s.borrow_mut();
+        let ended = chart::ended(&st.view, &st.saved, inp.now_ms);
+        st.panel.set_forecast_ended(ended);
+    });
     let (main, get, what, which, buttons, list) = STATE.with(|s| {
         let st = s.borrow();
         (
@@ -909,7 +914,13 @@ impl TimeGuest for Weather {
         let lost = lose_job();
         let dropped = matches!(&e, TimeEvent::FieldDropped(id) if field_dropped(id));
         let drained = drain();
-        if lost || dropped || drained {
+        // The hour moved on: the forecast on show may be over.
+        let over = STATE.with(|s| {
+            let st = s.borrow();
+            chart::ended(&st.view, &st.saved, wall_ms()).is_some()
+                != st.panel.forecast_ended().is_some()
+        });
+        if lost || dropped || drained || over {
             refresh_saved();
             show_panel();
         }

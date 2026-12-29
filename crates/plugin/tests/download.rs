@@ -182,7 +182,7 @@ fn line(r: Result<Value, CallError>) -> Result<String, String> {
     };
     {
         let (Ok(t) | Err(t)) = &text;
-        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
+        assert!(!t.contains('{') && t.chars().count() <= 100, "{t:?}");
     }
     text
 }
@@ -276,7 +276,10 @@ fn ask_above_10_mb_needs_confirm() {
     // With the yes it goes on (and finds no reply recorded: it fails).
     a.push(("confirmed", Value::Bool(true)));
     let r = line(kit.job(2, "download", &a));
-    assert_eq!(r, Err("ECMWF is not answering".to_string()));
+    assert_eq!(
+        r,
+        Err("Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first".to_string())
+    );
     // `/models`, and the two tries after it.
     assert_eq!(kit.unrecorded_fetches().len(), 3);
 }
@@ -372,7 +375,13 @@ fn html_reply_refused() {
     );
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Err("The file from NOAA is damaged".to_string()));
+    assert_eq!(
+        r,
+        Err(
+            "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first"
+                .to_string()
+        )
+    );
     assert_eq!(
         kept_steps(&kit),
         2,

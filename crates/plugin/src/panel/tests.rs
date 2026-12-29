@@ -1320,7 +1320,7 @@ fn a_long_reason_is_cut_to_a_line() {
         serde_json::json!({"status":"failed","reason":long}),
     )
     .unwrap_err();
-    assert!(e.chars().count() <= 80, "{}", e.chars().count());
+    assert!(e.chars().count() <= 100, "{}", e.chars().count());
 }
 
 // ---------------------------------------------------------------- update

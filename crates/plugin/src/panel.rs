@@ -11,6 +11,7 @@
 //! widgets already show (the area widget says "Not set" itself, a slider
 //! shows its value).
 
+use crate::chart::Ended;
 use crate::datasets::{
     Area as SavedArea, Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check,
 };
@@ -43,6 +44,10 @@ pub mod ids {
     /// Opens the "Get forecast" panel.
     pub const GET_ANOTHER: &str = "get-another";
     pub const RESUME: &str = "resume";
+    /// The line that says the forecast on show has ended.
+    pub const ENDED: &str = "ended";
+    /// Before the id of the Update button under that line.
+    pub const ENDED_PREFIX: &str = "ended-";
     pub const USE_GFS: &str = "use-gfs";
     pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
@@ -82,6 +87,8 @@ pub mod text {
     pub const GET_ANOTHER: &str = "Get another forecast";
     pub const CANCEL: &str = "Cancel";
     pub const RESUME: &str = "Resume";
+    pub const FORECAST: &str = "Forecast";
+    pub const AROUND: &str = "Around";
     pub const USE_GFS: &str = "Use NOAA GFS";
     pub const DELETE: &str = "Delete";
     pub const UPDATE: &str = "Update";
@@ -180,6 +187,9 @@ pub struct SavedRow {
     pub on_chart: bool,
     pub model: Option<String>,
     pub run_ms: i64,
+    /// The middle of its area (latitude, longitude), when another saved
+    /// forecast of its model would read the same.
+    pub around: Option<(f64, f64)>,
     /// What Update asks for; `None` for a file and for an older download.
     pub update: Option<SavedRequest>,
 }
@@ -243,6 +253,13 @@ fn update_args(model: &str, r: &SavedRequest) -> Vec<Arg> {
     a
 }
 
+/// The middle of an area, which may cross 180°.
+fn middle(a: &SavedArea) -> (f64, f64) {
+    let width = (a.east - a.west).rem_euclid(360.0);
+    let lon = (a.west + width / 2.0 + 180.0).rem_euclid(360.0) - 180.0;
+    ((a.south + a.north) / 2.0, lon)
+}
+
 impl SavedView {
     /// The saved forecasts, newest first, with the keep limit applied.
     pub fn from_listing(listing: &Listing, on_chart: &BTreeSet<String>, keep_mb: f64) -> Self {
@@ -260,6 +277,18 @@ impl SavedView {
                 model: s.index.model.clone(),
                 run_ms: s.index.run_ms,
                 update: s.index.model.as_ref().and(s.index.request.clone()),
+                around: s
+                    .index
+                    .area
+                    .filter(|_| {
+                        listing
+                            .datasets
+                            .iter()
+                            .filter(|o| o.index.source == s.index.source)
+                            .count()
+                            > 1
+                    })
+                    .map(|a| middle(&a)),
             })
             .collect();
         let keep = keep_check(&listing.datasets, keep_mb, on_chart, None);
@@ -322,6 +351,8 @@ pub struct PanelState {
     shown: Option<(Option<Region>, bool)>,
     /// What a failed delete said, shown beside the saved list.
     saved_msg: Option<String>,
+    /// Set when the forecast on show has no data left.
+    forecast_ended: Option<Ended>,
 }
 
 impl Default for PanelState {
@@ -342,6 +373,7 @@ impl Default for PanelState {
             ended_ms: None,
             shown: None,
             saved_msg: None,
+            forecast_ended: None,
         }
     }
 }
@@ -438,6 +470,14 @@ impl PanelState {
 
     fn around_route(&self) -> bool {
         self.use_route && self.route.is_some()
+    }
+
+    pub fn set_forecast_ended(&mut self, ended: Option<Ended>) {
+        self.forecast_ended = ended;
+    }
+
+    pub fn forecast_ended(&self) -> Option<&Ended> {
+        self.forecast_ended.as_ref()
     }
 
     /// How far the running job said it is.
@@ -588,6 +628,7 @@ impl PanelState {
     /// caller starts it and says how it went ([`started`](Self::started),
     /// [`start_failed`](Self::start_failed)).
     pub fn handle(&mut self, node: &str, action: UiAction, inp: &Inputs) -> Effect {
+        let node = node.strip_prefix(ids::ENDED_PREFIX).unwrap_or(node);
         let cat = inp.cat;
         let press = matches!(action, UiAction::Press);
         match (node, &action) {
@@ -1067,11 +1108,11 @@ fn no_other_source(j: &Json, why: &str, cat: &Catalogue) -> bool {
     let currents = s(j, "name")
         .and_then(|n| cat.models().iter().find(|m| m.title == n))
         .is_some_and(|m| m.group == Group::Currents);
-    bosun && currents && why.ends_with(download::NOT_ANSWERING)
+    bosun && currents && download::is_no_answer(why)
 }
 
 /// The most characters of a reason the chip shows.
-const REASON_MAX: usize = 80;
+const REASON_MAX: usize = 100;
 
 fn cut(t: &str) -> String {
     if t.chars().count() <= REASON_MAX {
@@ -1250,7 +1291,33 @@ pub fn render_main(state: &PanelState, inp: &Inputs) -> Node {
     if state.saved.rows.is_empty() {
         return render(state, inp);
     }
-    let mut kids = report_nodes(state, inp);
+    let mut kids = Vec::new();
+    if let Some(e) = &state.forecast_ended {
+        kids.push(node(
+            ids::ENDED,
+            UiKind::Rows(UiRows {
+                label: text::FORECAST.to_string(),
+                rows: vec![UiRow {
+                    id: ids::ENDED.to_string(),
+                    title: format!("{} ended", e.name),
+                    detail: vec![Cell::Time(e.at_ms)],
+                    value: None,
+                    level: Level::Warning,
+                }],
+                selected: None,
+            }),
+            vec![],
+        ));
+        if let Some(id) = &e.update {
+            let update = button(
+                &format!("{}{}{id}", ids::ENDED_PREFIX, ids::UP),
+                &format!("{} {}", text::UPDATE, e.name),
+                ButtonStyle::Primary,
+            );
+            kids.push(update.off_if(state.running.as_ref().map(|_| text::BUSY)));
+        }
+    }
+    kids.extend(report_nodes(state, inp));
     kids.push(button(
         ids::GET_ANOTHER,
         text::GET_ANOTHER,
@@ -1496,19 +1563,40 @@ fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
             delete
         }
     };
-    node(
-        &format!("{}{id}", ids::DS),
-        UiKind::Column,
-        vec![
-            label(
-                &format!("{}{id}-title", ids::DS),
-                &row.title,
-                TextStyle::Body,
-            ),
-            label(&format!("{}{id}-info", ids::DS), &info, TextStyle::Caption),
-            buttons,
-        ],
-    )
+    let mut kids = vec![label(
+        &format!("{}{id}-title", ids::DS),
+        &row.title,
+        TextStyle::Body,
+    )];
+    if let Some((lat, lon)) = row.around {
+        // A position is written by the app, the person's way.
+        let at = format!("{}{id}-around", ids::DS);
+        kids.push(node(
+            &at,
+            UiKind::Rows(UiRows {
+                label: String::new(),
+                rows: vec![UiRow {
+                    id: at.clone(),
+                    title: text::AROUND.to_string(),
+                    detail: vec![Cell::Position(LatLon {
+                        lat_deg: lat,
+                        lon_deg: lon,
+                    })],
+                    value: None,
+                    level: Level::Info,
+                }],
+                selected: None,
+            }),
+            vec![],
+        ));
+    }
+    kids.push(label(
+        &format!("{}{id}-info", ids::DS),
+        &info,
+        TextStyle::Caption,
+    ));
+    kids.push(buttons);
+    node(&format!("{}{id}", ids::DS), UiKind::Column, kids)
 }
 
 #[cfg(test)]

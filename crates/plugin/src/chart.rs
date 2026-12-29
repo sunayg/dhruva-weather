@@ -72,6 +72,18 @@ fn name_of(d: &DatasetIndex) -> String {
     name.chars().take(NAME_MAX).collect()
 }
 
+/// How many saved forecasts a source has: Delete takes them all.
+fn areas_of(saved: &[DatasetIndex], source: &str) -> usize {
+    let mine = || saved.iter().filter(move |d| d.source == source);
+    // One that a newer one has all of is not an area of its own.
+    mine()
+        .filter(|d| {
+            !mine()
+                .any(|n| (n.run_ms, n.saved_ms) > (d.run_ms, d.saved_ms) && datasets::covers(n, d))
+        })
+        .count()
+}
+
 /// The newest saved run of a source.
 fn newest<'a>(saved: &'a [DatasetIndex], source: &str) -> Option<&'a DatasetIndex> {
     saved
@@ -97,6 +109,32 @@ fn oldest_drawn<'a>(
         })
         .min_by_key(|d| (d.run_ms, d.saved_ms))
         .or_else(|| newest(saved, source))
+}
+
+/// The model on show with no step left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub name: String,
+    /// Its last step, UTC ms.
+    pub at_ms: i64,
+    /// The forecast Update fetches again, if it can be.
+    pub update: Option<String>,
+}
+
+/// Whether the model on show has no data left now.
+pub fn ended(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Option<Ended> {
+    let source = view.source.as_deref()?;
+    let at_ms = saved
+        .iter()
+        .filter(|d| d.source == source)
+        .flat_map(|d| d.fields.iter().map(|f| f.last_ms))
+        .max()?;
+    let d = newest(saved, source).filter(|_| at_ms < now_ms)?;
+    Some(Ended {
+        name: name_of(d),
+        at_ms,
+        update: (d.model.is_some() && d.request.is_some()).then(|| d.id.clone()),
+    })
 }
 
 /// The ids of a source's fields of one quantity, newest run first.
@@ -264,16 +302,21 @@ pub fn which_panel(
             if wind.is_empty() {
                 wind = ids_of(fields, &d.source, Quantity::Current);
             }
+            let mut detail = vec![
+                text("Made"),
+                Cell::Time(d.run_ms),
+                age(d.run_ms),
+                text("Until"),
+                Cell::Time(until),
+            ];
+            let areas = areas_of(saved, &d.source);
+            if areas > 1 {
+                detail.push(text(format!("{areas} areas")));
+            }
             UiRow {
                 id: d.source.clone(),
                 title: name_of(d),
-                detail: vec![
-                    text("Made"),
-                    Cell::Time(d.run_ms),
-                    age(d.run_ms),
-                    text("Until"),
-                    Cell::Time(until),
-                ],
+                detail,
                 value: here(wind),
                 level: Level::Info,
             }
@@ -314,7 +357,10 @@ pub fn which_panel(
             kids.push(node(
                 "delete-ask",
                 UiKind::Text(UiText {
-                    text: format!("Delete {}?", name_of(d)),
+                    text: match areas_of(saved, &d.source) {
+                        1 => format!("Delete {}?", name_of(d)),
+                        n => format!("Delete {}, {n} areas?", name_of(d)),
+                    },
                     style: TextStyle::Body,
                 }),
                 vec![],
@@ -721,5 +767,25 @@ mod tests {
         for id in ["update", "delete"] {
             assert!(find(&n, id).unwrap().off.is_some(), "{id}");
         }
+    }
+
+    #[test]
+    fn a_forecast_with_nothing_left_has_ended() {
+        let s = saved();
+        // GFS runs from 6 h to 78 h.
+        assert_eq!(ended(&gfs_view(), &s, 78 * H), None);
+        let e = ended(&gfs_view(), &s, 79 * H).expect("ended");
+        assert_eq!((e.name.as_str(), e.at_ms), ("GFS", 78 * H));
+        assert_eq!(e.update.as_deref(), Some("gfs-1"));
+    }
+
+    #[test]
+    fn two_areas_of_one_model_say_so() {
+        let s = two_areas();
+        let n = which_panel(&gfs_view(), &s, &published(&s), NOW, true, false, vec![]);
+        let row = &rows(&n, "models").rows[0];
+        assert!(texts(&row.detail).contains(&"2 areas".to_string()));
+        assert!(matches!(&find(&n, "delete-ask").unwrap().kind,
+            UiKind::Text(t) if t.text == "Delete GFS, 2 areas?"));
     }
 }

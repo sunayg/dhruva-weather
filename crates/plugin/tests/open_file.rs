@@ -73,7 +73,7 @@ fn line(r: Result<Value, CallError>) -> Result<String, String> {
     };
     {
         let (Ok(t) | Err(t)) = &text;
-        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
+        assert!(!t.contains('{') && t.chars().count() <= 100, "{t:?}");
     }
     text
 }
