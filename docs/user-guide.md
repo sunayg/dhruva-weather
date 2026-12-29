@@ -83,7 +83,8 @@ With a forecast saved, two buttons sit on the chart.
   removes all saved forecasts of that model.
 
 Where the chart is outside every saved forecast, a third button says "No
-forecast here. Get it".
+forecast here. Get it". It opens for what is on screen, also while you follow
+a route; "Around route" is still there to pick.
 
 ## Sources
 

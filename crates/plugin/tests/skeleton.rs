@@ -99,11 +99,11 @@ fn offers_jobs_and_settings() {
     assert_eq!(offers.commands.len(), 3);
 
     let ids: Vec<_> = offers.panels.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["main", "get", "what", "which"]);
+    assert_eq!(ids, ["main", "get", "what", "which", "here"]);
     assert_eq!(offers.panels[0].title, "Weather");
     // Only the main panel is in the menu.
     let menu: Vec<_> = offers.panels.iter().map(|p| p.menu).collect();
-    assert_eq!(menu, [true, false, false, false]);
+    assert_eq!(menu, [true, false, false, false, false]);
     assert!(offers.layers.is_empty());
     assert_eq!(
         offers.wants,

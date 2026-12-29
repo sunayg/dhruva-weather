@@ -562,8 +562,16 @@ fn show_panel() {
             show_list(&st.view, &published),
         )
     });
-    STATE.with(|s| s.borrow_mut().panel.mark_shown());
+    let here = STATE.with(|s| {
+        let st = &mut *s.borrow_mut();
+        st.panel.mark_shown();
+        st.panel.as_here(|p| {
+            p.mark_shown();
+            panel::render_get(p, &inp)
+        })
+    });
     set_panel(PANEL, main);
+    set_panel(chart::HERE, here);
     set_panel(chart::GET, get);
     set_panel(chart::WHAT, what);
     set_panel(chart::WHICH, which);
@@ -619,7 +627,7 @@ fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
     });
     let Some(n) = node else { return };
     let n = n.flatten();
-    for panel in [PANEL, chart::GET, chart::WHICH] {
+    for panel in [PANEL, chart::GET, chart::HERE, chart::WHICH] {
         if let Err(e) = ui::update_node(panel, &n) {
             warn(format!("Cannot update the progress bar: {e:?}"));
         }
@@ -677,8 +685,10 @@ fn source_of(dataset: &str) -> Option<String> {
 fn ui_press(panel: String, node: String, action: UiAction) {
     drain();
     match panel.as_str() {
-        PANEL | chart::GET if node == panel::ids::GET_ANOTHER => open_panel(chart::GET),
-        PANEL | chart::GET => panel_press(&panel, &node, action),
+        PANEL | chart::GET | chart::HERE if node == panel::ids::GET_ANOTHER => {
+            open_panel(chart::GET)
+        }
+        PANEL | chart::GET | chart::HERE => panel_press(&panel, &node, action),
         chart::WHAT | chart::WHICH => chart_press(&panel, &node, action),
         _ => {}
     }
@@ -756,9 +766,13 @@ fn panel_press(panel: &str, node: &str, action: UiAction) {
     refresh_route();
     let settings = Settings::parse(&settings::get());
     let effect = STATE.with(|s| {
-        s.borrow_mut()
-            .panel
-            .handle(node, action, &Inputs::new(&settings, wall_ms()))
+        let inp = Inputs::new(&settings, wall_ms());
+        let st = &mut *s.borrow_mut();
+        if panel == chart::HERE {
+            st.panel.as_here(|p| p.handle(node, action, &inp))
+        } else {
+            st.panel.handle(node, action, &inp)
+        }
     });
     let started = match effect {
         Effect::Start { name, args } => start(name, args),
@@ -777,7 +791,7 @@ fn panel_press(panel: &str, node: &str, action: UiAction) {
         }
     }
     // GFS is chosen: show the form that has the button.
-    if node == panel::ids::USE_GFS && panel != chart::GET {
+    if node == panel::ids::USE_GFS && panel != chart::GET && panel != chart::HERE {
         open_panel(chart::GET);
     }
 }

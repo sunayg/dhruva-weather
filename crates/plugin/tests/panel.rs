@@ -685,6 +685,53 @@ fn a_restart_keeps_the_model_and_days_but_not_the_area() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// "No forecast here. Get it" says "here": it starts on the view, also with
+/// an active route. Opening Get forecast from the menu starts on the route.
+#[test]
+fn get_it_here_starts_on_this_view_also_with_a_route() {
+    let mut kit = plugin()
+        .route("r1", "Cadiz to Madeira", &ROUTE)
+        .active_route("r1", None)
+        .start()
+        .unwrap();
+    let here = |kit: &Kit, id: &str| {
+        let p = kit.panel("here").expect("the here panel");
+        find(&p, id)
+            .unwrap_or_else(|| panic!("no node {id}"))
+            .clone()
+    };
+    let at = |kit: &Kit| match &here(kit, "area").kind {
+        UiKind::Area { at, .. } => *at,
+        other => panic!("{other:?}"),
+    };
+    let chosen = |n: UiNode| match &n.kind {
+        UiKind::Choice { selected, .. } => *selected,
+        other => panic!("{other:?}"),
+    };
+    assert!(at(&kit).is_none(), "the chart must not move to the route");
+    assert_eq!(chosen(here(&kit, "where")), 0);
+    assert_eq!(chosen(node(&kit, "where")), 1);
+    assert!(area_at(&kit).is_some(), "the menu's starts on the route");
+
+    // The route can still be picked here.
+    kit.ui("here", "where", UiAction::SetChoice(1)).unwrap();
+    assert_eq!(at(&kit).map(|b| b.south_deg), Some(38.0));
+    kit.ui("here", "where", UiAction::SetChoice(0)).unwrap();
+    assert!(at(&kit).is_none());
+
+    // What is on screen is what is downloaded.
+    kit.ui("here", "area", area(SPAIN.0, SPAIN.1, SPAIN.2, SPAIN.3))
+        .unwrap();
+    kit.ui("here", "download", UiAction::Press).unwrap();
+    let urls = kit.unrecorded_fetches();
+    // The picked box (with the grid's margin), not the route's.
+    assert!(
+        urls.iter().any(|u| u.contains("bottomlat=43.737")),
+        "{urls:?}"
+    );
+    assert_eq!(chosen(node(&kit, "where")), 1, "the menu keeps the route");
+}
+
 #[test]
 fn what_is_picked_is_what_the_chart_is_told_to_draw() {
     use dhruva_plugin_testkit::protocol::LookName;

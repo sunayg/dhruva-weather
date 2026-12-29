@@ -34,6 +34,7 @@ pub fn offers() -> Offers {
             (chart::GET, "Get forecast", false),
             (chart::WHAT, "What to show", false),
             (chart::WHICH, "Which forecast", false),
+            (chart::HERE, "Get forecast", false),
         ]
         .into_iter()
         .map(|(id, title, menu)| PanelInfo {

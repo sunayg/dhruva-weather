@@ -15,6 +15,8 @@ pub const WHAT: &str = "what";
 pub const WHICH: &str = "which";
 /// The "Get forecast" panel.
 pub const GET: &str = "get";
+/// The Get form for the place on screen (see `PanelState::as_here`).
+pub const HERE: &str = "here";
 /// A forecast is shown in the caution colour once its run is older.
 const OLD_AFTER_MS: u64 = 24 * 3_600_000;
 /// The most characters of a name on a button (40 is the app's limit).
@@ -182,7 +184,7 @@ pub fn buttons(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Vec<ChartBut
         opens: Some(opens.to_string()),
         outside_only: false,
     };
-    let mut get = button("get-here", vec![text("No forecast here. Get it")], GET);
+    let mut get = button("get-here", vec![text("No forecast here. Get it")], HERE);
     get.outside_only = true;
     vec![
         button("what", vec![text(group_name(view.group))], WHAT),
@@ -583,7 +585,7 @@ mod tests {
         assert_eq!(b[1].opens.as_deref(), Some("which"));
         assert!(b[2].outside_only);
         assert_eq!(texts(&b[2].label), ["No forecast here. Get it"]);
-        assert_eq!(b[2].opens.as_deref(), Some("get"));
+        assert_eq!(b[2].opens.as_deref(), Some("here"));
     }
 
     #[test]

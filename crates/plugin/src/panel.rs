@@ -349,6 +349,10 @@ pub struct PanelState {
     /// The area and its kind as last shown: a press on another one starts
     /// nothing.
     shown: Option<(Option<Region>, bool)>,
+    /// `use_route` and `shown` of the form opened "here", which keeps its
+    /// own: see [`as_here`](Self::as_here).
+    here_route: bool,
+    here_shown: Option<(Option<Region>, bool)>,
     /// What a failed delete said, shown beside the saved list.
     saved_msg: Option<String>,
     /// Set when the forecast on show has no data left.
@@ -372,6 +376,8 @@ impl Default for PanelState {
             saved: SavedView::default(),
             ended_ms: None,
             shown: None,
+            here_route: false,
+            here_shown: None,
             saved_msg: None,
             forecast_ended: None,
         }
@@ -446,6 +452,19 @@ impl PanelState {
 
     fn area_key(&self) -> (Option<Region>, bool) {
         (self.area(), self.around_route())
+    }
+
+    /// Runs `f` as the Get form opened from "No forecast here": it starts on
+    /// this view, also with a route, and what is picked there stays there.
+    pub fn as_here<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let swap = |st: &mut Self| {
+            std::mem::swap(&mut st.use_route, &mut st.here_route);
+            std::mem::swap(&mut st.shown, &mut st.here_shown);
+        };
+        swap(self);
+        let r = f(self);
+        swap(self);
+        r
     }
 
     /// The panel was set from this state: what the person sees is the area
@@ -767,6 +786,7 @@ impl PanelState {
             // The next forecast starts from what is on screen then.
             self.drawn = None;
             self.use_route = true;
+            self.here_route = false;
         }
     }
 
