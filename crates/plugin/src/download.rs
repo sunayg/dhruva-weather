@@ -76,31 +76,26 @@ pub enum NetError {
     TooLarge,
     /// The plugin may not use the network (the person turned it off).
     NotAllowed,
-    /// No answer, or the engine refused.
+    /// There is no internet.
+    Offline,
+    /// It took too long.
+    TimedOut,
+    /// No answer, or the engine refused. The words are for logs.
     Failed(String),
 }
 
-/// A net failure, named as it is. Into a file, "too large" is the storage
-/// quota; into memory it is the reply. The engine says in words when the
-/// plugin may not use the internet or the disk is nearly full.
+/// A net failure, by its case alone: any words with it are for logs. Into a
+/// file, "too large" is the storage quota; into memory it is the reply.
 pub fn net_error(e: HostError, to_file: bool) -> NetError {
     match e {
+        HostError::Offline => NetError::Offline,
+        HostError::TimedOut => NetError::TimedOut,
+        HostError::NoRoom => NetError::NoRoom,
         HostError::TooLarge if to_file => NetError::NoRoom,
         HostError::TooLarge => NetError::TooLarge,
-        HostError::NotAllowed => NetError::NotAllowed,
-        other => {
-            let text = format!("{other:?}");
-            let low = text.to_lowercase();
-            if low.contains("no internet") {
-                NetError::Failed(text)
-            } else if low.contains("internet") {
-                NetError::NotAllowed
-            } else if low.contains("no room") || low.contains("disk is nearly full") {
-                NetError::NoRoom
-            } else {
-                NetError::Failed(text)
-            }
-        }
+        // Unavailable is the person's "no internet for plugins".
+        HostError::NotAllowed | HostError::Unavailable(_) => NetError::NotAllowed,
+        other => NetError::Failed(format!("{other:?}")),
     }
 }
 
@@ -603,8 +598,8 @@ impl Task<'_> {
 
     /// No answer after all the tries. What the engine said only tells whether
     /// there was any internet to ask over.
-    fn no_answer(&self, said: &str) -> Stop {
-        if said.contains("no internet") {
+    fn no_answer(&self, why: &NetError) -> Stop {
+        if *why == NetError::Offline {
             Stop::NoNet(NO_INTERNET.to_string())
         } else {
             Stop::Failed(format!("{} {NOT_ANSWERING}", self.name()))
@@ -783,14 +778,15 @@ fn with_retries<S: Store, F: FieldSink, T>(
     let mut answer = ask(d.net);
     let mut time_outs = 0;
     for wait in RETRY_WAITS_MS {
-        let Err(NetError::Failed(said)) = &answer else {
+        let Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) = &answer
+        else {
             break;
         };
         // A time-out is half a minute gone. With nothing heard yet, or no
         // internet at all, say so now; part-way, one more try.
-        let timed_out = said.contains("timed out");
+        let timed_out = *why == NetError::TimedOut;
         time_outs += u32::from(timed_out);
-        let hopeless = !task.heard.get() && (timed_out || said.contains("no internet"));
+        let hopeless = !task.heard.get() && (timed_out || *why == NetError::Offline);
         if hopeless || time_outs > 1 || d.job.is_cancelled() {
             break;
         }
@@ -837,11 +833,11 @@ fn bosun_run<S: Store, F: FieldSink>(
                 task.server_failed(format!("{who}: reply too large")),
             ));
         }
-        Err(NetError::Failed(said)) => {
+        Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) => {
             if d.job.is_cancelled() {
                 return Err(Box::new(stopped(task, &task.base(Status::Failed), 0, 1)));
             }
-            return Err(Box::new(match task.no_answer(&said) {
+            return Err(Box::new(match task.no_answer(&why) {
                 Stop::NoNet(why) => task.failed(why),
                 Stop::Failed(why) => task.server_failed(why),
                 _ => task.failed("No answer"),
@@ -1116,12 +1112,12 @@ fn fetch_part<S: Store, F: FieldSink>(
             let _ = d.store.remove(&tmp);
             return Err(Stop::Failed(format!("{who}: reply too large")));
         }
-        Err(NetError::Failed(said)) => {
+        Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) => {
             let _ = d.store.remove(&tmp);
             if d.job.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            return Err(task.no_answer(&said));
+            return Err(task.no_answer(&why));
         }
     };
     // The body is only in the file when the answer was 200.
@@ -2146,7 +2142,7 @@ mod tests {
         for (i, f) in fs.iter().enumerate() {
             if i == 2 {
                 net = net
-                    .on(&f.url, Reply::Down("the request timed out".into()))
+                    .on(&f.url, Reply::Net(NetError::TimedOut))
                     .on(&f.url, Reply::Down("could not connect".into()));
             }
             net = net.on(&f.url, Reply::Ok(200, step_body(i as u32 * a.step_h)));
@@ -2168,26 +2164,25 @@ mod tests {
 
     #[test]
     fn no_answer_says_what_went_wrong_after_three_tries() {
-        for (said, want) in [
+        for (failure, want) in [
+            (NetError::TimedOut, "NOAA is not answering"),
             (
-                r#"Unavailable("the request timed out")"#,
+                NetError::Failed("could not connect".into()),
                 "NOAA is not answering",
             ),
-            (r#"Failed("could not connect")"#, "NOAA is not answering"),
-            (r#"Failed("the reply broke off")"#, "NOAA is not answering"),
-            ("Internal", "NOAA is not answering"),
+            (NetError::Failed("x".into()), "NOAA is not answering"),
         ] {
             let rig = Rig::new();
             let a = args("gfs");
             let last = fetches(&a, RUN).pop().unwrap().url;
             let mut net =
-                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Down(said.into()));
+                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Net(failure.clone()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed);
             assert_eq!(reason(&r), want);
             // Nothing was heard before it: a time-out is not waited twice.
-            let tries = if said.contains("timed out") { 1 } else { 3 };
-            assert_eq!(rig.requests().len(), tries, "{said}");
+            let tries = if failure == NetError::TimedOut { 1 } else { 3 };
+            assert_eq!(rig.requests().len(), tries, "{failure:?}");
         }
     }
 
@@ -2246,30 +2241,6 @@ mod tests {
         )
         .unwrap();
         old
-    }
-
-    #[test]
-    fn the_engines_own_words_are_mapped() {
-        use dhruva_plugin_sdk::prelude::HostError;
-        let un = |t: &str| HostError::Unavailable(t.to_string());
-        for to_file in [false, true] {
-            assert_eq!(
-                net_error(un("Plugins may not use the internet"), to_file),
-                NetError::NotAllowed
-            );
-            assert_eq!(
-                net_error(un("The disk is nearly full"), to_file),
-                NetError::NoRoom
-            );
-            assert_eq!(net_error(un("no room"), to_file), NetError::NoRoom);
-            assert!(matches!(
-                net_error(un("Connection reset"), to_file),
-                NetError::Failed(_)
-            ));
-        }
-        assert_eq!(net_error(HostError::TooLarge, true), NetError::NoRoom);
-        assert_eq!(net_error(HostError::TooLarge, false), NetError::TooLarge);
-        assert_eq!(net_error(HostError::NotAllowed, true), NetError::NotAllowed);
     }
 
     #[test]
@@ -2779,7 +2750,7 @@ mod tests {
             net = net.on(
                 &f.url,
                 if i == 2 {
-                    Reply::Down("the request timed out".into())
+                    Reply::Net(NetError::TimedOut)
                 } else {
                     Reply::Ok(200, step_body(i as u32 * a.step_h))
                 },
@@ -2812,47 +2783,30 @@ mod tests {
 
     #[test]
     fn no_internet_and_a_silent_server_are_told_apart() {
-        for (said, want, gfs) in [
-            ("no internet", "No internet", false),
-            (
-                r#"Failed("could not connect")"#,
-                "ECMWF is not answering",
-                true,
-            ),
-            (
-                r#"Unavailable("the request timed out")"#,
-                "ECMWF is not answering",
-                true,
-            ),
-            (
-                r#"Failed("the reply broke off")"#,
-                "ECMWF is not answering",
-                true,
-            ),
+        for (failure, want, gfs) in [
+            (NetError::Offline, "No internet", false),
+            (NetError::TimedOut, "ECMWF is not answering", true),
+            (NetError::Failed("x".into()), "ECMWF is not answering", true),
         ] {
             let rig = Rig::new();
             let a = bosun_args();
             let mut net = FakeNet::new(&rig.store, rig.log.clone())
-                .on("https://grib.bosun.io/models", Reply::Down(said.into()));
+                .on("https://grib.bosun.io/models", Reply::Net(failure.clone()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed);
-            assert_eq!((reason(&r), r.offer_gfs), (want, gfs), "{said}");
+            assert_eq!((reason(&r), r.offer_gfs), (want, gfs), "{failure:?}");
         }
     }
 
     fn silent() -> Reply {
-        Reply::Down(r#"Unavailable("the request timed out")"#.into())
+        Reply::Net(NetError::TimedOut)
     }
 
     #[test]
     fn each_failure_has_plain_words() {
         let page = b"<html><head><title>Error</title></head></html>".to_vec();
         for (reply, noaa, ecmwf) in [
-            (
-                Reply::Down("no internet".into()),
-                "No internet",
-                "No internet",
-            ),
+            (Reply::Net(NetError::Offline), "No internet", "No internet"),
             (silent(), "NOAA is not answering", "ECMWF is not answering"),
             (
                 Reply::Down("could not connect".into()),
@@ -3001,5 +2955,26 @@ mod tests {
     fn the_name_waited_for_is_the_one_in_the_failures() {
         assert_eq!(server_name("gfs"), "NOAA");
         assert_eq!(server_name("ecmwf0p25"), "ECMWF");
+    }
+
+    #[test]
+    fn errors_are_matched_by_case() {
+        use dhruva_plugin_sdk::prelude::HostError as E;
+        // The words are for logs: they decide nothing.
+        for to_file in [false, true] {
+            assert_eq!(net_error(E::Offline, to_file), NetError::Offline);
+            assert_eq!(net_error(E::TimedOut, to_file), NetError::TimedOut);
+            assert_eq!(net_error(E::NoRoom, to_file), NetError::NoRoom);
+            for words in ["x", "no internet", "no room", "the request timed out"] {
+                assert!(matches!(
+                    net_error(E::Failed(words.into()), to_file),
+                    NetError::Failed(_)
+                ));
+                assert_eq!(
+                    net_error(E::Unavailable(words.into()), to_file),
+                    NetError::NotAllowed
+                );
+            }
+        }
     }
 }

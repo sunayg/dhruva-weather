@@ -50,9 +50,9 @@ fn retry<T>(mut f: impl FnMut() -> Result<T, HostError>) -> Result<T, HostError>
 fn store_error(e: HostError) -> StoreError {
     match e {
         HostError::TooLarge => StoreError::NoRoom,
-        HostError::Unavailable(m) if m.starts_with("no room") => StoreError::NoRoom,
+        HostError::NoRoom => StoreError::NoRoom,
         HostError::Busy => StoreError::Busy,
-        HostError::InvalidInput(m) if m.contains("no such file") => StoreError::Missing(m),
+        HostError::NotFound => StoreError::Missing("no such file".into()),
         other => StoreError::Other(format!("{other:?}")),
     }
 }

@@ -735,3 +735,14 @@ fn a_pick_during_a_download_shows_at_once() {
     let looks: Vec<_> = kit.shown_fields().into_iter().map(|(_, l)| l).collect();
     assert_eq!(looks, [LookName::Isolines]);
 }
+
+#[test]
+fn works_without_the_routes_permission() {
+    let mut kit = plugin()
+        .permissions(&[Permission::Network, Permission::Files])
+        .start()
+        .unwrap();
+    assert!(!has(&kit, "where"), "no Around route");
+    set_spain(&mut kit);
+    assert_eq!(off(&kit, "download"), None);
+}

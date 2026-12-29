@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- **Needs the newest Dhruva**: the plugin is 0.2.0 and uses plugin API
+  0.2.0. Update the app and the plugin together.
 - Buttons on the chart for what shows and which forecast, each with a short
   list to pick from. No need to open Layers.
 - A shorter panel: the area is what the chart shows, or around the route;
