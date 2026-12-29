@@ -606,7 +606,14 @@ fn same_grid_kind(a: &Field, b: &Field) -> bool {
         && a.grids.len() == b.grids.len()
 }
 
-/// `b` continues `a` to the east across 180°, with one step between them.
+/// Whether `a` ends on the column `b` starts with: both hold 180°, as when
+/// each side of it was asked for as a box of its own (NOMADS).
+fn shares_column(a: &Field, b: &Field) -> bool {
+    (b.lon_west + 360.0 - a.lon_east).abs() <= 1e-4
+}
+
+/// `b` continues `a` to the east across 180°, with one step between them or
+/// one column in both.
 fn meets(a: &Field, b: &Field) -> bool {
     if !same_grid_kind(a, b) || a.columns < 1 || b.columns < 1 {
         return false;
@@ -620,7 +627,7 @@ fn meets(a: &Field, b: &Field) -> bool {
         return false;
     }
     let gap = b.lon_west + 360.0 - a.lon_east;
-    a.lon_east > b.lon_west && (gap - step).abs() <= 1e-4 * step + 1e-6
+    a.lon_east > b.lon_west && (shares_column(a, b) || (gap - step).abs() <= 1e-4 * step + 1e-6)
 }
 
 fn comps(f: &Field) -> usize {
@@ -661,11 +668,14 @@ fn blend(a: f32, b: f32, t: f64, circular: bool) -> f32 {
 struct Ring<'a> {
     pieces: Vec<&'a Field>,
     wrap: bool,
+    /// The first column of the second piece is the last of the first.
+    shared: bool,
 }
 
 impl Ring<'_> {
     fn columns(&self) -> usize {
-        self.pieces.iter().map(|p| p.columns as usize).sum()
+        let all: usize = self.pieces.iter().map(|p| p.columns as usize).sum();
+        all - usize::from(self.shared)
     }
 
     /// The value of component `c` at row `r` (south first) and column `i`
@@ -678,13 +688,14 @@ impl Ring<'_> {
         } else {
             i.clamp(0, total - 1)
         } as usize;
-        for p in &self.pieces {
+        for (k, p) in self.pieces.iter().enumerate() {
             let n = p.columns as usize;
-            if i < n {
+            let skip = usize::from(self.shared && k == 1);
+            if i < n - skip {
                 let rows = p.rows as usize;
-                return p.grids[s][c * rows * n + r * n + i];
+                return p.grids[s][c * rows * n + r * n + i + skip];
             }
-            i -= n;
+            i -= n - skip;
         }
         f32::NAN
     }
@@ -774,6 +785,7 @@ fn single(f: &Field) -> Result<Vec<PubField>, String> {
         let ring = Ring {
             pieces: vec![f],
             wrap: true,
+            shared: false,
         };
         let v = resample(&ring, f.lon_west, step, &xs, circular);
         return Ok(vec![shaped(f, 0, -180.0, 180.0, xs.len(), v)]);
@@ -782,6 +794,7 @@ fn single(f: &Field) -> Result<Vec<PubField>, String> {
     let ring = Ring {
         pieces: vec![f],
         wrap: false,
+        shared: false,
     };
     let xs: Vec<f64> = (0..n).map(|j| f.lon_west + j as f64 * step).collect();
     let v = resample(&ring, f.lon_west, step.max(1e-9), &xs, circular);
@@ -805,6 +818,7 @@ fn pair(a: &Field, b: &Field) -> Result<Vec<PubField>, String> {
     let ring = Ring {
         pieces: vec![a, b],
         wrap: false,
+        shared: shares_column(a, b),
     };
     // Columns on the lattice that has a column at 180: going west from 180
     // for part 0, east from 180 (that is -180) for part 1.
@@ -1098,6 +1112,58 @@ mod tests {
             (-180.0, -179.0, 2)
         );
         assert_eq!(out[1].values, [2.5, 3.5, 30.0, 45.0]);
+    }
+
+    #[test]
+    fn two_pieces_that_both_hold_the_180_column_are_joined() {
+        // What NOMADS answers for 170 E to 170 W, asked as two boxes: 180 is
+        // the last column of one and, as -180, the first of the other.
+        let west = gfield(
+            FieldQuantity::PressureMsl,
+            (170.0, 180.0),
+            3,
+            2,
+            vec![vec![0.0, 1.0, 2.0, 5.0, 6.0, 7.0]],
+        );
+        let east = gfield(
+            FieldQuantity::PressureMsl,
+            (-180.0, -170.0),
+            3,
+            2,
+            vec![vec![2.0, 3.0, 4.0, 7.0, 8.0, 9.0]],
+        );
+        for fields in [[west.clone(), east.clone()], [east, west]] {
+            let (out, skipped) = from_grib(&fields);
+            assert!(skipped.is_empty(), "{skipped:?}");
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                (out[0].west, out[0].east, out[0].columns),
+                (170.0, 180.0, 3)
+            );
+            assert_eq!(out[0].values, [5.0, 6.0, 7.0, 0.0, 1.0, 2.0]);
+            assert_eq!(
+                (out[1].west, out[1].east, out[1].columns),
+                (-180.0, -170.0, 3)
+            );
+            assert_eq!(out[1].values, [7.0, 8.0, 9.0, 2.0, 3.0, 4.0]);
+        }
+    }
+
+    #[test]
+    fn two_nomads_boxes_read_from_grib_join_across_180() {
+        use crate::grib_common::{Msg, file};
+        // 177 to 180 E and 180 to 177 W, longitudes as GFS writes them.
+        let box_of = |lon1: f64, lon2: f64| {
+            Msg::new(0, 3, 1, 0, vec![101_300.0; 8])
+                .at_level(101, 0)
+                .grid(4, 2, -20.0, lon1, -19.0, lon2)
+        };
+        let bytes = file(&[box_of(177.0, 180.0), box_of(180.0, 183.0)]);
+        let read = grib::read_file(&bytes);
+        let (out, skipped) = from_grib(&read.fields);
+        assert!(skipped.is_empty(), "{skipped:?} {:?}", read.skipped);
+        let edges: Vec<_> = out.iter().map(|p| (p.west, p.east)).collect();
+        assert_eq!(edges, [(177.0, 180.0), (-180.0, -177.0)]);
     }
 
     #[test]

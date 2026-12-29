@@ -16,6 +16,8 @@
 - A server that says nothing is given up on after one time-out.
 - A download the app was stopped in can be resumed, and the panel keeps the
   last area and model.
+- A NOAA forecast across the date line keeps both sides. Everything but
+  waves was lost east of 180°.
 - An area smaller than one forecast grid square works. It gave "No usable
   fields", or made NOAA send the whole world.
 - A request that gets no answer is tried twice more before the download
