@@ -175,6 +175,8 @@ struct State {
     in_job: bool,
     /// The job that is ending brought a new forecast.
     new_data: bool,
+    /// A person has just picked what shows.
+    picked: bool,
     /// What `fields.show` was last given.
     last_shown: Option<Vec<crate::view::FieldShow>>,
     delete_asking: bool,
@@ -543,6 +545,8 @@ fn show_panel() {
     STATE.with(|s| {
         let st = &mut *s.borrow_mut();
         st.ended = chart::ended_sources(&st.saved, inp.now_ms);
+        let showing = chart::shown_run_ms(&st.view, &st.saved, inp.now_ms);
+        st.panel.set_showing(showing);
     });
     let (main, get, what, buttons, list) = STATE.with(|s| {
         let st = s.borrow();
@@ -593,8 +597,15 @@ fn show_panel() {
         .collect();
     let ask = STATE.with(|s| {
         let st = s.borrow();
-        needs_show(st.in_job, st.new_data, &list, st.last_shown.as_deref())
+        needs_show(
+            st.in_job,
+            st.new_data,
+            st.picked,
+            &list,
+            st.last_shown.as_deref(),
+        )
     });
+    STATE.with(|s| s.borrow_mut().picked = false);
     if ask {
         match fields::show(&shown) {
             // An app without the call yet draws by its own layer switches.
@@ -730,7 +741,10 @@ fn chart_press(panel: &str, node: &str, action: UiAction) {
         // Not the pick panel's own: the job's bar and messages are in it too.
         Outcome::None => return panel_press(panel, node, action),
         Outcome::Redraw => {}
-        Outcome::Changed => save_view(),
+        Outcome::Changed => {
+            STATE.with(|s| s.borrow_mut().picked = true);
+            save_view();
+        }
         Outcome::GetCurrent => {
             STATE.with(|s| s.borrow_mut().panel.choose("smoc0p083"));
             show_panel();

@@ -113,6 +113,15 @@ fn oldest_drawn<'a>(
         .or_else(|| newest(saved, source))
 }
 
+/// The run of the forecast on show: the model on the chart, by its oldest run
+/// still drawn, as its button says. `None` when nothing is shown or a file
+/// does not say when it was made.
+pub fn shown_run_ms(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Option<i64> {
+    let source = view.source.as_deref()?;
+    let run_ms = oldest_drawn(saved, source, now_ms)?.run_ms;
+    (run_ms > 0).then_some(run_ms)
+}
+
 fn last_step(saved: &[DatasetIndex], source: &str) -> Option<i64> {
     saved
         .iter()
@@ -133,14 +142,19 @@ pub fn ended_sources(saved: &[DatasetIndex], now_ms: i64) -> Vec<String> {
     v
 }
 
-/// The ids of a source's fields of one quantity, newest run first.
+/// The app refuses a whole panel for a cell with more ids than this
+/// (the protocol's `MAX_FIELD_HERE_IDS`).
+const MAX_HERE: usize = 8;
+
+/// The ids of a source's fields of one quantity, newest run first. Past the
+/// app's limit the oldest runs give no value "here".
 fn ids_of(fields: &[Field], source: &str, quantity: Quantity) -> Vec<String> {
     let mut v: Vec<&Field> = fields
         .iter()
         .filter(|f| f.source == source && f.quantity == quantity)
         .collect();
     v.sort_by(|a, b| (b.run_ms, &a.id).cmp(&(a.run_ms, &b.id)));
-    v.into_iter().map(|f| f.id.clone()).collect()
+    v.into_iter().take(MAX_HERE).map(|f| f.id.clone()).collect()
 }
 
 fn here(ids: Vec<String>) -> Option<Cell> {
@@ -880,6 +894,42 @@ mod tests {
         let n = main_panel(&gfs_view(), &s, NOW, true, true);
         assert!(find(&n, "delete-yes").unwrap().off.is_some());
         assert!(find(&n, "delete-no").unwrap().off.is_none());
+    }
+
+    /// The app refuses a whole panel for a cell with more than 8 ids, so
+    /// many areas of one model must not reach it.
+    #[test]
+    fn many_areas_of_one_model_stay_within_the_apps_limit() {
+        let s: Vec<DatasetIndex> = (0..10)
+            .map(|i| {
+                let id = format!("gfs-{i}");
+                let mut d = dataset(&id, Some("gfs"), (i + 1) * H, &[Quantity::Wind]);
+                for f in &mut d.fields {
+                    (f.west, f.east) = (10.0 * i as f64, 10.0 * i as f64 + 5.0);
+                }
+                d
+            })
+            .collect();
+        let count = |n: &Node, list: &str| -> usize {
+            let row = &rows(n, list).rows[0];
+            match &row.value {
+                Some(Cell::FieldHere(ids)) => ids.len(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let v = gfs_view();
+        assert_eq!(count(&main_panel(&v, &s, NOW, false, false), "models"), 8);
+        assert_eq!(count(&what_panel(&v, &s, &published(&s)), "groups"), 8);
+    }
+
+    /// A failed download says how old the forecast on show is: the model on
+    /// the chart, by its oldest run still drawn.
+    #[test]
+    fn the_run_on_show_is_the_oldest_one_still_drawn() {
+        let mut s = two_areas();
+        s.push(dataset("ecmwf-1", Some("ecmwf0p25"), H, &[Quantity::Wind]));
+        assert_eq!(shown_run_ms(&gfs_view(), &s, NOW), Some(6 * H));
+        assert_eq!(shown_run_ms(&View::default(), &s, NOW), None);
     }
 
     #[test]

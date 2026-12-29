@@ -171,14 +171,18 @@ impl View {
 
 /// Whether to tell the app what to draw. A call inside a job switches the
 /// plugin back on, so a job that brought nothing new and only took fields
-/// away says nothing: the app drops those itself.
+/// away says nothing: the app drops those itself. What a person picked
+/// (`picked`) is told whenever it differs, also when it only takes away.
 pub fn needs_show(
     in_job: bool,
     new_data: bool,
+    picked: bool,
     list: &[FieldShow],
     last: Option<&[FieldShow]>,
 ) -> bool {
-    !in_job || new_data || last.is_none_or(|l| list.iter().any(|f| !l.contains(f)))
+    !in_job
+        || new_data
+        || last.is_none_or(|l| (picked && l != list) || list.iter().any(|f| !l.contains(f)))
 }
 
 /// The fields to draw: all areas and runs of the model on show, newest
@@ -450,12 +454,15 @@ mod tests {
         };
         let last = list(&["a", "b"]);
         // In a job, asking turns a switched-off plugin back on.
-        assert!(!needs_show(true, false, &list(&["a"]), Some(&last)));
-        assert!(!needs_show(true, false, &last, Some(&last)));
-        assert!(needs_show(true, false, &list(&["c"]), Some(&last)));
+        assert!(!needs_show(true, false, false, &list(&["a"]), Some(&last)));
+        assert!(!needs_show(true, false, false, &last, Some(&last)));
+        assert!(needs_show(true, false, false, &list(&["c"]), Some(&last)));
+        // A person's pick is told, even when it only takes a layer away.
+        assert!(needs_show(true, false, true, &list(&["a"]), Some(&last)));
+        assert!(!needs_show(true, false, true, &last, Some(&last)));
         // A download or an opened file is asked to be seen.
-        assert!(needs_show(true, true, &last, Some(&last)));
+        assert!(needs_show(true, true, false, &last, Some(&last)));
         // Outside a job it turns nothing on.
-        assert!(needs_show(false, false, &last, Some(&last)));
+        assert!(needs_show(false, false, false, &last, Some(&last)));
     }
 }

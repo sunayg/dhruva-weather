@@ -1451,6 +1451,8 @@ fn no_internet_says_what_still_shows() {
     let id = old.index.id.clone();
     let mut st = PanelState::default();
     st.set_saved(view(vec![old], &[&id], 200.0));
+    // The one on show, told by the plugin: not the newest saved.
+    st.set_showing(Some(NOW - 31 * HOUR));
     ended(&mut st, "download", failed("No internet"));
     assert_eq!(
         text_of(&tree(&st), "msg-0"),

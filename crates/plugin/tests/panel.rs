@@ -820,6 +820,47 @@ fn a_pick_during_a_download_shows_at_once() {
     assert_eq!(looks, [LookName::Isolines]);
 }
 
+/// A layer turned off while a download runs goes from the chart too.
+#[test]
+fn a_layer_turned_off_during_a_download_goes_at_once() {
+    use dhruva_plugin_testkit::protocol::LookName;
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    press(&mut kit, "open-file");
+    kit.ui("what", "lines", UiAction::SetBool(true)).unwrap();
+    let looks =
+        |kit: &Kit| -> Vec<LookName> { kit.shown_fields().into_iter().map(|(_, l)| l).collect() };
+    assert!(looks(&kit).contains(&LookName::Isolines));
+    kit.press_during_job("what", "lines", UiAction::SetBool(false));
+    let mut args = vec![
+        ("model".to_string(), Value::Text("gfs".into())),
+        ("days".to_string(), Value::Int(1)),
+    ];
+    for (n, v) in [
+        ("west", SPAIN.2),
+        ("south", SPAIN.0),
+        ("east", SPAIN.3),
+        ("north", SPAIN.1),
+    ] {
+        args.push((n.to_string(), Value::Float(v)));
+    }
+    let _ = kit.job(
+        2,
+        "download",
+        &args
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        !looks(&kit).contains(&LookName::Isolines),
+        "{:?}",
+        looks(&kit)
+    );
+}
+
 #[test]
 fn works_without_the_routes_permission() {
     let mut kit = plugin()

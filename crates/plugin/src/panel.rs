@@ -147,8 +147,6 @@ pub struct Report {
     pub use_gfs: bool,
     /// "Storage full": the oldest forecast the person may delete.
     pub offer: Option<OfferView>,
-    /// The model the download was of.
-    model: Option<String>,
 }
 
 impl Report {
@@ -291,6 +289,8 @@ pub struct PanelState {
     /// The arguments of the download last started from here.
     started: Option<Vec<Arg>>,
     saved: SavedView,
+    /// The run of the forecast on the chart (see `chart::shown_run_ms`).
+    showing_run_ms: Option<i64>,
     /// When the last job ended (UTC ms): a press queued during it is not a
     /// new request.
     ended_ms: Option<i64>,
@@ -321,6 +321,7 @@ impl Default for PanelState {
             all_models: false,
             started: None,
             saved: SavedView::default(),
+            showing_run_ms: None,
             ended_ms: None,
             shown: None,
             here_route: false,
@@ -380,6 +381,10 @@ fn geo_box(r: &Region) -> GeoBox {
 
 impl PanelState {
     /// The saved forecasts changed.
+    pub fn set_showing(&mut self, run_ms: Option<i64>) {
+        self.showing_run_ms = run_ms;
+    }
+
     pub fn set_saved(&mut self, saved: SavedView) {
         self.saved = saved;
     }
@@ -464,7 +469,6 @@ impl PanelState {
         args.push(("run".to_string(), Value::Text(asked.run.clone())));
         self.report = Report {
             resume: Some(args),
-            model: Some(asked.model.clone()),
             ..Report::line(Tone::Info, text::STOPPED)
         };
     }
@@ -943,12 +947,7 @@ fn run_text(run: &str) -> Option<String> {
 }
 
 fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report {
-    let mut r = Report {
-        model: s(j, "name")
-            .and_then(|n| cat.models().iter().find(|m| m.title == n))
-            .map(|m| m.id.clone()),
-        ..Report::default()
-    };
+    let mut r = Report::default();
     match j["status"].as_str() {
         Some("done") => {
             let on_chart = !on_chart_names(j).is_empty();
@@ -1012,20 +1011,14 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
     r
 }
 
-/// "No internet. Still showing the one 31 h old.": the newest of that model
-/// on the chart, else the newest of any.
+/// "No internet. Still showing the one 31 h old."
 fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> String {
     if !download::is_plain_failure(why) {
         return why.to_string();
     }
-    let shown = || st.saved.rows.iter().filter(|r| r.on_chart && r.run_ms > 0);
-    let row = shown()
-        .filter(|r| r.model == st.report.model)
-        .max_by_key(|r| r.run_ms)
-        .or_else(|| shown().max_by_key(|r| r.run_ms));
-    match row {
-        Some(r) => {
-            let h = (now_ms - r.run_ms).max(0) / 3_600_000;
+    match st.showing_run_ms {
+        Some(run_ms) => {
+            let h = (now_ms - run_ms).max(0) / 3_600_000;
             format!("{why}. Still showing the one {h} h old.")
         }
         None => why.to_string(),
