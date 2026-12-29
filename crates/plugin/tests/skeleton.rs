@@ -38,8 +38,8 @@ fn manifest_has_no_position_permission() {
     let m = manifest();
     assert_eq!(m["id"].as_str(), Some("org.dhruva.weather"));
     assert_eq!(m["name"].as_str(), Some("Weather"));
-    assert_eq!(m["version"].as_str(), Some("0.1.0"));
-    assert_eq!(m["api"].as_str(), Some("0.1.0"));
+    assert_eq!(m["version"].as_str(), Some("0.2.0"));
+    assert_eq!(m["api"].as_str(), Some("0.2.0"));
     assert_eq!(m["licence"].as_str(), Some("GPL-3.0-or-later"));
     assert_eq!(
         m["source"].as_str(),
@@ -98,11 +98,17 @@ fn offers_jobs_and_settings() {
     }
     assert_eq!(offers.commands.len(), 3);
 
-    assert_eq!(offers.panels.len(), 1);
-    assert_eq!(offers.panels[0].id, "weather");
+    let ids: Vec<_> = offers.panels.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["main", "get", "what", "here"]);
     assert_eq!(offers.panels[0].title, "Weather");
+    // Only the main panel is in the menu.
+    let menu: Vec<_> = offers.panels.iter().map(|p| p.menu).collect();
+    assert_eq!(menu, [true, false, false, false]);
     assert!(offers.layers.is_empty());
-    assert_eq!(offers.wants, [EventKind::FieldsChanged]);
+    assert_eq!(
+        offers.wants,
+        [EventKind::FieldsChanged, EventKind::ChartTime]
+    );
 
     let schema: serde_json::Value = serde_json::from_str(
         offers
@@ -127,10 +133,10 @@ fn offers_jobs_and_settings() {
     }
 
     // The panel is the real one (its tests are in `panel.rs`).
-    let panel = kit.panel("weather").expect("a panel");
+    let panel = kit.panel("main").expect("a panel");
     assert_eq!(panel.id, "root");
     assert!(matches!(panel.kind, UiKind::Column));
-    assert_eq!(panel.children.len(), 2);
+    assert_eq!(panel.children.len(), 1);
 
     // A download with no arguments is a plain error, never a crash.
     match kit.job(1, "download", &[]) {
@@ -157,14 +163,14 @@ fn wasm_exports_dhruva_plugin_0_1_0() {
     );
     let wit = String::from_utf8(out.stdout).expect("WIT is text");
     let has = |line: &str| wit.lines().any(|l| l.trim() == line);
-    assert!(has("export dhruva:plugin/guest@0.1.0;"), "{wit}");
-    assert!(has("export dhruva:plugin/time-guest@0.1.0;"), "{wit}");
-    assert!(has("import dhruva:plugin/types@0.1.0;"), "{wit}");
-    assert!(has("import dhruva:plugin/ui@0.1.0;"), "{wit}");
+    assert!(has("export dhruva:plugin/guest@0.2.0;"), "{wit}");
+    assert!(has("export dhruva:plugin/time-guest@0.2.0;"), "{wit}");
+    assert!(has("import dhruva:plugin/types@0.2.0;"), "{wit}");
+    assert!(has("import dhruva:plugin/ui@0.2.0;"), "{wit}");
     // Nothing from another version of the package.
     for l in wit.lines().map(str::trim) {
         if l.starts_with("import dhruva:") || l.starts_with("export dhruva:") {
-            assert!(l.ends_with("@0.1.0;"), "unexpected version: {l}");
+            assert!(l.ends_with("@0.2.0;"), "unexpected version: {l}");
         }
     }
 }

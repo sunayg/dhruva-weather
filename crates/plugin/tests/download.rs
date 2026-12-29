@@ -182,7 +182,7 @@ fn line(r: Result<Value, CallError>) -> Result<String, String> {
     };
     {
         let (Ok(t) | Err(t)) = &text;
-        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
+        assert!(!t.contains('{') && t.chars().count() <= 100, "{t:?}");
     }
     text
 }
@@ -215,6 +215,8 @@ fn files_in(kit: &Kit) -> Vec<String> {
     }
     let mut out = Vec::new();
     walk(kit.data_path().expect("a data folder"), &mut out);
+    // What was last asked for is kept apart from the forecasts.
+    out.retain(|n| !n.ends_with("/last.json"));
     out
 }
 
@@ -226,7 +228,7 @@ fn bosun_download_single_file_published() {
     ]);
     let mut kit = plugin(&replies).start().expect("the plugin starts");
     let r = line(kit.job(1, "download", &bosun_args(&[])));
-    assert_eq!(r, Ok("ECMWF IFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("ECMWF 00Z ready".to_string()));
     let fields = kit.published_fields();
     let id = fields[0].dataset.clone();
     assert!(id.starts_with("ecmwf0p25-2026122100-"), "{id}");
@@ -274,7 +276,10 @@ fn ask_above_10_mb_needs_confirm() {
     // With the yes it goes on (and finds no reply recorded: it fails).
     a.push(("confirmed", Value::Bool(true)));
     let r = line(kit.job(2, "download", &a));
-    assert_eq!(r, Err("No answer from grib.bosun.io".to_string()));
+    assert_eq!(
+        r,
+        Err("Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first".to_string())
+    );
     // `/models`, and the two tries after it.
     assert_eq!(kit.unrecorded_fetches().len(), 3);
 }
@@ -290,7 +295,7 @@ fn nomads_download_publishes_every_step() {
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2, "{fields:?}");
     for f in &fields {
@@ -352,7 +357,7 @@ fn bosun_outdated_offers_gfs() {
         .collect();
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
 }
 
 #[test]
@@ -370,7 +375,13 @@ fn html_reply_refused() {
     );
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Err("NOAA: not a GRIB file (Bad request)".to_string()));
+    assert_eq!(
+        r,
+        Err(
+            "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first"
+                .to_string()
+        )
+    );
     assert_eq!(
         kept_steps(&kit),
         2,
@@ -395,7 +406,10 @@ fn _429_stops_no_retry() {
     replies.insert(3, pair(&urls[2], 200, &step_body(12)));
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(r, Err("NOAA: too many requests. Try later.".to_string()));
+    assert_eq!(
+        r,
+        Err("NOAA is busy. Try again in a few minutes".to_string())
+    );
     // The last step is fetched first, then 1 and 2; step 3 is refused.
     assert_eq!(kept_steps(&kit), 3);
     assert!(kit.published_fields().is_empty());
@@ -427,7 +441,7 @@ fn resume_fetches_only_missing() {
         "download",
         &gfs_args(&[("run", Value::Text(RUN.into()))]),
     ));
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     let fields = kit.published_fields();
     assert_eq!(fields.len(), 2);
     assert!(fields.iter().all(|f| f.valid_times_ms.len() == 5));
@@ -465,7 +479,7 @@ fn cancel_keeps_finished_steps_and_old_forecast() {
     old.retain(|(n, _)| *n != "run");
     old.push(("run", Value::Text("2026122018".into())));
     let r = line(kit.job(1, "download", &old));
-    assert_eq!(r, Ok("GFS 0.25° 18Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 18Z ready".to_string()));
     let old_id = kit.published_fields()[0].dataset.clone();
     let shown = kit.published_fields().len();
     assert_eq!(shown, 2);
@@ -518,6 +532,6 @@ fn download_around_the_active_route() {
         "{:?}",
         kit.unrecorded_fetches()
     );
-    assert_eq!(r, Ok("GFS 0.25° 00Z ready".to_string()));
+    assert_eq!(r, Ok("GFS 00Z ready".to_string()));
     assert!(!kit.published_fields().is_empty());
 }

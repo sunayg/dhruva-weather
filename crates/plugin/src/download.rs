@@ -26,7 +26,7 @@
 
 use crate::datasets::{
     self, Bad, DatasetIndex, DatasetWriter, Fnv, GRIB_UNPACK_LIMIT, Listing, MAX_FILE_BYTES, MB,
-    NewDataset, Offer, SavedState, part_number, part_path, put_on_chart,
+    NewDataset, Offer, SavedRequest, SavedState, part_number, part_path, put_on_chart,
 };
 use crate::grids;
 use crate::publish::{Clock, FieldSink, Publisher, UnitInfo, Unplaced};
@@ -35,9 +35,10 @@ use dhruva_plugin_sdk::prelude::{HostError, Value};
 use serde::Serialize;
 use sources::{
     Area as GeoBox, Catalogue, Fetch, Group, Model, ParamSet, PlanError, ReplyError, Request,
-    RunInfo, Server, check_reply, estimate_bytes, latest_run, nomads_cycle, plan,
+    RunInfo, Server, check_reply, estimate_bytes, is_web_page, latest_run, nomads_cycle, plan,
 };
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -75,29 +76,25 @@ pub enum NetError {
     TooLarge,
     /// The plugin may not use the network (the person turned it off).
     NotAllowed,
-    /// No answer, or the engine refused.
+    /// There is no internet.
+    Offline,
+    /// It took too long.
+    TimedOut,
+    /// No answer, or the engine refused. The words are for logs.
     Failed(String),
 }
 
-/// A net failure, named as it is. Into a file, "too large" is the storage
-/// quota; into memory it is the reply. The engine says in words when the
-/// plugin may not use the internet or the disk is nearly full.
+/// A net failure, by its case alone: any words with it are for logs. Into a
+/// file, "too large" is the storage quota; into memory it is the reply.
 pub fn net_error(e: HostError, to_file: bool) -> NetError {
     match e {
+        HostError::Offline => NetError::Offline,
+        HostError::TimedOut => NetError::TimedOut,
+        HostError::NoRoom => NetError::NoRoom,
         HostError::TooLarge if to_file => NetError::NoRoom,
         HostError::TooLarge => NetError::TooLarge,
         HostError::NotAllowed => NetError::NotAllowed,
-        other => {
-            let text = format!("{other:?}");
-            let low = text.to_lowercase();
-            if low.contains("internet") {
-                NetError::NotAllowed
-            } else if low.contains("no room") || low.contains("disk is nearly full") {
-                NetError::NoRoom
-            } else {
-                NetError::Failed(text)
-            }
-        }
+        other => NetError::Failed(format!("{other:?}")),
     }
 }
 
@@ -337,6 +334,24 @@ fn short_title(m: &Model) -> &str {
     }
 }
 
+/// The job's `params` argument for what is asked besides wind.
+pub fn params_text(p: &ParamSet) -> String {
+    let v: Vec<&str> = [
+        (p.gust, "gust"),
+        (p.pressure, "pressure"),
+        (p.waves, "waves"),
+        (p.rain, "rain"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    if v.is_empty() {
+        "wind".to_string()
+    } else {
+        v.join(",")
+    }
+}
+
 /// 8 hex digits for what the request asks for besides the model and run:
 /// the area, the length, and for NOAA the step and the parameters.
 pub fn request_hash(m: &Model, req: &Request) -> String {
@@ -536,6 +551,8 @@ struct Task<'a> {
     /// Fetches that make one forecast step (waves and the two halves of an
     /// area over 180° are more than one).
     per_step: usize,
+    /// Something has answered in this download.
+    heard: Cell<bool>,
 }
 
 impl Task<'_> {
@@ -564,6 +581,30 @@ impl Task<'_> {
     fn who(&self) -> &'static str {
         label(self.model.server)
     }
+
+    /// The name in a failure the person reads: the server's, or the model's
+    /// short one.
+    fn name(&self) -> &str {
+        match self.model.server {
+            Server::Nomads => label(Server::Nomads),
+            Server::Bosun => &self.model.short,
+        }
+    }
+
+    fn damaged(&self) -> String {
+        format!("{DAMAGED_START}{} {DAMAGED_END}", self.name())
+    }
+
+    /// No answer after all the tries. What the engine said only tells whether
+    /// there was any internet to ask over.
+    fn no_answer(&self, why: &NetError) -> Stop {
+        match why {
+            NetError::Offline => Stop::NoNet(NO_INTERNET.to_string()),
+            NetError::TimedOut => Stop::Failed(format!("{} {NOT_ANSWERING}", self.name())),
+            // Most sign-in pages cannot answer for a secure address.
+            _ => Stop::Failed(format!("{CANT_REACH}{}. {SIGN_IN}", self.name())),
+        }
+    }
 }
 
 /// How a fetch went wrong.
@@ -587,9 +628,40 @@ enum Attempt {
 }
 
 const STORAGE_FULL: &str = "Storage full";
+/// The server could not be reached.
+pub const NO_INTERNET: &str = "No internet";
+/// Ends the reason when a server was reached and gave nothing.
+pub const NOT_ANSWERING: &str = "is not answering";
+/// Ends the reason when a server turned us away for now.
+pub const BUSY_SERVER: &str = "is busy. Try again in a few minutes";
+/// Ends the reason when a server has broken down.
+pub const FAULT: &str = "has a fault. Try later, or another model";
+/// Ends the reasons a Wi-Fi that wants a sign-in can give.
+pub const SIGN_IN: &str = "If this Wi-Fi needs a sign-in, do that first";
+const CANT_REACH: &str = "Can't reach ";
+
+/// True when the server was asked and nothing came of it.
+pub fn is_no_answer(why: &str) -> bool {
+    why.ends_with(NOT_ANSWERING) || (why.starts_with(CANT_REACH) && why.ends_with(SIGN_IN))
+}
+const DAMAGED_START: &str = "The file from ";
+const DAMAGED_END: &str = "is damaged";
+
+/// True for a failure that leaves the person with the forecast they had, so
+/// the panel says which one that is.
+pub fn is_plain_failure(why: &str) -> bool {
+    why == NO_INTERNET
+        || why == datasets::FILE_DAMAGED
+        || why == datasets::NO_WEATHER
+        || is_no_answer(why)
+        || why.ends_with(SIGN_IN)
+        || why.ends_with(BUSY_SERVER)
+        || why.ends_with(FAULT)
+        || (why.starts_with(DAMAGED_START) && why.ends_with(DAMAGED_END))
+}
 const NET_OFF: &str = "Internet off for plugins";
 /// Why a download over the size the plugin can keep is refused.
-pub const TOO_BIG: &str = "Too big: smaller area";
+pub const TOO_BIG: &str = "Too big: zoom in";
 
 /// Runs a download. Always answers with a result; a problem is in `reason`.
 /// The job chip says how it ended when the panel is closed.
@@ -624,6 +696,7 @@ fn run<S: Store, F: FieldSink>(
         model,
         req,
         per_step,
+        heard: Cell::new(false),
     };
 
     // 1. Is the request one the server can answer? Nothing is asked yet.
@@ -676,11 +749,24 @@ fn run<S: Store, F: FieldSink>(
     task.failed("Nothing to download")
 }
 
+/// The words for a reply that is not usable.
+fn plain_reply(task: &Task, e: &ReplyError) -> String {
+    match e {
+        ReplyError::Refused(_) => format!("{} {BUSY_SERVER}", task.name()),
+        ReplyError::Http(500..=599) => format!("{} {FAULT}", task.name()),
+        ReplyError::NotGrib => task.damaged(),
+        ReplyError::WebPage => {
+            format!("{} sent a web page, not a forecast. {SIGN_IN}", task.name())
+        }
+        other => reply_text(task.who(), other),
+    }
+}
+
 /// What a reply that is not usable is called.
 fn reply_text(who: &str, e: &ReplyError) -> String {
     match e {
-        ReplyError::NotGrib { title: Some(t) } => format!("{who}: not a GRIB file ({t})"),
-        ReplyError::NotGrib { title: None } => format!("{who}: not a GRIB file"),
+        ReplyError::NotGrib => format!("{who}: not a GRIB file"),
+        ReplyError::WebPage => format!("{who}: sent a web page"),
         ReplyError::ServerSaid(t) if !t.is_empty() => format!("{who}: {t}"),
         ReplyError::ServerSaid(_) => format!("{who}: request refused"),
         ReplyError::Refused(_) => format!("{who}: too many requests. Try later."),
@@ -692,31 +778,28 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
     }
 }
 
-/// "No answer from NOAA: timed out". What the engine said, in fewer words.
-fn no_answer(who: &str, said: &str) -> String {
-    let why = if said.contains("timed out") {
-        ": timed out"
-    } else if said.contains("could not connect") {
-        ": cannot connect"
-    } else if said.contains("broke off") {
-        ": cut off"
-    } else {
-        ""
-    };
-    format!("No answer from {who}{why}")
-}
-
 /// Makes a request, and makes it again when there was no answer (only then:
 /// a server that answers, whatever it says, is not asked twice). Waits
 /// first, unless the job was stopped.
 fn with_retries<S: Store, F: FieldSink, T>(
     d: &mut Deps<S, F>,
-    server: Server,
+    task: &Task,
     mut ask: impl FnMut(&mut dyn Net) -> Result<T, NetError>,
 ) -> Result<T, NetError> {
+    let server = task.model.server;
     let mut answer = ask(d.net);
+    let mut time_outs = 0;
     for wait in RETRY_WAITS_MS {
-        if !matches!(answer, Err(NetError::Failed(_))) || d.job.is_cancelled() {
+        let Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) = &answer
+        else {
+            break;
+        };
+        // A time-out is half a minute gone. With nothing heard yet, or no
+        // internet at all, say so now; part-way, one more try.
+        let timed_out = *why == NetError::TimedOut;
+        time_outs += u32::from(timed_out);
+        let hopeless = !task.heard.get() && (timed_out || *why == NetError::Offline);
+        if hopeless || time_outs > 1 || d.job.is_cancelled() {
             break;
         }
         d.pacer.rest(wait);
@@ -727,6 +810,9 @@ fn with_retries<S: Store, F: FieldSink, T>(
             d.pacer.pace();
         }
         answer = ask(d.net);
+    }
+    if answer.is_ok() {
+        task.heard.set(true);
     }
     answer
 }
@@ -749,9 +835,8 @@ fn bosun_run<S: Store, F: FieldSink>(
 ) -> Result<RunInfo, Box<DownloadResult>> {
     d.job.progress(None, "Checking grib.bosun.io");
     let who = task.who();
-    let (status, body) = match with_retries(d, Server::Bosun, |net| {
-        net.get("https://grib.bosun.io/models")
-    }) {
+    let (status, body) = match with_retries(d, task, |net| net.get("https://grib.bosun.io/models"))
+    {
         Ok(v) => v,
         Err(NetError::NoRoom) => return Err(Box::new(task.failed(STORAGE_FULL))),
         Err(NetError::NotAllowed) => return Err(Box::new(task.failed(NET_OFF))),
@@ -760,26 +845,69 @@ fn bosun_run<S: Store, F: FieldSink>(
                 task.server_failed(format!("{who}: reply too large")),
             ));
         }
-        Err(NetError::Failed(said)) => {
-            return Err(Box::new(task.server_failed(no_answer(who, &said))));
+        Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) => {
+            if d.job.is_cancelled() {
+                return Err(Box::new(stopped(task, &task.base(Status::Failed), 0, 1)));
+            }
+            return Err(Box::new(match task.no_answer(&why) {
+                Stop::NoNet(why) => task.failed(why),
+                Stop::Failed(why) => task.server_failed(why),
+                _ => task.failed("No answer"),
+            }));
         }
     };
+    if is_web_page(status, &body) {
+        return Err(Box::new(
+            task.server_failed(plain_reply(task, &ReplyError::WebPage)),
+        ));
+    }
     match status {
         200 => {}
         403 | 429 => {
-            return Err(Box::new(task.server_failed(reply_text(
-                who,
+            return Err(Box::new(task.server_failed(plain_reply(
+                task,
                 &ReplyError::Refused(Server::Bosun),
             ))));
         }
         other => {
             return Err(Box::new(
-                task.server_failed(reply_text(who, &ReplyError::Http(other))),
+                task.server_failed(plain_reply(task, &ReplyError::Http(other))),
             ));
         }
     }
     latest_run(&String::from_utf8_lossy(&body), &task.model.id)
         .map_err(|e| Box::new(task.server_failed(reply_text(who, &e))))
+}
+
+fn saved_request(req: &Request) -> SavedRequest {
+    SavedRequest {
+        area: datasets::Area {
+            south: req.area.south,
+            west: req.area.west,
+            north: req.area.north,
+            east: req.area.east,
+        },
+        days: req.hours / 24,
+        step_h: req.step_h,
+        params: params_text(&req.params),
+    }
+}
+
+/// How long a server may say nothing before the job says it is waiting.
+const QUIET_MS: u64 = 10_000;
+
+/// What the job says while a server has been quiet for `quiet_ms`.
+pub fn waiting(who: &str, quiet_ms: u64) -> Option<String> {
+    (quiet_ms >= QUIET_MS).then(|| format!("Waiting for {who}"))
+}
+
+/// The name a person knows a model's server by: the server's, or the model's
+/// short one.
+pub fn server_name(model: &str) -> String {
+    match catalogue().get(model) {
+        Some(m) if m.server == Server::Bosun => m.short.clone(),
+        _ => label(Server::Nomads).to_string(),
+    }
 }
 
 /// The newest run saved for this model and request.
@@ -863,6 +991,24 @@ fn attempt<S: Store, F: FieldSink>(
         "files"
     };
 
+    // On disk before the first fetch: the app may be killed in any of them.
+    let asked = datasets::Asked {
+        model: task.model.id.clone(),
+        run: run_text(run),
+        asked_ms: ctx.wall_ms,
+        request: saved_request(&task.req),
+    };
+    if let Ok(text) = serde_json::to_vec(&asked) {
+        // Without it there is only no Resume after a kill.
+        let _ = store::write_new(d.store, &datasets::request_path(&id), &text);
+    }
+    // Forgets the request again when a try leaves nothing to resume.
+    let forget_if_empty = |store: &S, have: &BTreeSet<usize>| {
+        if have.is_empty() {
+            let _ = store.remove(&datasets::request_path(&id));
+        }
+    };
+
     // A new cycle is asked for its LAST fetch first: NOAA posts the first
     // step hours before the last, so the last one says the whole cycle is
     // there. It is part of the dataset anyway.
@@ -878,11 +1024,13 @@ fn attempt<S: Store, F: FieldSink>(
             continue;
         }
         if d.job.is_cancelled() {
+            forget_if_empty(d.store, &have);
             return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
         }
         if task.model.server == Server::Nomads {
             d.pacer.pace();
             if d.job.is_cancelled() {
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
             }
         }
@@ -904,24 +1052,29 @@ fn attempt<S: Store, F: FieldSink>(
                     .progress(Some(have.len() as f32 / fetches.len() as f32), &text);
             }
             Err(Stop::Cancelled) => {
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(stopped(task, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::NotThere(why)) => {
                 let mut r = task.server_failed(why);
                 r.run = base.run.clone();
+                forget_if_empty(d.store, &have);
                 return Attempt::NotThere(r);
             }
             Err(Stop::NoRoom) => {
                 let mut r = task.failed(STORAGE_FULL);
                 r.offer = offer_for_room(d.store, ctx);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::Failed(why)) => {
                 let r = task.server_failed(why);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
             Err(Stop::Local(why) | Stop::NoNet(why)) => {
                 let r = task.failed(why);
+                forget_if_empty(d.store, &have);
                 return Attempt::Finished(partial(r, &base, steps_kept(&have), total_steps));
             }
         }
@@ -965,7 +1118,7 @@ fn fetch_part<S: Store, F: FieldSink>(
 ) -> Result<(), Stop> {
     let tmp = format!("dl-{id}-{n}");
     let who = task.who();
-    let status = match with_retries(d, task.model.server, |net| net.get_to_file(&f.url, &tmp)) {
+    let status = match with_retries(d, task, |net| net.get_to_file(&f.url, &tmp)) {
         Ok(s) => s,
         Err(NetError::NoRoom) => return Err(Stop::NoRoom),
         Err(NetError::NotAllowed) => {
@@ -976,19 +1129,28 @@ fn fetch_part<S: Store, F: FieldSink>(
             let _ = d.store.remove(&tmp);
             return Err(Stop::Failed(format!("{who}: reply too large")));
         }
-        Err(NetError::Failed(said)) => {
+        Err(why @ (NetError::Failed(_) | NetError::Offline | NetError::TimedOut)) => {
             let _ = d.store.remove(&tmp);
             if d.job.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            return Err(Stop::Failed(no_answer(who, &said)));
+            return Err(task.no_answer(&why));
         }
     };
-    // The body is only in the file when the answer was 200.
-    let head = if status == 200 {
-        d.store.read(&tmp, 0, HEAD_BYTES).unwrap_or_default()
-    } else {
-        Vec::new()
+    // The body is only in the file when the answer was 200. A "not allowed"
+    // is asked once more, into memory: it may be a Wi-Fi's sign-in page.
+    let head = match status {
+        200 => d.store.read(&tmp, 0, HEAD_BYTES).unwrap_or_default(),
+        401 | 403 | 407 => {
+            if task.model.server == Server::Nomads {
+                d.pacer.pace();
+            }
+            match d.net.get(&f.url) {
+                Ok((again, body)) if again == status => body,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
     };
     let e = match check_reply(task.model.server, status, &head) {
         Ok(()) => {
@@ -1020,9 +1182,11 @@ fn fetch_part<S: Store, F: FieldSink>(
                 _ => reply_text(who, &e),
             }
         }
-        other => reply_text(who, other),
+        other => plain_reply(task, other),
     };
-    if probing && matches!(e, ReplyError::Http(404) | ReplyError::NotGrib { .. }) {
+    let not_posted = matches!(e, ReplyError::Http(404) | ReplyError::NotGrib)
+        || (e == ReplyError::WebPage && status == 200);
+    if probing && not_posted {
         return Err(Stop::NotThere(text));
     }
     Err(Stop::Failed(text))
@@ -1068,6 +1232,7 @@ fn finish<S: Store, F: FieldSink>(
         for n in 1..=fetches.len() {
             let _ = store.remove(&part_path(id, n));
         }
+        let _ = store.remove(&datasets::request_path(id));
         return fail(TOO_BIG, false);
     }
     let joined = format!("{}/concat.tmp", datasets::dir(id));
@@ -1126,7 +1291,8 @@ fn finish<S: Store, F: FieldSink>(
             let _ = store.remove(&part_path(id, n));
         }
         let _ = store.remove(&datasets::file_path(id));
-        let mut r = fail("No usable fields", false);
+        let _ = store.remove(&datasets::request_path(id));
+        let mut r = fail(&task.damaged(), false);
         r.bad = bad;
         r.not_shown = not_shown;
         return r;
@@ -1141,6 +1307,7 @@ fn finish<S: Store, F: FieldSink>(
         skipped: bad.clone(),
         not_shown: not_shown.clone(),
         hash: String::new(),
+        request: Some(saved_request(&task.req)),
     };
     let index: DatasetIndex = match writer.finish(meta, total) {
         Ok(i) => i,
@@ -1149,7 +1316,8 @@ fn finish<S: Store, F: FieldSink>(
             return room(e);
         }
     };
-    // Saved: the parts have done their work.
+    // Saved: the parts and the request have done their work.
+    let _ = store.remove(&datasets::request_path(id));
     for n in 1..=fetches.len() {
         let _ = store.remove(&part_path(id, n));
     }
@@ -1177,6 +1345,27 @@ fn finish<S: Store, F: FieldSink>(
     r.over_keep_limit = put.over_keep_limit;
     r.used_mb = put.used_mb;
     r.offer = put.offer;
+
+    // The older one goes only when the new one is saved and shown whole.
+    let whole = !r.on_chart.is_empty()
+        && r.not_on_chart.is_empty()
+        && r.waiting.is_empty()
+        && r.bad.is_empty();
+    if whole {
+        let gone = datasets::replace_older(store, d.sink, &index);
+        for old in &gone {
+            d.backlog.forget(old);
+        }
+        if !gone.is_empty()
+            && let Ok(l) = datasets::list_datasets(store)
+        {
+            let shown = d.backlog.shown_datasets();
+            let keep = datasets::keep_check(&l.datasets, ctx.keep_mb, &shown, Some(id));
+            r.over_keep_limit = keep.over_limit;
+            r.used_mb = keep.used_mb;
+            r.offer = keep.offer;
+        }
+    }
     r
 }
 
@@ -1773,9 +1962,9 @@ mod tests {
         let sink = rig.sink.borrow();
         let metas = sink.of_dataset(&id);
         assert_eq!(metas[0].valid_times_ms.len(), 5);
-        // Both forecasts are kept.
-        assert_eq!(rig.sink.borrow().datasets().len(), 2);
-        assert!(rig.sink.borrow().datasets().contains(&old));
+        // Whole now, so the old one it covers is gone.
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&id));
+        assert!(!rig.names().iter().any(|n| n.contains(&old)));
         assert!(rig.names().iter().all(|n| !n.ends_with("/3.grib")));
     }
 
@@ -1892,7 +2081,10 @@ mod tests {
                 .on("https://grib.bosun.io/models", Reply::Ok(503, Vec::new()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{id}");
-            assert_eq!(reason(&r), "grib.bosun.io: HTTP 503");
+            assert!(
+                reason(&r).ends_with("has a fault. Try later, or another model"),
+                "{r:?}"
+            );
             assert!(!r.offer_gfs, "{id}");
         }
         // A wind model on a community server does.
@@ -1948,7 +2140,7 @@ mod tests {
             (NetError::NotAllowed, "Internet off for plugins", false),
             (
                 NetError::Failed("x".into()),
-                "No answer from grib.bosun.io",
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
                 true,
             ),
         ] {
@@ -1982,7 +2174,7 @@ mod tests {
         for (i, f) in fs.iter().enumerate() {
             if i == 2 {
                 net = net
-                    .on(&f.url, Reply::Down("the request timed out".into()))
+                    .on(&f.url, Reply::Net(NetError::TimedOut))
                     .on(&f.url, Reply::Down("could not connect".into()));
             }
             net = net.on(&f.url, Reply::Ok(200, step_body(i as u32 * a.step_h)));
@@ -2004,30 +2196,28 @@ mod tests {
 
     #[test]
     fn no_answer_says_what_went_wrong_after_three_tries() {
-        for (said, want) in [
+        for (failure, want) in [
+            (NetError::TimedOut, "NOAA is not answering"),
             (
-                r#"Unavailable("the request timed out")"#,
-                "No answer from NOAA: timed out",
+                NetError::Failed("could not connect".into()),
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
             ),
             (
-                r#"Failed("could not connect")"#,
-                "No answer from NOAA: cannot connect",
+                NetError::Failed("x".into()),
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
             ),
-            (
-                r#"Failed("the reply broke off")"#,
-                "No answer from NOAA: cut off",
-            ),
-            ("Internal", "No answer from NOAA"),
         ] {
             let rig = Rig::new();
             let a = args("gfs");
             let last = fetches(&a, RUN).pop().unwrap().url;
             let mut net =
-                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Down(said.into()));
+                FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Net(failure.clone()));
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed);
             assert_eq!(reason(&r), want);
-            assert_eq!(rig.requests().len(), 3);
+            // Nothing was heard before it: a time-out is not waited twice.
+            let tries = if failure == NetError::TimedOut { 1 } else { 3 };
+            assert_eq!(rig.requests().len(), tries, "{failure:?}");
         }
     }
 
@@ -2051,8 +2241,9 @@ mod tests {
             let mut net =
                 FakeNet::new(&rig.store, rig.log.clone()).on(&last, Reply::Ok(status, Vec::new()));
             let r = rig.run(&mut net, &a, 10.0);
-            assert_eq!(reason(&r), "NOAA: too many requests. Try later.");
-            assert_eq!(rig.requests().len(), 1);
+            assert_eq!(reason(&r), "NOAA is busy. Try again in a few minutes");
+            let asked = if status == 403 { 2 } else { 1 };
+            assert_eq!(rig.requests().len(), asked, "{status}");
         }
     }
 
@@ -2071,7 +2262,10 @@ mod tests {
             !names.iter().any(|n| n.contains("gfs-2026122000-")),
             "{names:?}"
         );
-        assert!(names.iter().any(|n| n.contains(&old)), "a saved one stays");
+        assert!(
+            !names.iter().any(|n| n.contains(&old)),
+            "replaced: {names:?}"
+        );
     }
 
     fn rig_with_old_and_part(rig: &Rig) -> String {
@@ -2083,30 +2277,6 @@ mod tests {
         )
         .unwrap();
         old
-    }
-
-    #[test]
-    fn the_engines_own_words_are_mapped() {
-        use dhruva_plugin_sdk::prelude::HostError;
-        let un = |t: &str| HostError::Unavailable(t.to_string());
-        for to_file in [false, true] {
-            assert_eq!(
-                net_error(un("Plugins may not use the internet"), to_file),
-                NetError::NotAllowed
-            );
-            assert_eq!(
-                net_error(un("The disk is nearly full"), to_file),
-                NetError::NoRoom
-            );
-            assert_eq!(net_error(un("no room"), to_file), NetError::NoRoom);
-            assert!(matches!(
-                net_error(un("Connection reset"), to_file),
-                NetError::Failed(_)
-            ));
-        }
-        assert_eq!(net_error(HostError::TooLarge, true), NetError::NoRoom);
-        assert_eq!(net_error(HostError::TooLarge, false), NetError::TooLarge);
-        assert_eq!(net_error(HostError::NotAllowed, true), NetError::NotAllowed);
     }
 
     #[test]
@@ -2128,7 +2298,7 @@ mod tests {
             let mut net = FakeNet::new(&rig.store, rig.log.clone());
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{r:?}");
-            assert_eq!(reason(&r), "Too big: smaller area");
+            assert_eq!(reason(&r), "Too big: zoom in");
             assert!(!r.offer_gfs);
             assert!(rig.requests().is_empty());
             assert!(rig.names().is_empty());
@@ -2146,7 +2316,7 @@ mod tests {
         big.confirmed = true;
         let mut net = FakeNet::new(&rig.store, rig.log.clone());
         let r = rig.run(&mut net, &big, 10.0);
-        assert_eq!(reason(&r), "Too big: smaller area", "{r:?}");
+        assert_eq!(reason(&r), "Too big: zoom in", "{r:?}");
         assert!(rig.requests().is_empty());
     }
 
@@ -2216,14 +2386,14 @@ mod tests {
                 Reply::Ok(200, OUTDATED.as_bytes().to_vec()),
                 "grib.bosun.io: model out of date",
             ),
+            (Reply::Net(NetError::TimedOut), "ECMWF is not answering"),
             (
-                Reply::Down("timeout".into()),
-                "No answer from grib.bosun.io",
+                Reply::Ok(503, b"busy".to_vec()),
+                "ECMWF has a fault. Try later, or another model",
             ),
-            (Reply::Ok(503, b"busy".to_vec()), "grib.bosun.io: HTTP 503"),
             (
                 Reply::Ok(429, Vec::new()),
-                "grib.bosun.io: too many requests. Try later.",
+                "ECMWF is busy. Try again in a few minutes",
             ),
         ] {
             let rig = Rig::new();
@@ -2264,7 +2434,10 @@ mod tests {
         net.routes.get_mut(&fs[1].url).unwrap().pop_front();
         let r = rig.run(&mut net, &a, 10.0);
         assert_eq!(r.status, Status::Failed, "{r:?}");
-        assert_eq!(reason(&r), "NOAA: not a GRIB file (Bad request)");
+        assert_eq!(
+            reason(&r),
+            "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first"
+        );
         assert!(!r.offer_gfs);
         // It stops there: the last step, step 1, then the page; the page is
         // not kept, the two good steps are.
@@ -2303,12 +2476,11 @@ mod tests {
             }
             let r = rig.run(&mut net, &a, 10.0);
             assert_eq!(r.status, Status::Failed, "{model} {status}");
-            let who = if model == "gfs" {
-                "NOAA"
-            } else {
-                "grib.bosun.io"
-            };
-            assert_eq!(reason(&r), format!("{who}: too many requests. Try later."));
+            let who = if model == "gfs" { "NOAA" } else { "ECMWF" };
+            assert_eq!(
+                reason(&r),
+                format!("{who} is busy. Try again in a few minutes")
+            );
             assert_eq!(r.offer_gfs, model != "gfs");
             assert_eq!(
                 r.source.as_deref(),
@@ -2322,7 +2494,12 @@ mod tests {
             let n = rig.requests().len();
             assert_eq!(
                 n,
-                if model == "gfs" { 4 } else { 2 },
+                match (model, status) {
+                    // A "not allowed" is read once more, for a sign-in page.
+                    ("gfs", 403) => 5,
+                    ("gfs", _) => 4,
+                    _ => 2,
+                },
                 "{:?}",
                 rig.requests()
             );
@@ -2360,10 +2537,10 @@ mod tests {
         let r = rig.run(&mut net, &a, 10.0);
         assert_eq!(r.status, Status::Done, "{r:?}");
         assert!(r.dataset.unwrap().starts_with("ecmwf0p25-2026122112-"));
-        // The older run stays saved.
+        // The newer run replaces it.
         assert_eq!(
             datasets::list_datasets(&rig.store).unwrap().datasets.len(),
-            2
+            1
         );
     }
 
@@ -2528,5 +2705,340 @@ mod tests {
             ])
             .is_err()
         );
+    }
+    // ------------------------------------------------ update and replace
+
+    fn saved_ids(rig: &Rig) -> Vec<String> {
+        datasets::list_datasets(&rig.store)
+            .unwrap()
+            .datasets
+            .into_iter()
+            .map(|s| s.index.id)
+            .collect()
+    }
+
+    fn get_new(rig: &Rig, a: &DownloadArgs) -> DownloadResult {
+        let mut net = nomads_net(&rig.store, rig.log.clone(), a, RUN);
+        rig.run(&mut net, a, 10.0)
+    }
+
+    #[test]
+    fn a_download_remembers_what_was_asked() {
+        let rig = Rig::new();
+        let id = with_old_forecast(&rig);
+        let l = datasets::list_datasets(&rig.store).unwrap();
+        let r = l.datasets[0]
+            .index
+            .request
+            .clone()
+            .expect("kept for Update");
+        assert_eq!(l.datasets[0].index.id, id);
+        assert_eq!(
+            (r.area.south, r.area.north, r.area.west, r.area.east),
+            (40.0, 50.0, -10.0, 0.0)
+        );
+        assert_eq!((r.days, r.step_h, r.params.as_str()), (1, 6, "pressure"));
+    }
+
+    #[test]
+    fn a_whole_new_run_replaces_the_old_one_it_covers() {
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let r = get_new(&rig, &args("gfs"));
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let new = r.dataset.clone().unwrap();
+        assert_eq!(saved_ids(&rig), std::slice::from_ref(&new));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&new));
+        assert!(rig.names().iter().all(|n| !n.contains(&old)));
+        assert!(!rig.backlog.borrow().shown_datasets().contains(&old));
+        // The old one goes only after the new one is on the chart.
+        let calls = rig.sink.borrow().calls.clone();
+        let removed = calls
+            .iter()
+            .position(|c| *c == format!("remove-dataset {old}"))
+            .expect("the old one is taken off");
+        assert!(
+            calls[removed..].iter().all(|c| !c.starts_with("publish")),
+            "{calls:?}"
+        );
+        // The room it took is not counted any more.
+        let used: u64 = datasets::list_datasets(&rig.store).unwrap().datasets[0].bytes;
+        assert_eq!(r.used_mb, mb(used));
+    }
+
+    #[test]
+    fn a_new_run_with_less_in_it_keeps_the_old_one() {
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let a = args("gfs");
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        for (i, f) in fetches(&a, RUN).iter().enumerate() {
+            let h = i as u32 * a.step_h;
+            let wind_only = file(&[Msg::u(h, vec![1.0; 6]), Msg::v(h, vec![1.0; 6])]);
+            net = net.on(&f.url, Reply::Ok(200, wind_only));
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        let ids = saved_ids(&rig);
+        assert!(ids.len() == 2 && ids.contains(&old), "{ids:?}");
+    }
+
+    #[test]
+    fn a_failed_or_partial_update_keeps_the_old_one() {
+        // The server stops answering part-way.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let a = args("gfs");
+        let mut net = FakeNet::new(&rig.store, rig.log.clone());
+        for (i, f) in fetches(&a, RUN).iter().enumerate() {
+            net = net.on(
+                &f.url,
+                if i == 2 {
+                    Reply::Net(NetError::TimedOut)
+                } else {
+                    Reply::Ok(200, step_body(i as u32 * a.step_h))
+                },
+            );
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(saved_ids(&rig), std::slice::from_ref(&old));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&old));
+
+        // The chart has no room for both: the new one is saved, the old stays.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        let n = rig.sink.borrow().fields.len();
+        rig.sink.borrow_mut().max_fields = n;
+        let r = get_new(&rig, &args("gfs"));
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        assert!(!r.not_on_chart.is_empty());
+        assert!(saved_ids(&rig).contains(&old));
+        assert_eq!(rig.sink.borrow().datasets(), std::slice::from_ref(&old));
+
+        // The engine is busy with part of it: not whole on the chart yet.
+        let rig = Rig::new();
+        let old = with_old_forecast(&rig);
+        rig.sink.borrow_mut().busy_after = Some(1);
+        let r = get_new(&rig, &args("gfs"));
+        assert!(!r.waiting.is_empty(), "{r:?}");
+        assert!(saved_ids(&rig).contains(&old));
+    }
+
+    #[test]
+    fn no_internet_and_a_silent_server_are_told_apart() {
+        for (failure, want, gfs) in [
+            (NetError::Offline, "No internet", false),
+            (NetError::TimedOut, "ECMWF is not answering", true),
+            (
+                NetError::Failed("x".into()),
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
+                true,
+            ),
+        ] {
+            let rig = Rig::new();
+            let a = bosun_args();
+            let mut net = FakeNet::new(&rig.store, rig.log.clone())
+                .on("https://grib.bosun.io/models", Reply::Net(failure.clone()));
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(r.status, Status::Failed);
+            assert_eq!((reason(&r), r.offer_gfs), (want, gfs), "{failure:?}");
+        }
+    }
+
+    fn silent() -> Reply {
+        Reply::Net(NetError::TimedOut)
+    }
+
+    #[test]
+    fn each_failure_has_plain_words() {
+        let page = b"<html><head><title>Error</title></head></html>".to_vec();
+        for (reply, noaa, ecmwf) in [
+            (Reply::Net(NetError::Offline), "No internet", "No internet"),
+            (silent(), "NOAA is not answering", "ECMWF is not answering"),
+            (
+                Reply::Down("could not connect".into()),
+                "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first",
+                "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(429, Vec::new()),
+                "NOAA is busy. Try again in a few minutes",
+                "ECMWF is busy. Try again in a few minutes",
+            ),
+            (
+                Reply::Ok(403, Vec::new()),
+                "NOAA is busy. Try again in a few minutes",
+                "ECMWF is busy. Try again in a few minutes",
+            ),
+            (
+                Reply::Ok(500, Vec::new()),
+                "NOAA has a fault. Try later, or another model",
+                "ECMWF has a fault. Try later, or another model",
+            ),
+            (
+                Reply::Ok(503, Vec::new()),
+                "NOAA has a fault. Try later, or another model",
+                "ECMWF has a fault. Try later, or another model",
+            ),
+            (
+                Reply::Ok(200, page.clone()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(511, Vec::new()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(403, page.clone()),
+                "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+                "ECMWF sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first",
+            ),
+            (
+                Reply::Ok(200, b"not a forecast".to_vec()),
+                "The file from NOAA is damaged",
+                "The file from ECMWF is damaged",
+            ),
+        ] {
+            let rig = Rig::new();
+            let a = args("gfs");
+            let url = fetches(&a, RUN)[1].url.clone();
+            let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+            net.routes.insert(url, VecDeque::from([reply.clone()]));
+            assert_eq!(reason(&rig.run(&mut net, &a, 10.0)), noaa);
+
+            let rig = Rig::new();
+            let a = bosun_args();
+            let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+            net.routes.insert(bosun_url(&a), VecDeque::from([reply]));
+            assert_eq!(reason(&rig.run(&mut net, &a, 10.0)), ecmwf);
+        }
+    }
+
+    #[test]
+    fn a_silent_server_gives_up_after_one_time_out() {
+        for model in ["gfs", "ecmwf0p25"] {
+            let rig = Rig::new();
+            let a = if model == "gfs" {
+                args("gfs")
+            } else {
+                bosun_args()
+            };
+            let url = if model == "gfs" {
+                fetches(&a, RUN).pop().unwrap().url
+            } else {
+                "https://grib.bosun.io/models".to_string()
+            };
+            let mut net = FakeNet::new(&rig.store, rig.log.clone()).on(&url, silent());
+            let r = rig.run(&mut net, &a, 10.0);
+            assert_eq!(r.status, Status::Failed);
+            assert_eq!(rig.requests().len(), 1, "{model}");
+            assert!(rig.log.borrow().iter().all(|l| !l.starts_with("REST")));
+            assert!(
+                rig.names().is_empty(),
+                "nothing to resume: {:?}",
+                rig.names()
+            );
+        }
+    }
+
+    #[test]
+    fn silence_part_way_is_tried_once_more() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let url = fetches(&a, RUN)[2].url.clone();
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        net.routes.insert(url.clone(), VecDeque::from([silent()]));
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(reason(&r), "NOAA is not answering");
+        let want = format!("FILE {url}");
+        assert_eq!(rig.requests().iter().filter(|l| **l == want).count(), 2);
+    }
+
+    #[test]
+    fn a_server_fault_keeps_the_parts_for_resume() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let url = fetches(&a, RUN)[2].url.clone();
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        net.routes
+            .insert(url, VecDeque::from([Reply::Ok(500, Vec::new())]));
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!((r.steps_kept, r.of), (Some(3), Some(5)));
+        let l = datasets::list_datasets(&rig.store).unwrap();
+        let asked = l.partial[0].request.as_ref().expect("the request");
+        assert_eq!((asked.model.as_str(), asked.run.as_str()), ("gfs", RUN));
+        assert_eq!(asked.request.days, 1);
+        assert_eq!(asked.request.area.north, 50.0);
+        assert_eq!(asked.request.params, "pressure");
+    }
+
+    /// Says whether the request was on disk when the first fetch was made.
+    struct Looking<'a>(FakeNet<'a>, Option<bool>);
+
+    impl Looking<'_> {
+        fn look(&mut self) {
+            if self.1.is_none() {
+                let l = datasets::list_datasets(self.0.store).unwrap();
+                self.1 = Some(l.partial.iter().any(|p| p.request.is_some()));
+            }
+        }
+    }
+
+    impl Net for Looking<'_> {
+        fn get_to_file(&mut self, url: &str, to_file: &str) -> Result<u16, NetError> {
+            self.look();
+            self.0.get_to_file(url, to_file)
+        }
+        fn get(&mut self, url: &str) -> Result<(u16, Vec<u8>), NetError> {
+            self.0.get(url)
+        }
+    }
+
+    #[test]
+    fn the_request_is_on_disk_before_the_first_fetch_and_gone_after() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        let mut net = Looking(nomads_net(&rig.store, rig.log.clone(), &a, RUN), None);
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        assert_eq!(net.1, Some(true));
+        assert!(rig.names().iter().all(|n| !n.ends_with("/request.json")));
+    }
+
+    #[test]
+    fn a_quiet_server_is_waited_for_in_words() {
+        assert_eq!(waiting("NOAA", 9_999), None);
+        assert_eq!(waiting("NOAA", 10_000).as_deref(), Some("Waiting for NOAA"));
+    }
+
+    #[test]
+    fn the_name_waited_for_is_the_one_in_the_failures() {
+        assert_eq!(server_name("gfs"), "NOAA");
+        assert_eq!(server_name("ecmwf0p25"), "ECMWF");
+    }
+
+    #[test]
+    fn errors_are_matched_by_case() {
+        use dhruva_plugin_sdk::prelude::HostError as E;
+        // The words are for logs: they decide nothing.
+        for to_file in [false, true] {
+            assert_eq!(net_error(E::Offline, to_file), NetError::Offline);
+            assert_eq!(net_error(E::TimedOut, to_file), NetError::TimedOut);
+            assert_eq!(net_error(E::NoRoom, to_file), NetError::NoRoom);
+            for words in ["x", "no internet", "no room", "the request timed out"] {
+                assert!(matches!(
+                    net_error(E::Failed(words.into()), to_file),
+                    NetError::Failed(_)
+                ));
+                // The internet switched off for plugins is "not allowed".
+                assert!(matches!(
+                    net_error(E::Unavailable(words.into()), to_file),
+                    NetError::Failed(_)
+                ));
+            }
+        }
     }
 }

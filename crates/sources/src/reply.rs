@@ -12,8 +12,11 @@ use crate::plan::{RunInfo, civil_days};
 /// Why a reply is not usable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplyError {
-    /// A 200 reply that is not GRIB: NOMADS answers a bad request with an HTML page.
-    NotGrib { title: Option<String> },
+    /// A 200 reply that is not GRIB.
+    NotGrib,
+    /// A web page instead of a forecast: a Wi-Fi sign-in page, say, or
+    /// NOMADS turning down a bad request.
+    WebPage,
     /// The server's own plain-text reason (HTTP 400), at most 300 characters.
     ServerSaid(String),
     /// HTTP 403 or 429: stop, name the source, do not retry.
@@ -31,10 +34,8 @@ pub enum ReplyError {
 impl fmt::Display for ReplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReplyError::NotGrib { title: Some(t) } => {
-                write!(f, "the server did not send a GRIB file: {t}")
-            }
-            ReplyError::NotGrib { title: None } => write!(f, "the server did not send a GRIB file"),
+            ReplyError::NotGrib => write!(f, "the server did not send a GRIB file"),
+            ReplyError::WebPage => write!(f, "the server sent a web page"),
             ReplyError::ServerSaid(t) => f.write_str(t),
             ReplyError::Refused(s) => {
                 write!(
@@ -53,15 +54,33 @@ impl fmt::Display for ReplyError {
 
 impl std::error::Error for ReplyError {}
 
+/// True for a web page where a forecast or a list was asked for: what a
+/// Wi-Fi that wants a sign-in gives. A limit on requests and a server fault
+/// often come as pages too, and are not this.
+pub fn is_web_page(status: u16, body_start: &[u8]) -> bool {
+    let start = body_start
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(body_start)
+        .trim_ascii_start();
+    let has = |tag: &str| {
+        start
+            .get(..tag.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(tag.as_bytes()))
+    };
+    // 511 says "sign in to the network" and nothing else.
+    status == 511
+        || matches!(status, 200 | 401 | 403 | 407)
+            && ["<!doctype html", "<html", "<head"].into_iter().any(has)
+}
+
 /// Checks the status and the first bytes of a reply from `server`.
 ///
 /// 200 must start with `GRIB`. 400 gives the server's text. 403 and 429 name the source.
 pub fn check_reply(server: Server, status: u16, body_start: &[u8]) -> Result<(), ReplyError> {
     match status {
         200 if body_start.starts_with(b"GRIB") => Ok(()),
-        200 => Err(ReplyError::NotGrib {
-            title: html_title(body_start),
-        }),
+        _ if is_web_page(status, body_start) => Err(ReplyError::WebPage),
+        200 => Err(ReplyError::NotGrib),
         400 => {
             let text = String::from_utf8_lossy(body_start);
             Err(ReplyError::ServerSaid(
@@ -71,16 +90,6 @@ pub fn check_reply(server: Server, status: u16, body_start: &[u8]) -> Result<(),
         403 | 429 => Err(ReplyError::Refused(server)),
         other => Err(ReplyError::Http(other)),
     }
-}
-
-fn html_title(body: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(body);
-    let lower = text.to_ascii_lowercase();
-    let start = lower.find("<title>")? + "<title>".len();
-    let end = lower[start..].find("</title>")? + start;
-    // Lowercasing ASCII keeps byte offsets the same.
-    let title = text.get(start..end)?.trim();
-    (!title.is_empty()).then(|| title.chars().take(200).collect())
 }
 
 /// Reads grib.bosun.io `/models` and gives the latest run of `model`.

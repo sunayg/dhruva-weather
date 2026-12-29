@@ -400,6 +400,7 @@ pub fn put(
     datasets::save_dataset(
         store,
         NewDataset {
+            request: None,
             id: id.to_string(),
             name: source.to_string(),
             source: source.to_string(),

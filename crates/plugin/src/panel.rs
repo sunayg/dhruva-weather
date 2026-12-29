@@ -11,7 +11,7 @@
 //! widgets already show (the area widget says "Not set" itself, a slider
 //! shows its value).
 
-use crate::datasets::{DatasetIndex, Listing, MB, Saved, keep_check};
+use crate::datasets::{Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check};
 use crate::download::{self, GFS_MODEL};
 use crate::settings::Settings;
 use dhruva_plugin_sdk::prelude::*;
@@ -24,68 +24,68 @@ pub mod ids {
     pub const ROOT: &str = "root";
     pub const GET: &str = "get";
     pub const AREA: &str = "area";
+    /// The one row with the model; a pick opens the list in its place.
     pub const MODEL: &str = "model";
+    pub const PICK_WIND: &str = "pick-wind";
+    pub const PICK_CUR: &str = "pick-cur";
+    pub const MORE: &str = "more-models";
+    /// The line under the open list.
     pub const MODEL_NOTE: &str = "model-note";
-    pub const LENGTH: &str = "length";
-    pub const MORE: &str = "more";
-    pub const STEP: &str = "step";
-    pub const GUST: &str = "gust";
-    pub const PRESSURE: &str = "pressure";
-    pub const WAVES: &str = "waves";
-    pub const RAIN: &str = "rain";
-    pub const SIZE: &str = "size";
-    pub const PRIVACY: &str = "privacy";
+    /// "This view" or "Around route"; only with an active route.
+    pub const WHERE: &str = "where";
+    pub const DAYS: &str = "days";
+    pub const WIND_ONLY: &str = "wind-only";
     pub const PROGRESS: &str = "progress";
     pub const ASK: &str = "ask";
+    /// The question and its buttons, where Download was.
+    pub const ASK_BOX: &str = "ask-box";
     pub const ASK_ROW: &str = "ask-row";
     pub const ASK_YES: &str = "ask-yes";
     pub const ASK_NO: &str = "ask-no";
-    pub const ACTIONS: &str = "actions";
     pub const DOWNLOAD: &str = "download";
     pub const OPEN_FILE: &str = "open-file";
+    /// Opens the "Get forecast" panel.
+    pub const GET_ANOTHER: &str = "get-another";
     pub const RESUME: &str = "resume";
     pub const USE_GFS: &str = "use-gfs";
-    pub const USE_ROUTE: &str = "use-route";
     pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
-    pub const SAVED: &str = "saved";
     pub const OFFER: &str = "offer";
     pub const OFFER_DELETE: &str = "offer-delete";
     /// "Storage full" after a download: the oldest forecast to delete.
     pub const FULL_OFFER: &str = "full-offer";
     pub const FULL_DELETE: &str = "full-delete";
-    pub const FOOTER: &str = "footer";
-    /// `ds-<id>`: one saved forecast (its parts add `-title`, `-info`, `-row`).
-    pub const DS: &str = "ds-";
-    /// `del-<id>`: Delete. `del-yes-<id>` and `del-no-<id>` answer the ask.
-    pub const DEL: &str = "del-";
-    pub const DEL_YES: &str = "del-yes-";
-    pub const DEL_NO: &str = "del-no-";
+    /// `up-<id>`: Update.
+    pub const UP: &str = "up-";
 }
 
 /// Every word the panel shows itself (the job's own answers add the rest).
 pub mod text {
     pub const GET: &str = "Get forecast";
-    pub const SAVED: &str = "Saved";
     pub const AREA: &str = "Area";
     pub const AREA_ROUTE: &str = "Area · around route";
-    pub const MODEL: &str = "Model";
-    pub const LENGTH: &str = "Length (days)";
-    pub const USE_ROUTE: &str = "Use route";
-    pub const MORE: &str = "More";
-    pub const STEP: &str = "Step";
-    pub const GUSTS: &str = "Gusts";
-    pub const PRESSURE: &str = "Pressure";
-    pub const WAVES: &str = "Waves";
-    pub const RAIN: &str = "Rain";
+    pub const WHERE: &str = "Where";
+    pub const THIS_VIEW: &str = "This view";
+    pub const AROUND_ROUTE: &str = "Around route";
+    pub const WIND_MODELS: &str = "Wind, waves and rain";
+    pub const CURRENT_MODELS: &str = "Sea currents";
+    pub const MORE_MODELS: &str = "More models";
+    pub const SERVERS: &str = "GFS comes from NOAA. The rest come from a community server, \
+        grib.bosun.io. The server you use sees the area you ask for.";
+    pub const DAYS: &str = "Days ahead";
+    pub const WIND_ONLY: &str = "Wind only";
+    /// Before the model's name on the main button.
+    pub const GET_MODEL: &str = "Get";
     pub const DOWNLOAD: &str = "Download";
-    pub const OPEN_FILE: &str = "Open file…";
+    pub const OPEN_FILE: &str = "Open a file instead";
+    pub const GET_ANOTHER: &str = "Get another";
     pub const CANCEL: &str = "Cancel";
     pub const RESUME: &str = "Resume";
     pub const USE_GFS: &str = "Use NOAA GFS";
     pub const DELETE: &str = "Delete";
-    pub const DELETE_ASK: &str = "Delete?";
+    pub const UPDATE: &str = "Update";
+    pub const DELETE_WHY: &str = "You need internet to get it again.";
     pub const KEEP: &str = "Keep";
     pub const BUSY: &str = "Busy";
     pub const SET_AREA: &str = "Set area";
@@ -94,8 +94,7 @@ pub mod text {
     pub const UP_TO_DATE: &str = "Up to date";
     pub const NO_OTHER_SOURCE: &str = "No other source";
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
-    /// Not "on chart": the app does not tell the plugin if a layer is shown.
-    pub const LOADED: &str = "loaded";
+    pub const NO_AGE: &str = "age not known";
     pub const CANT_START: &str = "Can't start";
     pub const STOPPED: &str = "Stopped";
 }
@@ -166,16 +165,15 @@ struct Running {
     text: String,
 }
 
-/// One saved forecast as the panel lists it.
+/// What the panel still needs of one saved forecast.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedRow {
     pub id: String,
-    pub title: String,
-    /// The hour of the model run, UTC.
-    pub run_hour: Option<u32>,
-    pub saved_ms: i64,
-    pub size_mb: f64,
     pub on_chart: bool,
+    pub model: Option<String>,
+    pub run_ms: i64,
+    /// What Update asks for; `None` for a file and for an older download.
+    pub update: Option<SavedRequest>,
 }
 
 /// The oldest forecast the person may delete to get under the limit.
@@ -189,37 +187,42 @@ pub struct OfferView {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SavedView {
     pub rows: Vec<SavedRow>,
-    pub used_mb: f64,
-    pub keep_mb: f64,
     pub offer: Option<OfferView>,
 }
 
-fn title_of(index: &DatasetIndex) -> String {
-    if index.model.is_some() {
-        short_title(&index.name)
-    } else {
-        index.name.clone()
-    }
-}
-
-/// "GFS 0.25° (NOAA)" is "GFS 0.25°".
-fn short_title(title: &str) -> String {
-    title.split_once(" (").map_or(title, |(h, _)| h).to_string()
-}
-
-/// "GFS 0.25° (NOAA)" is "GFS": no resolution, no extra.
-fn base_name(title: &str) -> String {
-    let t = short_title(title);
-    let mut words: Vec<&str> = t.split(' ').collect();
-    if words.len() > 1 && words.last().is_some_and(|w| w.ends_with('°')) {
-        words.pop();
-    }
-    words.join(" ")
+/// "ECMWF" for a model's title; anything else as it is.
+fn short_name(title: &str) -> String {
+    download::catalogue()
+        .models()
+        .iter()
+        .find(|m| m.title == title)
+        .map_or_else(|| title.to_string(), |m| m.short.clone())
 }
 
 fn run_hour(index: &DatasetIndex) -> Option<u32> {
     (index.model.is_some() && index.run_ms > 0)
         .then(|| (index.run_ms.div_euclid(3_600_000).rem_euclid(24)) as u32)
+}
+
+/// The same request again, for the newest run. The size was said yes to (or
+/// needed no yes) when it was first asked.
+fn update_args(model: &str, r: &SavedRequest) -> Vec<Arg> {
+    let mut a: Vec<Arg> = vec![
+        ("model".to_string(), Value::Text(model.to_string())),
+        ("days".to_string(), Value::Int(i64::from(r.days))),
+    ];
+    for (n, v) in [
+        ("west", r.area.west),
+        ("south", r.area.south),
+        ("east", r.area.east),
+        ("north", r.area.north),
+    ] {
+        a.push((n.to_string(), Value::Float(v)));
+    }
+    a.push(("step_h".to_string(), Value::Int(i64::from(r.step_h))));
+    a.push(("params".to_string(), Value::Text(r.params.clone())));
+    a.push(("confirmed".to_string(), Value::Bool(true)));
+    a
 }
 
 impl SavedView {
@@ -231,18 +234,17 @@ impl SavedView {
             .iter()
             .map(|s| SavedRow {
                 id: s.index.id.clone(),
-                title: title_of(&s.index),
-                run_hour: run_hour(&s.index),
-                saved_ms: s.index.saved_ms,
-                size_mb: s.bytes as f64 / MB,
                 on_chart: on_chart.contains(&s.index.id),
+                model: s.index.model.clone(),
+                run_ms: s.index.run_ms,
+                update: s.index.model.as_ref().and(s.index.request.clone()),
             })
             .collect();
         let keep = keep_check(&listing.datasets, keep_mb, on_chart, None);
         let offer = keep.offer.and_then(|o| {
             let s = listing.datasets.iter().find(|s| s.index.id == o.dataset)?;
             let name = if s.index.model.is_some() {
-                base_name(&s.index.name)
+                short_name(&s.index.name)
             } else {
                 s.index.name.clone()
             };
@@ -259,12 +261,7 @@ impl SavedView {
                 ),
             })
         });
-        SavedView {
-            rows,
-            used_mb: keep.used_mb,
-            keep_mb,
-            offer,
-        }
+        SavedView { rows, offer }
     }
 }
 
@@ -274,10 +271,11 @@ impl SavedView {
 pub struct PanelState {
     model: String,
     days: u32,
-    more: bool,
-    step_h: u32,
-    params: ParamSet,
-    /// The box the person drew or typed.
+    /// NOAA only: leave out all but the wind, for a slow link.
+    wind_only: bool,
+    /// Around the route rather than the view, while there is a route.
+    use_route: bool,
+    /// The view's box, as the app sent it (or the one typed).
     drawn: Option<Region>,
     /// The box around the active route, with its margin.
     route: Option<Region>,
@@ -285,16 +283,24 @@ pub struct PanelState {
     ask: Option<f64>,
     running: Option<Running>,
     report: Report,
-    delete_ask: Option<String>,
+    /// The model list is open in place of its row, and all of it.
+    picking: bool,
+    all_models: bool,
     /// The arguments of the download last started from here.
     started: Option<Vec<Arg>>,
     saved: SavedView,
+    /// The run of the forecast on the chart (see `chart::shown_run_ms`).
+    showing_run_ms: Option<i64>,
     /// When the last job ended (UTC ms): a press queued during it is not a
     /// new request.
     ended_ms: Option<i64>,
     /// The area and its kind as last shown: a press on another one starts
     /// nothing.
     shown: Option<(Option<Region>, bool)>,
+    /// `use_route` and `shown` of the form opened "here", which keeps its
+    /// own: see [`as_here`](Self::as_here).
+    here_route: bool,
+    here_shown: Option<(Option<Region>, bool)>,
     /// What a failed delete said, shown beside the saved list.
     saved_msg: Option<String>,
 }
@@ -304,19 +310,22 @@ impl Default for PanelState {
         PanelState {
             model: GFS_MODEL.to_string(),
             days: 3,
-            more: false,
-            step_h: 3,
-            params: ParamSet::default(),
+            wind_only: false,
+            use_route: true,
             drawn: None,
             route: None,
             ask: None,
             running: None,
             report: Report::default(),
-            delete_ask: None,
+            picking: false,
+            all_models: false,
             started: None,
             saved: SavedView::default(),
+            showing_run_ms: None,
             ended_ms: None,
             shown: None,
+            here_route: false,
+            here_shown: None,
             saved_msg: None,
         }
     }
@@ -333,8 +342,18 @@ fn max_days(m: &Model) -> u32 {
     (m.max_hours / 24).max(1)
 }
 
-/// The step a community server's request is made with: it has no choice.
-fn community_step(m: &Model) -> u32 {
+/// The lengths offered, cut to what the model has.
+fn day_options(m: &Model) -> Vec<u32> {
+    let max = max_days(m);
+    let mut v: Vec<u32> = [2, 3, 5, 7, 10].into_iter().filter(|d| *d <= max).collect();
+    if max < 10 && v.last() != Some(&max) {
+        v.push(max);
+    }
+    v
+}
+
+/// The step every request is made with: 3 h, or the model's own (AIFS, 6 h).
+fn step_of(m: &Model) -> u32 {
     if m.steps_h.contains(&3) {
         3
     } else {
@@ -362,24 +381,35 @@ fn geo_box(r: &Region) -> GeoBox {
 
 impl PanelState {
     /// The saved forecasts changed.
-    pub fn set_saved(&mut self, saved: SavedView) {
-        self.saved = saved;
-        // An ask about a forecast that is gone is dropped.
-        if let Some(id) = &self.delete_ask
-            && !self.saved.rows.iter().any(|r| &r.id == id)
-        {
-            self.delete_ask = None;
-        }
+    pub fn set_showing(&mut self, run_ms: Option<i64>) {
+        self.showing_run_ms = run_ms;
     }
 
-    /// The active route's box changed (or there is none). A drawn area is
-    /// never dropped for it: "Use route" goes back.
+    pub fn set_saved(&mut self, saved: SavedView) {
+        self.saved = saved;
+    }
+
+    /// The active route's box changed (or there is none). The view's box is
+    /// never dropped for it.
     pub fn set_route(&mut self, route: Option<Region>) {
         self.route = route;
     }
 
     fn area_key(&self) -> (Option<Region>, bool) {
         (self.area(), self.around_route())
+    }
+
+    /// Runs `f` as the Get form opened from "No forecast here": it starts on
+    /// this view, also with a route, and what is picked there stays there.
+    pub fn as_here<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let swap = |st: &mut Self| {
+            std::mem::swap(&mut st.use_route, &mut st.here_route);
+            std::mem::swap(&mut st.shown, &mut st.here_shown);
+        };
+        swap(self);
+        let r = f(self);
+        swap(self);
+        r
     }
 
     /// The panel was set from this state: what the person sees is the area
@@ -393,17 +423,59 @@ impl PanelState {
         self.ended_ms = Some(now_ms);
     }
 
-    /// The area in use: the one drawn, else the route's.
+    /// The area in use: around the route, or the view's.
     pub fn area(&self) -> Option<Region> {
-        self.drawn.or(self.route)
+        if self.around_route() {
+            self.route
+        } else {
+            self.drawn
+        }
     }
 
     fn around_route(&self) -> bool {
-        self.drawn.is_none() && self.route.is_some()
+        self.use_route && self.route.is_some()
+    }
+
+    /// How far the running job said it is.
+    pub fn fraction(&self) -> Option<f32> {
+        self.running.as_ref().and_then(|r| r.fraction)
     }
 
     pub fn is_running(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// Chooses a model, as picking it in the list does.
+    pub fn choose(&mut self, id: &str) {
+        self.close_models();
+        self.choose_model(id, download::catalogue());
+    }
+
+    /// Takes up what was last asked for, after a restart. Not its area: the
+    /// next forecast is for what is on screen then.
+    pub fn recall(&mut self, model: &str, days: u32, wind_only: bool) {
+        let cat = download::catalogue();
+        let Some(m) = cat.get(model) else { return };
+        self.model = m.id.clone();
+        self.days = days.clamp(1, max_days(m));
+        self.wind_only = wind_only;
+    }
+
+    /// Shows a download the app was closed or killed in, to resume.
+    pub fn restore(&mut self, asked: &Asked) {
+        let r = &asked.request;
+        self.recall(&asked.model, r.days, r.params == "wind");
+        let mut args = update_args(&asked.model, r);
+        args.push(("run".to_string(), Value::Text(asked.run.clone())));
+        self.report = Report {
+            resume: Some(args),
+            ..Report::line(Tone::Info, text::STOPPED)
+        };
+    }
+
+    /// The form starts at the form again, not at a list left open.
+    pub(crate) fn close_models(&mut self) {
+        (self.picking, self.all_models) = (false, false);
     }
 
     /// The model chosen (a catalogue id).
@@ -422,9 +494,6 @@ impl PanelState {
         let Some(m) = cat.get(id) else { return };
         self.model = m.id.clone();
         self.days = self.days.clamp(1, max_days(m));
-        if !m.steps_h.contains(&self.step_h) {
-            self.step_h = community_step(m);
-        }
         self.report = Report::default();
         self.ask = None;
     }
@@ -448,13 +517,11 @@ impl PanelState {
                 a.push((n.to_string(), Value::Float(v)));
             }
         }
+        a.push(("step_h".to_string(), Value::Int(i64::from(step_of(m)))));
         if m.server == Server::Nomads {
-            a.push(("step_h".to_string(), Value::Int(i64::from(self.step_h))));
-            a.push(("params".to_string(), Value::Text(self.params_text())));
-        } else {
             a.push((
-                "step_h".to_string(),
-                Value::Int(i64::from(community_step(m))),
+                "params".to_string(),
+                Value::Text(download::params_text(&self.params())),
             ));
         }
         if confirmed {
@@ -463,23 +530,14 @@ impl PanelState {
         a
     }
 
-    fn params_text(&self) -> String {
-        let p = &self.params;
-        let mut v = Vec::new();
-        for (on, name) in [
-            (p.gust, "gust"),
-            (p.pressure, "pressure"),
-            (p.waves, "waves"),
-            (p.rain, "rain"),
-        ] {
-            if on {
-                v.push(name);
-            }
-        }
-        if v.is_empty() {
-            "wind".to_string()
-        } else {
-            v.join(",")
+    /// What is asked of NOAA besides wind.
+    fn params(&self) -> ParamSet {
+        let on = !self.wind_only;
+        ParamSet {
+            gust: on,
+            pressure: on,
+            waves: on,
+            rain: on,
         }
     }
 
@@ -487,12 +545,18 @@ impl PanelState {
     fn request(&self, cat: &Catalogue) -> Option<sources::Request> {
         let m = self.model(cat);
         let area = self.area()?;
-        let (step, params) = if m.server == Server::Nomads {
-            (self.step_h, self.params)
+        let params = if m.server == Server::Nomads {
+            self.params()
         } else {
-            (community_step(m), ParamSet::default())
+            ParamSet::default()
         };
-        Some(download::make_request(m, area, self.days, step, params))
+        Some(download::make_request(
+            m,
+            area,
+            self.days,
+            step_of(m),
+            params,
+        ))
     }
 
     /// About how big the download is, in MB.
@@ -524,56 +588,44 @@ impl PanelState {
         match (node, &action) {
             (ids::AREA, UiAction::SetArea(b)) => {
                 self.drawn = Some(region_of(b));
+                self.use_route = false;
                 self.ask = None;
             }
-            (ids::MODEL, UiAction::SetChoice(i)) => {
-                if let Some(m) = ordered_models(cat).get(*i as usize) {
-                    let id = m.id.clone();
-                    self.choose_model(&id, cat);
+            (ids::MODEL, UiAction::PickRow(_)) => self.picking = true,
+            (ids::PICK_WIND | ids::PICK_CUR, UiAction::PickRow(id)) => {
+                if *id != self.model(cat).id {
+                    self.choose_model(id, cat);
                 }
+                self.close_models();
             }
-            (ids::LENGTH, UiAction::SetNumber(v)) if v.is_finite() => {
-                let max = max_days(self.model(cat));
-                self.days = (v.round().max(1.0) as u32).clamp(1, max);
+            (ids::MORE, _) if press => self.all_models = true,
+            (ids::WHERE, UiAction::SetChoice(i)) => {
+                self.use_route = *i == 1;
                 self.ask = None;
             }
-            (ids::MORE, UiAction::SetBool(on)) => self.more = *on,
-            (ids::STEP, UiAction::SetChoice(i)) => {
-                if let Some(h) = self.model(cat).steps_h.get(*i as usize) {
-                    self.step_h = *h;
+            (ids::DAYS, UiAction::SetChoice(i)) => {
+                if let Some(d) = day_options(self.model(cat)).get(*i as usize) {
+                    self.days = *d;
                     self.ask = None;
                 }
             }
-            (ids::GUST, UiAction::SetBool(on)) => {
-                self.params.gust = *on;
-                self.ask = None;
-            }
-            (ids::PRESSURE, UiAction::SetBool(on)) => {
-                self.params.pressure = *on;
-                self.ask = None;
-            }
-            (ids::WAVES, UiAction::SetBool(on)) => {
-                self.params.waves = *on;
-                self.ask = None;
-            }
-            (ids::RAIN, UiAction::SetBool(on)) => {
-                self.params.rain = *on;
+            (ids::WIND_ONLY, UiAction::SetBool(on)) => {
+                self.wind_only = *on;
                 self.ask = None;
             }
             _ if !press => {}
             _ if self.running.is_some() => {}
             // A press that was waiting while a job ran is not a new request.
-            (ids::DOWNLOAD | ids::ASK_YES | ids::RESUME | ids::OPEN_FILE, _)
-                if self
+            _ if (matches!(
+                node,
+                ids::DOWNLOAD | ids::ASK_YES | ids::RESUME | ids::OPEN_FILE
+            ) || node.starts_with(ids::UP))
+                && self
                     .ended_ms
                     .is_some_and(|t| (0..QUIET_MS).contains(&(inp.now_ms - t))) => {}
             // The area changed (the route) since it was shown: show it first.
             (ids::DOWNLOAD | ids::ASK_YES, _)
                 if self.shown.is_some_and(|k| k != self.area_key()) => {}
-            (ids::USE_ROUTE, _) => {
-                self.drawn = None;
-                self.ask = None;
-            }
             // Off (no area, too big): a press that crossed an update.
             (ids::DOWNLOAD, _) if self.download_off(inp).is_some() => {}
             (ids::DOWNLOAD, _) => {
@@ -617,6 +669,7 @@ impl PanelState {
             }
             (ids::USE_GFS, _) => {
                 self.choose_model(GFS_MODEL, cat);
+                self.close_models();
             }
             (ids::OFFER_DELETE, _) => {
                 if let Some(o) = &self.saved.offer {
@@ -629,14 +682,17 @@ impl PanelState {
                 }
             }
             _ => {
-                if let Some(id) = node.strip_prefix(ids::DEL_YES) {
-                    self.delete_ask = None;
-                    self.saved_msg = None;
-                    return delete_job(id);
-                } else if node.strip_prefix(ids::DEL_NO).is_some() {
-                    self.delete_ask = None;
-                } else if let Some(id) = node.strip_prefix(ids::DEL) {
-                    self.delete_ask = Some(id.to_string());
+                if let Some(id) = node.strip_prefix(ids::UP)
+                    && let Some(row) = self.saved.rows.iter().find(|r| r.id == id)
+                    && let (Some(model), Some(request)) = (&row.model, &row.update)
+                {
+                    let args = update_args(model, request);
+                    self.report = Report::default();
+                    self.ask = None;
+                    return Effect::Start {
+                        name: "download",
+                        args,
+                    };
                 }
             }
         }
@@ -661,8 +717,13 @@ impl PanelState {
         });
         self.report = Report::default();
         self.ask = None;
+        self.close_models();
         if name == "download" {
             self.started = Some(args);
+            // The next forecast starts from what is on screen then.
+            self.drawn = None;
+            self.use_route = true;
+            self.here_route = false;
         }
     }
 
@@ -894,7 +955,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                 r.lines
                     .push((Tone::Warn, text::SAVED_NOT_ON_CHART.to_string()));
             } else {
-                let name = s(j, "name").map(|n| base_name(&n)).unwrap_or_default();
+                let name = s(j, "name").map(|n| short_name(&n)).unwrap_or_default();
                 let run = s(j, "run").and_then(|t| run_text(&t));
                 let what = [Some(name), run]
                     .into_iter()
@@ -939,7 +1000,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                     id,
                     text: format!(
                         "Delete oldest ({}, {} MB)?",
-                        base_name(&name),
+                        short_name(&name),
                         fmt_mb(j["offer"]["size_mb"].as_f64().unwrap_or(0.0))
                     ),
                 });
@@ -948,6 +1009,20 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
         _ => {}
     }
     r
+}
+
+/// "No internet. Still showing the one 31 h old."
+fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> String {
+    if !download::is_plain_failure(why) {
+        return why.to_string();
+    }
+    match st.showing_run_ms {
+        Some(run_ms) => {
+            let h = (now_ms - run_ms).max(0) / 3_600_000;
+            format!("{why}. Still showing the one {h} h old.")
+        }
+        None => why.to_string(),
+    }
 }
 
 /// The rest of a cut download: the same request, that run, yes. `None` when
@@ -973,11 +1048,11 @@ fn no_other_source(j: &Json, why: &str, cat: &Catalogue) -> bool {
     let currents = s(j, "name")
         .and_then(|n| cat.models().iter().find(|m| m.title == n))
         .is_some_and(|m| m.group == Group::Currents);
-    bosun && currents && why.starts_with("No answer")
+    bosun && currents && download::is_no_answer(why)
 }
 
 /// The most characters of a reason the chip shows.
-const REASON_MAX: usize = 80;
+const REASON_MAX: usize = 100;
 
 fn cut(t: &str) -> String {
     if t.chars().count() <= REASON_MAX {
@@ -1005,7 +1080,7 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
             {
                 return Ok(text::SAVED_NOT_ON_CHART.to_string());
             }
-            let what = s(&j, "name").map(|n| short_title(&n));
+            let what = s(&j, "name").map(|n| short_name(&n));
             let run = s(&j, "run").and_then(|t| run_text(&t));
             Ok(match (what, run) {
                 (Some(w), Some(r)) => format!("{w} {r} ready"),
@@ -1059,38 +1134,6 @@ fn fmt_mb(v: f64) -> String {
         format!("{:.1}", v.max(0.1))
     } else {
         format!("{:.0}", v)
-    }
-}
-
-fn ago(now_ms: i64, then_ms: i64) -> String {
-    let h = (now_ms - then_ms).max(0) / 3_600_000;
-    match h {
-        0 => "now".to_string(),
-        1..=47 => format!("{h} h ago"),
-        _ => format!("{} d ago", h / 24),
-    }
-}
-
-/// "0.25° · 16 days · NOAA"; a community server's adds "· community server".
-fn model_note(m: &Model) -> String {
-    let res = format!("{}°", m.resolution_deg);
-    let days = max_days(m);
-    let who = m
-        .licence_text
-        .split(", via ")
-        .next()
-        .unwrap_or(&m.licence_text);
-    let mut t = format!("{res} · {days} days · {who}");
-    if m.server == Server::Bosun {
-        t.push_str(" · community server");
-    }
-    t
-}
-
-fn who(m: &Model) -> &'static str {
-    match m.server {
-        Server::Nomads => "NOAA",
-        Server::Bosun => Server::Bosun.host(),
     }
 }
 
@@ -1161,105 +1204,225 @@ pub fn progress_node(state: &PanelState) -> Option<Node> {
     ))
 }
 
-/// The whole panel.
-pub fn render(state: &PanelState, inp: &Inputs) -> Node {
+/// The Get form: its own panel, and the Weather panel while nothing is saved.
+pub fn render_get(state: &PanelState, inp: &Inputs) -> Node {
+    node(ids::ROOT, UiKind::Column, vec![get_section(state, inp)])
+}
+
+/// What the Weather panel says about what is kept: a delete that failed, and
+/// storage when it is nearly full.
+pub fn saved_notes(st: &PanelState) -> Vec<Node> {
+    let mut kids = Vec::new();
+    if let Some(m) = &st.saved_msg {
+        kids.push(status(ids::SAVED_MSG, Tone::Warn, m));
+    }
+    if let Some(o) = &st.saved.offer {
+        let busy = st.running.as_ref().map(|_| text::BUSY);
+        kids.push(status(ids::OFFER, Tone::Warn, &o.text));
+        kids.push(button(ids::OFFER_DELETE, text::DELETE, ButtonStyle::Danger).off_if(busy));
+    }
+    kids
+}
+
+/// The wind models in the order listed; the first three show without More.
+const WIND_ORDER: [&str; 8] = [
+    "gfs",
+    "ecmwf0p25",
+    "dwdicon0p25",
+    "ecmwf0p1",
+    "dwdicon0p125",
+    "ecmwfaifs0p25",
+    "arpege0p25",
+    "gdps0p15",
+];
+const WIND_SHOWN: usize = 3;
+/// The current model that shows without More.
+const CURRENT_SHOWN: &str = "smoc0p083";
+
+fn model_row(m: &Model) -> UiRow {
+    UiRow {
+        id: m.id.clone(),
+        title: m.short.clone(),
+        detail: vec![Cell::Text(m.plain.clone())],
+        value: None,
+        level: Level::Info,
+    }
+}
+
+fn rows(id: &str, label: &str, rows: Vec<UiRow>, selected: Option<String>) -> Node {
     node(
-        ids::ROOT,
-        UiKind::Column,
-        vec![get_section(state, inp), saved_section(state, inp)],
+        id,
+        UiKind::Rows(UiRows {
+            label: label.to_string(),
+            rows,
+            selected,
+        }),
+        vec![],
     )
+}
+
+/// The open model list. The model already picked is always in it.
+fn model_list(st: &PanelState, cat: &Catalogue) -> Vec<Node> {
+    let chosen = &st.model(cat).id;
+    let place = |m: &Model| {
+        WIND_ORDER
+            .iter()
+            .position(|id| *id == m.id)
+            .unwrap_or(WIND_ORDER.len())
+    };
+    let mut wind: Vec<&Model> = cat
+        .models()
+        .iter()
+        .filter(|m| m.group != Group::Currents)
+        .collect();
+    wind.sort_by_key(|m| place(m));
+    let all = st.all_models;
+    let wind = wind
+        .into_iter()
+        .filter(|m| all || place(m) < WIND_SHOWN || &m.id == chosen)
+        .map(model_row)
+        .collect();
+    let currents = cat
+        .models()
+        .iter()
+        .filter(|m| m.group == Group::Currents)
+        .filter(|m| all || m.id == CURRENT_SHOWN || &m.id == chosen)
+        .map(model_row)
+        .collect();
+    let mut kids = vec![rows(
+        ids::PICK_WIND,
+        text::WIND_MODELS,
+        wind,
+        Some(chosen.clone()),
+    )];
+    if !all {
+        kids.push(button(ids::MORE, text::MORE_MODELS, ButtonStyle::Normal).hint("look", "quiet"));
+    }
+    kids.push(rows(
+        ids::PICK_CUR,
+        text::CURRENT_MODELS,
+        currents,
+        Some(chosen.clone()),
+    ));
+    kids.push(label(ids::MODEL_NOTE, text::SERVERS, TextStyle::Caption));
+    kids
 }
 
 fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     let cat = inp.cat;
-    let models = ordered_models(cat);
     let m = st.model(cat);
-    let noaa = m.server == Server::Nomads;
     let mut kids = Vec::new();
 
-    kids.push(node(
-        ids::AREA,
-        UiKind::Area(UiArea {
-            label: if st.around_route() {
-                text::AREA_ROUTE
-            } else {
-                text::AREA
-            }
-            .to_string(),
-            at: st.area().map(|r| geo_box(&r)),
-        }),
-        vec![],
-    ));
-
-    if st.route.is_some() && st.drawn.is_some() {
-        kids.push(button(ids::USE_ROUTE, text::USE_ROUTE, ButtonStyle::Normal));
-    }
-
-    kids.push(node(
-        ids::MODEL,
-        UiKind::Choice(UiChoice {
-            label: text::MODEL.to_string(),
-            options: models.iter().map(|x| x.title.clone()).collect(),
-            selected: models.iter().position(|x| x.id == m.id).unwrap_or(0) as u32,
-        }),
-        vec![],
-    ));
-    kids.push(label(ids::MODEL_NOTE, &model_note(m), TextStyle::Caption));
-
-    let days = st.days.clamp(1, max_days(m));
-    kids.push(node(
-        ids::LENGTH,
-        UiKind::Number(UiNumber {
-            label: text::LENGTH.to_string(),
-            value: f64::from(days),
-            min: 1.0,
-            max: f64::from(max_days(m)),
-            step: 1.0,
-            quantity: Quantity::Count,
-            slider: max_days(m) > 1,
-        }),
-        vec![],
-    ));
-
-    if noaa {
-        kids.push(toggle(ids::MORE, text::MORE, st.more));
-        if st.more {
-            kids.push(node(
-                ids::STEP,
-                UiKind::Choice(UiChoice {
-                    label: text::STEP.to_string(),
-                    options: m.steps_h.iter().map(|h| format!("Every {h} h")).collect(),
-                    selected: m.steps_h.iter().position(|h| *h == st.step_h).unwrap_or(0) as u32,
-                }),
-                vec![],
-            ));
-            kids.push(toggle(ids::GUST, text::GUSTS, st.params.gust));
-            kids.push(toggle(ids::PRESSURE, text::PRESSURE, st.params.pressure));
-            kids.push(toggle(ids::WAVES, text::WAVES, st.params.waves));
-            kids.push(toggle(ids::RAIN, text::RAIN, st.params.rain));
-        }
-    }
-
-    if let Some(mb) = st.size_mb(cat) {
-        let size = if st.download_off(inp) == Some(text::TOO_BIG) {
-            text::TOO_BIG.to_string()
-        } else {
-            format!("About {} MB", fmt_mb(mb))
-        };
-        kids.push(label(ids::SIZE, &size, TextStyle::Body));
-        kids.push(label(
-            ids::PRIVACY,
-            &format!("{} sees the area", who(m)),
-            TextStyle::Caption,
+    if st.route.is_some() {
+        kids.push(node(
+            ids::WHERE,
+            UiKind::Choice(UiChoice {
+                label: text::WHERE.to_string(),
+                options: vec![text::THIS_VIEW.to_string(), text::AROUND_ROUTE.to_string()],
+                selected: u32::from(st.around_route()),
+            }),
+            vec![],
         ));
     }
+    kids.push(
+        node(
+            ids::AREA,
+            UiKind::Area(UiArea {
+                label: if st.around_route() {
+                    text::AREA_ROUTE
+                } else {
+                    text::AREA
+                }
+                .to_string(),
+                // Only the route's box moves the chart. With none, the app
+                // takes what is on screen: an old box handed back would
+                // jump the chart to it.
+                at: st.route.filter(|_| st.use_route).map(|r| geo_box(&r)),
+            }),
+            vec![],
+        )
+        // The app picks the area on the live chart; without that, this is
+        // the area field.
+        .hint("area", "view"),
+    );
 
-    let busy = st.running.is_some();
+    if st.picking {
+        kids.extend(model_list(st, cat));
+        kids.extend(report_nodes(st, inp));
+        return node(ids::GET, UiKind::Column, kids);
+    }
+    // A pick on this one row opens the list.
+    kids.push(rows(ids::MODEL, "", vec![model_row(m)], None).hint("opens", "more"));
+
+    let days = st.days.clamp(1, max_days(m));
+    let options = day_options(m);
+    kids.push(node(
+        ids::DAYS,
+        UiKind::Choice(UiChoice {
+            label: text::DAYS.to_string(),
+            selected: options.iter().rposition(|d| *d <= days).unwrap_or(0) as u32,
+            options: options.iter().map(u32::to_string).collect(),
+        }),
+        vec![],
+    ));
+
+    if m.server == Server::Nomads {
+        kids.push(toggle(ids::WIND_ONLY, text::WIND_ONLY, st.wind_only));
+    }
+
+    let busy = st.running.as_ref().map(|_| text::BUSY);
+    kids.push(
+        button(ids::OPEN_FILE, text::OPEN_FILE, ButtonStyle::Normal)
+            .hint("look", "quiet")
+            .off_if(busy),
+    );
+    kids.extend(report_nodes(st, inp));
+    // The main button, or the question in its place, stays in view.
+    let main = match st.ask {
+        Some(mb) if busy.is_none() => node(
+            ids::ASK_BOX,
+            UiKind::Column,
+            vec![
+                status(
+                    ids::ASK,
+                    Tone::Warn,
+                    &format!("{} MB. Download?", fmt_mb(mb)),
+                ),
+                node(
+                    ids::ASK_ROW,
+                    UiKind::Row,
+                    vec![
+                        button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
+                        button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
+                    ],
+                ),
+            ],
+        ),
+        _ => {
+            let off = st.download_off(inp);
+            let get = format!("{} {}", text::GET_MODEL, m.short);
+            let words = match st.size_mb(cat) {
+                Some(mb) if off != Some(text::TOO_BIG) => format!("{get}, {} MB", fmt_mb(mb)),
+                _ => get,
+            };
+            button(ids::DOWNLOAD, &words, ButtonStyle::Primary).off_if(busy.or(off))
+        }
+    };
+    kids.push(main.hint("pin", "bottom"));
+
+    node(ids::GET, UiKind::Column, kids)
+}
+
+/// The running job's bar, or what the last one said and what the person may
+/// do about it.
+pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
+    let mut kids = Vec::new();
     if let Some(p) = progress_node(st) {
         kids.push(p);
     } else {
         for (i, (tone, t)) in st.report.lines.iter().enumerate() {
-            kids.push(status(&format!("{}{i}", ids::MSG), *tone, t));
+            let t = still_showing(st, t, inp.now_ms);
+            kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
         }
         if st.report.resume.is_some() {
             kids.push(button(ids::RESUME, text::RESUME, ButtonStyle::Primary));
@@ -1272,126 +1435,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
             kids.push(button(ids::FULL_DELETE, text::DELETE, ButtonStyle::Danger));
         }
     }
-    match st.ask {
-        Some(mb) if !busy => {
-            kids.push(status(
-                ids::ASK,
-                Tone::Warn,
-                &format!("{} MB. Download?", fmt_mb(mb)),
-            ));
-            kids.push(node(
-                ids::ASK_ROW,
-                UiKind::Row,
-                vec![
-                    button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
-                    button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
-                ],
-            ));
-        }
-        _ => {
-            // While a job runs the whole row is off, with one reason.
-            let download = button(ids::DOWNLOAD, text::DOWNLOAD, ButtonStyle::Primary)
-                .off_if(if busy { None } else { st.download_off(inp) });
-            let row = node(
-                ids::ACTIONS,
-                UiKind::Row,
-                vec![
-                    download,
-                    button(ids::OPEN_FILE, text::OPEN_FILE, ButtonStyle::Normal),
-                ],
-            );
-            kids.push(if busy { row.off(text::BUSY) } else { row });
-        }
-    }
-
-    node(ids::GET, UiKind::Section(text::GET.to_string()), kids)
-}
-
-fn saved_section(st: &PanelState, inp: &Inputs) -> Node {
-    let mut kids = Vec::new();
-    if let Some(m) = &st.saved_msg {
-        kids.push(status(ids::SAVED_MSG, Tone::Warn, m));
-    }
-    if let Some(o) = &st.saved.offer {
-        kids.push(status(ids::OFFER, Tone::Warn, &o.text));
-        kids.push(button(ids::OFFER_DELETE, text::DELETE, ButtonStyle::Danger));
-    }
-    for row in &st.saved.rows {
-        kids.push(saved_row(st, row, inp));
-    }
-    kids.push(label(
-        ids::FOOTER,
-        &format!(
-            "{} of {} MB",
-            fmt_mb(st.saved.used_mb),
-            num(st.saved.keep_mb)
-        ),
-        TextStyle::Caption,
-    ));
-    let section = node(ids::SAVED, UiKind::Section(text::SAVED.to_string()), kids);
-    // One reason for the whole list while a job runs.
-    if st.running.is_some() {
-        section.off(text::BUSY)
-    } else {
-        section
-    }
-}
-
-fn saved_row(st: &PanelState, row: &SavedRow, inp: &Inputs) -> Node {
-    let mut parts = Vec::new();
-    if let Some(h) = row.run_hour {
-        parts.push(format!("{h:02}Z"));
-    }
-    parts.push(ago(inp.now_ms, row.saved_ms));
-    parts.push(format!("{} MB", fmt_mb(row.size_mb)));
-    let mut info = parts.join(" · ");
-    if row.on_chart {
-        info.push_str(" · ");
-        info.push_str(text::LOADED);
-    }
-    let id = &row.id;
-    let buttons = if st.delete_ask.as_deref() == Some(id) {
-        node(
-            &format!("{}{id}-row", ids::DS),
-            UiKind::Row,
-            vec![
-                label(
-                    &format!("{}{id}-ask", ids::DS),
-                    text::DELETE_ASK,
-                    TextStyle::Body,
-                ),
-                button(
-                    &format!("{}{id}", ids::DEL_YES),
-                    text::DELETE,
-                    ButtonStyle::Danger,
-                ),
-                button(
-                    &format!("{}{id}", ids::DEL_NO),
-                    text::KEEP,
-                    ButtonStyle::Normal,
-                ),
-            ],
-        )
-    } else {
-        button(
-            &format!("{}{id}", ids::DEL),
-            text::DELETE,
-            ButtonStyle::Normal,
-        )
-    };
-    node(
-        &format!("{}{id}", ids::DS),
-        UiKind::Column,
-        vec![
-            label(
-                &format!("{}{id}-title", ids::DS),
-                &row.title,
-                TextStyle::Body,
-            ),
-            label(&format!("{}{id}-info", ids::DS), &info, TextStyle::Caption),
-            buttons,
-        ],
-    )
+    kids
 }
 
 #[cfg(test)]

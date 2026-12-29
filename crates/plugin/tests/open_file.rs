@@ -21,6 +21,10 @@ const ALL: &[Permission] = &[
     Permission::Notices,
 ];
 
+fn warnings(kit: &Kit) -> Vec<String> {
+    kit.warnings()
+}
+
 fn wasm_path() -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
@@ -69,7 +73,7 @@ fn line(r: Result<Value, CallError>) -> Result<String, String> {
     };
     {
         let (Ok(t) | Err(t)) = &text;
-        assert!(!t.contains('{') && t.chars().count() <= 80, "{t:?}");
+        assert!(!t.contains('{') && t.chars().count() <= 100, "{t:?}");
     }
     text
 }
@@ -83,7 +87,7 @@ fn said(kit: &Kit) -> Vec<String> {
         n.children.iter().for_each(|c| walk(c, out));
     }
     let mut out = Vec::new();
-    if let Some(p) = kit.panel("weather") {
+    if let Some(p) = kit.panel("main") {
         walk(&p, &mut out);
     }
     out
@@ -107,7 +111,8 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 out.extend(files_under(&p));
-            } else {
+            } else if p.file_name().is_none_or(|n| n != "view.json") {
+                // What shows is kept apart from the forecasts.
                 out.push(p);
             }
         }
@@ -456,6 +461,7 @@ fn a_saved_forecast_with_a_field_over_the_cap_loads_and_can_be_deleted() {
     let folder = dir.0.join("datasets").join(id);
     std::fs::create_dir_all(&folder).unwrap();
     let index = DatasetIndex {
+        request: None,
         version: 1,
         id: id.to_string(),
         name: "old.grb2".to_string(),
@@ -552,5 +558,5 @@ fn what_is_not_shown_has_plain_names_never_grib_codes() {
     );
     assert!(said.iter().all(|t| !t.contains("discipline")), "{said:?}");
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
-    assert!(kit.warnings().is_empty(), "{:?}", kit.warnings());
+    assert!(warnings(&kit).is_empty(), "{:?}", warnings(&kit));
 }

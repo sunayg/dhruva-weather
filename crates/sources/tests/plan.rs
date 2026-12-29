@@ -251,20 +251,18 @@ fn estimate_10x10_5days_about_half_mb() {
 #[test]
 fn html_200_is_not_grib() {
     let html = b"<html><head><title>Data File Not Found</title></head><body>x</body></html>";
-    match check_reply(Server::Nomads, 200, html) {
-        Err(ReplyError::NotGrib { title }) => {
-            assert_eq!(title.as_deref(), Some("Data File Not Found"))
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(matches!(
+    assert_eq!(
+        check_reply(Server::Nomads, 200, html),
+        Err(ReplyError::WebPage)
+    );
+    assert_eq!(
         check_reply(Server::Nomads, 200, b"plain"),
-        Err(ReplyError::NotGrib { title: None })
-    ));
-    assert!(matches!(
+        Err(ReplyError::NotGrib)
+    );
+    assert_eq!(
         check_reply(Server::Nomads, 200, b""),
-        Err(ReplyError::NotGrib { .. })
-    ));
+        Err(ReplyError::NotGrib)
+    );
     assert!(check_reply(Server::Bosun, 200, b"GRIB\0\0\x02").is_ok());
 }
 
@@ -718,5 +716,41 @@ fn a_small_area_at_the_180_meridian_or_a_pole_stays_on_the_map() {
             // At least one grid square: the edge itself is a grid line.
             assert!(n - s >= 0.25 && e - w >= 0.25, "{}", f.url);
         }
+    }
+}
+
+#[test]
+fn a_web_page_is_a_web_page_whatever_its_status() {
+    let page = b"\xef\xbb\xbf\n <!DOCTYPE HTML><html><head><title>Sign in</title></head></html>";
+    for status in [200, 401, 403, 407, 511] {
+        assert_eq!(
+            check_reply(Server::Nomads, status, page),
+            Err(ReplyError::WebPage),
+            "{status}"
+        );
+    }
+    // 511 is a sign-in page even when its body is lost.
+    assert_eq!(
+        check_reply(Server::Bosun, 511, b""),
+        Err(ReplyError::WebPage)
+    );
+    // Too many requests and a server fault keep their own words.
+    assert_eq!(
+        check_reply(Server::Nomads, 429, page),
+        Err(ReplyError::Refused(Server::Nomads))
+    );
+    assert_eq!(
+        check_reply(Server::Nomads, 500, page),
+        Err(ReplyError::Http(500))
+    );
+}
+
+/// The line a sailor picks a model by, and it must not lie about the days.
+#[test]
+fn every_model_has_a_plain_line_that_agrees_with_its_days() {
+    for m in Catalogue::builtin().models() {
+        assert!(!m.plain.is_empty(), "{}", m.id);
+        let days = format!("{} days", m.max_hours / 24);
+        assert!(m.plain.contains(&days), "{}: {} ({days})", m.id, m.plain);
     }
 }
