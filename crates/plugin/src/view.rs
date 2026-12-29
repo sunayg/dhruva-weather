@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(v.pick(Group::Current, &saved()), Pick::Shown);
         assert_eq!(v.source.as_deref(), Some("SMOC"));
         assert_eq!(v.pick(Group::Wind, &saved()), Pick::Shown);
-        assert_eq!((v.source.as_deref(), v.group), (Some("ECMWF"), Group::Wind));
+        assert_eq!((v.source.as_deref(), v.group), (Some("GFS"), Group::Wind));
     }
 
     #[test]
