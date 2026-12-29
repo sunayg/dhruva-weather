@@ -255,7 +255,7 @@ pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node
                 UiKind::Choice(UiChoice {
                     label: "Wind as".to_string(),
                     options: vec!["Barbs".to_string(), "Colours".to_string()],
-                    selected: u32::from(view.wind_colours),
+                    selected: u32::from(!view.wind_barbs),
                 }),
                 vec![],
             ),
@@ -409,7 +409,7 @@ pub fn handle(
             }
         }
         (WHAT, "wind-look", UiAction::SetChoice(i)) => {
-            view.wind_colours = *i == 1;
+            view.wind_barbs = *i == 0;
             Outcome::Changed
         }
         (WHAT, "lines", UiAction::SetBool(on)) => {
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(v.group, Group::Gusts);
         act("what", "lines", UiAction::SetBool(true), &mut v);
         act("what", "wind-look", UiAction::SetChoice(1), &mut v);
-        assert!(v.pressure_lines && v.wind_colours);
+        assert!(v.pressure_lines && !v.wind_barbs);
         assert_eq!(
             act("which", "models", pick(&s[1].source), &mut v),
             Outcome::Changed

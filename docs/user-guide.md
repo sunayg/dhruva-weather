@@ -72,8 +72,8 @@ With a forecast saved, two buttons sit on the chart.
 
 - **What shows** (for example "Wind" or "Waves"): pick wind, gusts, waves,
   rain, pressure or currents. The list shows the value in the middle of
-  the chart. You can draw wind as barbs or colours, and keep pressure
-  lines on top.
+  the chart. Wind shows as colours with barbs; pick **Barbs** for barbs
+  alone. You can keep pressure lines on top.
 - **Which forecast** (for example "GFS, 6 h"): the model and how old its
   run is, with the age shown only after 24 hours. Pick another saved
   model, or see when it was made and how far it reaches. With several areas

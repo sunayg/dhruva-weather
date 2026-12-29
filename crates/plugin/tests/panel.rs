@@ -700,7 +700,12 @@ fn what_is_picked_is_what_the_chart_is_told_to_draw() {
         |kit: &Kit| -> Vec<LookName> { kit.shown_fields().into_iter().map(|(_, l)| l).collect() };
     assert!(looks(&kit).is_empty());
     press(&mut kit, "open-file");
-    assert!(looks(&kit).contains(&LookName::Barbs), "{:?}", looks(&kit));
+    // The wind wash, which the app draws with barbs on top.
+    assert!(
+        looks(&kit).contains(&LookName::Shading),
+        "{:?}",
+        looks(&kit)
+    );
     pick(&mut kit, "what", "groups", "pressure");
     assert_eq!(looks(&kit), [LookName::Isolines]);
 }

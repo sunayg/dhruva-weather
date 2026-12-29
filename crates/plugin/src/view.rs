@@ -76,7 +76,9 @@ pub struct View {
     pub source: Option<String>,
     pub group: Group,
     pub pressure_lines: bool,
-    pub wind_colours: bool,
+    /// Barbs without the colours. A new name on purpose: the old
+    /// `wind_colours: false` was also the default, so it is not a choice.
+    pub wind_barbs: bool,
     /// The model that showed before a current model took over.
     pub before_current: Option<String>,
 }
@@ -185,10 +187,10 @@ pub fn show_list(view: &View, fields: &[Field]) -> Vec<FieldShow> {
     let Some(source) = &view.source else {
         return Vec::new();
     };
-    let wind = if view.wind_colours {
-        Look::Shading
-    } else {
+    let wind = if view.wind_barbs {
         Look::Barbs
+    } else {
+        Look::Shading
     };
     let mut wanted: Vec<(Quantity, Look)> = match view.group {
         Group::Wind => vec![(Quantity::Wind, wind)],
@@ -274,12 +276,25 @@ mod tests {
     }
 
     #[test]
+    fn wind_starts_with_colours_also_over_a_view_saved_before() {
+        // Earlier builds saved `wind_colours: false` whether or not anyone
+        // had picked barbs.
+        let old = r#"{"source":"GFS","group":"Wind","wind_colours":false}"#;
+        let mut v: View = serde_json::from_str(old).unwrap();
+        assert_eq!(shown(&v, &saved()), [("GFS-6-Wind".into(), Look::Shading)]);
+        // A choice made from now on is kept.
+        v.wind_barbs = true;
+        let v: View = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(shown(&v, &saved()), [("GFS-6-Wind".into(), Look::Barbs)]);
+    }
+
+    #[test]
     fn one_model_shows_at_a_time() {
         let v = view("GFS", Group::Wind);
-        assert_eq!(shown(&v, &saved()), [("GFS-6-Wind".into(), Look::Barbs)]);
-        let mut v = v;
-        v.wind_colours = true;
         assert_eq!(shown(&v, &saved()), [("GFS-6-Wind".into(), Look::Shading)]);
+        let mut v = v;
+        v.wind_barbs = true;
+        assert_eq!(shown(&v, &saved()), [("GFS-6-Wind".into(), Look::Barbs)]);
     }
 
     #[test]
