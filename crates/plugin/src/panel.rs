@@ -31,7 +31,7 @@ pub mod ids {
     pub const MORE: &str = "more-models";
     /// The line under the open list.
     pub const MODEL_NOTE: &str = "model-note";
-    /// "This view" or "Around route"; only with an active route.
+    /// "This view" or "Along route"; only with an active route.
     pub const WHERE: &str = "where";
     pub const DAYS: &str = "days";
     pub const WIND_ONLY: &str = "wind-only";
@@ -64,10 +64,10 @@ pub mod ids {
 pub mod text {
     pub const GET: &str = "Get forecast";
     pub const AREA: &str = "Area";
-    pub const AREA_ROUTE: &str = "Area · around route";
+    pub const AREA_ROUTE: &str = "Area · along route";
     pub const WHERE: &str = "Where";
     pub const THIS_VIEW: &str = "This view";
-    pub const AROUND_ROUTE: &str = "Around route";
+    pub const AROUND_ROUTE: &str = "Along route";
     pub const WIND_MODELS: &str = "Wind, waves and rain";
     pub const CURRENT_MODELS: &str = "Sea currents";
     pub const MORE_MODELS: &str = "More models";
@@ -841,7 +841,7 @@ fn extra_lines(j: &Json) -> Vec<(Tone, String)> {
 fn plain_name(raw: &str) -> Option<&'static str> {
     let base = raw.split(" (discipline").next().unwrap_or(raw);
     Some(match base {
-        "Temperature" => "air temp",
+        "Temperature" => "air temperature",
         "Dew point temperature" => "dew point",
         "Relative humidity" => "humidity",
         "Precipitable water" => "water vapour",
@@ -850,7 +850,7 @@ fn plain_name(raw: &str) -> Option<&'static str> {
         "Pressure" => "surface pressure",
         "Geopotential height" => "height",
         "Total cloud cover" => "cloud",
-        "CAPE" => "CAPE",
+        "CAPE" => "storm energy",
         "Direction of wind waves"
         | "Significant height of wind waves"
         | "Mean period of wind waves" => "wind waves",

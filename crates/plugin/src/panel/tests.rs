@@ -243,7 +243,7 @@ fn the_model_is_one_row_that_opens_the_list() {
     assert_eq!(row.title, "GFS");
     assert_eq!(
         line_of(&t, ids::MODEL, 0),
-        "Good first choice. American, 16 days. Detail 15 nm"
+        "Good first choice. 16 days, 15 nm detail"
     );
     assert_eq!(
         find(&t, ids::MODEL).unwrap().hints,
@@ -525,12 +525,12 @@ fn an_opened_file_names_what_is_shown_not_shown_and_unreadable() {
         serde_json::json!({"status":"opened",
             "on_chart":[{"label":"Wind"},{"label":"Pressure"},{"label":"Wave height"},
                         {"label":"Wave period"},{"label":"Wind"}],
-            "not_shown":["air temp","humidity"],
+            "not_shown":["air temperature","humidity"],
             "bad":[{"name":"message 14","reason":"PNG"},{"name":"message 15","reason":"damaged"}]}),
     );
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "Opened: wind, pressure, waves");
-    assert_eq!(text_of(&t, "msg-1"), "Not shown: air temp, humidity");
+    assert_eq!(text_of(&t, "msg-1"), "Not shown: air temperature, humidity");
     assert_eq!(text_of(&t, "msg-2"), "Unreadable: messages 14, 15");
 }
 
@@ -621,7 +621,7 @@ fn the_area_is_the_route_when_there_is_one_else_the_widget() {
     assert_eq!(text_of(&tree(&st), ids::AREA), "Area");
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
     let t = tree(&st);
-    assert_eq!(text_of(&t, ids::AREA), "Area · around route");
+    assert_eq!(text_of(&t, ids::AREA), "Area · along route");
     match &find(&t, ids::AREA).unwrap().kind {
         UiKind::Area(a) => {
             let b = a.at.as_ref().expect("the route's box");
@@ -974,7 +974,7 @@ fn a_changed_route_never_swaps_the_area_under_a_press() {
     st.set_route(Some(region(30.0, 36.0, -20.0, -14.0)));
     let (_, args) = start(st.handle(ids::DOWNLOAD, UiAction::Press, &inp()));
     assert!(arg(&args, "around_route").is_none());
-    // The route clears after the panel showed "around route": nothing starts,
+    // The route clears after the panel showed "along route": nothing starts,
     // the panel shows the new area first.
     let mut st = PanelState::default();
     st.set_route(Some(region(38.0, 46.0, -12.0, -4.0)));
@@ -1217,7 +1217,7 @@ fn not_shown_uses_plain_names_and_counts_the_rest() {
     );
     assert_eq!(
         text_of(&tree(&st), "msg-1"),
-        "Not shown: air temp, humidity, CAPE, other (2)"
+        "Not shown: air temperature, humidity, storm energy, other (2)"
     );
     // Only unknown ones: a count alone.
     ended(
@@ -1571,8 +1571,8 @@ fn opening_with_a_route_starts_around_route_and_a_set_area_switches_to_this_view
     assert!(!has(&tree(&st), ids::WHERE), "no route, no choice");
     st.set_route(Some(route()));
     let t = tree(&st);
-    assert_eq!(options(&t, ids::WHERE), ["This view", "Around route"]);
-    assert_eq!(text_of(&t, ids::WHERE), "Around route");
+    assert_eq!(options(&t, ids::WHERE), ["This view", "Along route"]);
+    assert_eq!(text_of(&t, ids::WHERE), "Along route");
     assert_eq!(st.area(), Some(route()));
     drawn(&mut st, 50.0, 52.0, 0.0, 2.0);
     assert_eq!(text_of(&tree(&st), ids::WHERE), "This view");

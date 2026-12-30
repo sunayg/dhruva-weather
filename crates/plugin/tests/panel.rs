@@ -261,13 +261,13 @@ fn area_defaults_to_route_when_active_else_pick() {
     assert_eq!(off(&kit, "download"), None);
     assert_eq!(said(&kit, "area"), "Area");
 
-    // An active route: its box and 2°, "around route".
+    // An active route: its box and 2°, "along route".
     let mut kit = plugin()
         .route("r1", "Cadiz to Madeira", &ROUTE)
         .active_route("r1", None)
         .start()
         .unwrap();
-    assert_eq!(said(&kit, "area"), "Area · around route");
+    assert_eq!(said(&kit, "area"), "Area · along route");
     let n = node(&kit, "area");
     match &n.kind {
         UiKind::Area { at: Some(b), .. } => assert_eq!(
@@ -482,7 +482,7 @@ fn no_duplicate_node_ids() {
     assert!(has(&kit, "ask"));
     press(&mut kit, "ask-no");
     act(&mut kit, "where", UiAction::SetChoice(1));
-    assert_eq!(said(&kit, "where"), "Around route");
+    assert_eq!(said(&kit, "where"), "Along route");
     press(&mut kit, "open-file");
     press(&mut kit, "delete");
     assert!(has(&kit, "delete-yes"));
@@ -867,7 +867,7 @@ fn works_without_the_routes_permission() {
         .permissions(&[Permission::Network, Permission::Files])
         .start()
         .unwrap();
-    assert!(!has(&kit, "where"), "no Around route");
+    assert!(!has(&kit, "where"), "no Along route");
     set_spain(&mut kit);
     assert_eq!(off(&kit, "download"), None);
 }
