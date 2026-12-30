@@ -9,6 +9,8 @@ author = "Dhruva contributors"
 licence = "GPL-3.0-or-later"
 source = "https://github.com/sunayg/dhruva-weather"
 description = "Weather forecasts on the chart: wind, gusts, pressure, waves, rain and currents. Downloads from NOAA and grib.bosun.io, or opens a GRIB file you have."
+# From the list in dhruva-nav docs/plugins/writing-a-plugin.md.
+icon = "wind"
 memory_mib = 256
 storage_mib = 256
 
