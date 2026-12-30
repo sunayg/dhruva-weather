@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Has its own icon in Dhruva: wind lines. Needs a Dhruva
+  with dhruva-nav 4909dec or later; test builds before it say that the
+  plugin file is not valid.
 - Clearer words: "Along route" for "Around route", "air temperature" and
   "storm energy" in "Not shown", and a plainer line for GFS.
 - **Get forecast** opens for the place on screen, not the last area. From

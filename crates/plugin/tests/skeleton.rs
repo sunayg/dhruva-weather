@@ -45,6 +45,7 @@ fn manifest_has_no_position_permission() {
         m["source"].as_str(),
         Some("https://github.com/sunayg/dhruva-weather")
     );
+    assert_eq!(m["icon"].as_str(), Some("wind"));
     assert_eq!(m["memory_mib"].as_integer(), Some(256));
     assert_eq!(m["storage_mib"].as_integer(), Some(256));
     let perms = m["permissions"].as_table().expect("a [permissions] table");
