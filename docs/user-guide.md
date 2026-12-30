@@ -67,7 +67,8 @@ what is missing.
 
 Close the panel while a download runs and a small chip on the chart keeps
 the progress, with **Cancel**. When it ends it says the result ("GFS
-06Z ready", "Stopped: 12 of 41 steps") or why it failed.
+06Z ready", "Stopped: 12 of 41 steps") or, in a few words, why it failed
+("No connection to NOAA"). Tap it for the whole reason in the panel.
 
 A file with more than the plugin shows lists the rest as "Not shown:
 air temp, humidity, other (3)".

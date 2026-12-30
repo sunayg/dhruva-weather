@@ -881,7 +881,7 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
         last = Some(r);
     }
     last.map(|r| r.to_value())
-        .ok_or_else(|| "Forecast needed (argument \"dataset\")".to_string())
+        .ok_or_else(|| format!("{} (argument \"dataset\")", offers::FORECAST_NEEDED))
 }
 
 struct Weather;

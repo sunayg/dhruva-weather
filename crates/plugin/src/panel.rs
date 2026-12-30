@@ -1051,28 +1051,20 @@ fn no_other_source(j: &Json, why: &str, cat: &Catalogue) -> bool {
     bosun && currents && download::is_no_answer(why)
 }
 
-/// The most characters of a reason the chip shows.
-const REASON_MAX: usize = 100;
-
-fn cut(t: &str) -> String {
-    if t.chars().count() <= REASON_MAX {
-        t.to_string()
-    } else {
-        let head: String = t.chars().take(REASON_MAX - 1).collect();
-        format!("{}…", head.trim_end())
-    }
-}
-
 /// The line a finished job returns to the engine, which the app shows on the
-/// chip when the panel is closed: a short phrase, or the reason it failed.
+/// chip when the panel is closed: a short phrase, or the reason it failed (in
+/// a few words, see [`download::chip_reason`]).
 /// `result` is the job's own JSON answer (what the panel reads), or its
 /// error.
 pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String> {
     let j = match result {
         Ok(t) => serde_json::from_str::<Json>(t).unwrap_or(Json::Null),
-        Err(why) => return Err(cut(why)),
+        Err(why) => return Err(download::chip_reason(why)),
     };
-    let failed = |j: &Json| Err(cut(&s(j, "reason").unwrap_or_else(|| "Failed".to_string())));
+    let failed = |j: &Json| {
+        let why = s(j, "reason").unwrap_or_else(|| "Failed".to_string());
+        Err(download::chip_reason(&why))
+    };
     match (name, j["status"].as_str()) {
         ("download", Some("done")) => {
             if on_chart_names(&j).is_empty()
