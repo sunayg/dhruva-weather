@@ -1362,14 +1362,31 @@ fn a_job_line_is_short_and_has_no_json() {
 }
 
 #[test]
-fn a_long_reason_is_cut_to_a_line() {
+fn a_long_reason_with_no_short_form_points_to_the_panel() {
     let long = "x".repeat(300);
     let e = line(
         "download",
         serde_json::json!({"status":"failed","reason":long}),
     )
     .unwrap_err();
-    assert!(e.chars().count() <= 100, "{}", e.chars().count());
+    assert_eq!(e, "Failed. Tap for the reason");
+    assert_eq!(
+        job_line("open-file", Err(&long)),
+        Err("Failed. Tap for the reason".to_string())
+    );
+}
+
+#[test]
+fn the_chip_is_short_and_the_panel_says_it_all() {
+    let why = "Can't reach NOAA. If this Wi-Fi needs a sign-in, do that first";
+    let answer = serde_json::json!({"status":"failed","reason":why});
+    assert_eq!(
+        line("download", answer.clone()),
+        Err("No connection to NOAA".to_string())
+    );
+    let mut st = PanelState::default();
+    st.job_ended(1, "download", Ok(&json(answer)), download::catalogue());
+    assert!(words(&tree(&st)).iter().any(|w| w == why));
 }
 
 // ---------------------------------------------------------------- update

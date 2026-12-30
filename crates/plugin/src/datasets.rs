@@ -143,6 +143,11 @@ pub const FILE_DAMAGED: &str = "This file is damaged";
 /// An opened file with nothing we show.
 pub const NO_WEATHER: &str = "No weather in this file that Dhruva can show";
 
+/// Starts the reasons that go on with what the engine said.
+pub const READ_FAILED: &str = "Cannot read file";
+pub const SAVE_FAILED: &str = "Cannot save";
+pub const CHART_REMOVE_FAILED: &str = "Cannot remove from chart";
+
 /// `index.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DatasetIndex {
@@ -772,7 +777,7 @@ fn save_failed<S: Store>(
         if *e == StoreError::NoRoom {
             "Storage full".to_string()
         } else {
-            format!("Cannot save: {e}")
+            format!("{SAVE_FAILED}: {e}")
         },
     );
     if *e == StoreError::NoRoom
@@ -831,7 +836,7 @@ pub fn open_file<S: Store, F: FieldSink>(
             Ok(b) if !b.is_empty() => b,
             Ok(_) => return OpenResult::failed(some_name, FILE_DAMAGED),
             Err(e) => {
-                return OpenResult::failed(some_name, format!("Cannot read file: {e}"));
+                return OpenResult::failed(some_name, format!("{READ_FAILED}: {e}"));
             }
         };
         hash.update(&chunk);
@@ -1113,7 +1118,7 @@ pub fn delete_dataset<S: Store, F: FieldSink>(
         .map(|s| s.index.name);
     // Off the chart first: if that fails nothing is deleted.
     sink.remove_dataset(id)
-        .map_err(|e| format!("Cannot remove from chart: {e:?}"))?;
+        .map_err(|e| format!("{CHART_REMOVE_FAILED}: {e:?}"))?;
     let mut freed = 0;
     for (n, size) in files {
         store.remove(&n).map_err(|e| e.to_string())?;

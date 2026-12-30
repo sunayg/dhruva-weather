@@ -338,7 +338,7 @@ fn above_limit_asks_in_panel() {
     );
     assert_eq!(
         line(&jobs[0].result),
-        Err("Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first".to_string())
+        Err("No connection to ECMWF".to_string())
     );
     assert_eq!(
         said(&kit, "msg-0"),

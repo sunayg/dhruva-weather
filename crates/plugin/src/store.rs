@@ -5,6 +5,10 @@
 
 use std::fmt;
 
+/// Around the name of a file that is missing.
+pub const MISSING_START: &str = "the file ";
+pub const MISSING_END: &str = " is missing";
+
 /// The most bytes one storage call moves (1 MiB).
 pub const PART: usize = 1 << 20;
 
@@ -24,7 +28,7 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::NoRoom => f.write_str("storage full"),
             StoreError::Busy => f.write_str("storage busy"),
-            StoreError::Missing(n) => write!(f, "the file {n} is missing"),
+            StoreError::Missing(n) => write!(f, "{MISSING_START}{n}{MISSING_END}"),
             StoreError::Other(t) => f.write_str(t),
         }
     }

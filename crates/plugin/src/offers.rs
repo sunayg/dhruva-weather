@@ -6,6 +6,8 @@ use crate::chart;
 use crate::settings;
 use dhruva_plugin_sdk::prelude::*;
 
+/// A delete job with no forecast named.
+pub const FORECAST_NEEDED: &str = "Forecast needed";
 /// The panel in the menu.
 pub const PANEL: &str = "main";
 /// Download a forecast (network).

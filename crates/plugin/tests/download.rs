@@ -276,10 +276,7 @@ fn ask_above_10_mb_needs_confirm() {
     // With the yes it goes on (and finds no reply recorded: it fails).
     a.push(("confirmed", Value::Bool(true)));
     let r = line(kit.job(2, "download", &a));
-    assert_eq!(
-        r,
-        Err("Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first".to_string())
-    );
+    assert_eq!(r, Err("No connection to ECMWF".to_string()));
     // `/models`, and the two tries after it.
     assert_eq!(kit.unrecorded_fetches().len(), 3);
 }
@@ -324,10 +321,7 @@ fn bosun_400_reason_shown_and_gfs_offered() {
     ]);
     let mut kit = plugin(&replies).start().unwrap();
     let r = line(kit.job(1, "download", &bosun_args(&[])));
-    assert_eq!(
-        r,
-        Err("grib.bosun.io: requested area is too large".to_string())
-    );
+    assert_eq!(r, Err("grib.bosun.io: request refused".to_string()));
     assert!(kit.published_fields().is_empty());
     assert!(files_in(&kit).is_empty(), "{:?}", files_in(&kit));
     assert!(kit.notices().is_empty(), "{:?}", kit.notices());
@@ -375,13 +369,7 @@ fn html_reply_refused() {
     );
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(
-        r,
-        Err(
-            "NOAA sent a web page, not a forecast. If this Wi-Fi needs a sign-in, do that first"
-                .to_string()
-        )
-    );
+    assert_eq!(r, Err("NOAA sent no forecast".to_string()));
     assert_eq!(
         kept_steps(&kit),
         2,
@@ -406,10 +394,7 @@ fn _429_stops_no_retry() {
     replies.insert(3, pair(&urls[2], 200, &step_body(12)));
     let mut kit = plugin(&replies.into()).start().unwrap();
     let r = line(kit.job(1, "download", &gfs_args(&[])));
-    assert_eq!(
-        r,
-        Err("NOAA is busy. Try again in a few minutes".to_string())
-    );
+    assert_eq!(r, Err("NOAA is busy".to_string()));
     // The last step is fetched first, then 1 and 2; step 3 is refused.
     assert_eq!(kept_steps(&kit), 3);
     assert!(kit.published_fields().is_empty());

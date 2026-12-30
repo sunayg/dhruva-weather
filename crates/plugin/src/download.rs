@@ -29,6 +29,7 @@ use crate::datasets::{
     NewDataset, Offer, SavedRequest, SavedState, part_number, part_path, put_on_chart,
 };
 use crate::grids;
+use crate::offers;
 use crate::publish::{Clock, FieldSink, Publisher, UnitInfo, Unplaced};
 use crate::store::{self, Appender, Store, StoreError};
 use dhruva_plugin_sdk::prelude::{HostError, Value};
@@ -272,7 +273,7 @@ pub fn parse_args(args: &[(String, Value)]) -> Result<DownloadArgs, String> {
                     "pressure" => p.pressure = true,
                     "waves" => p.waves = true,
                     "rain" => p.rain = true,
-                    other => return Err(format!("Unknown parameter: {other}")),
+                    other => return Err(format!("{UNKNOWN_PARAMETER}: {other}")),
                 }
             }
             p
@@ -639,6 +640,10 @@ pub const FAULT: &str = "has a fault. Try later, or another model";
 /// Ends the reasons a Wi-Fi that wants a sign-in can give.
 pub const SIGN_IN: &str = "If this Wi-Fi needs a sign-in, do that first";
 const CANT_REACH: &str = "Can't reach ";
+/// Before the sign-in hint, when a page came in place of a forecast.
+const WEB_PAGE: &str = "sent a web page, not a forecast";
+const MODELS_UNREADABLE: &str = "model list unreadable";
+const UNKNOWN_PARAMETER: &str = "Unknown parameter";
 
 /// True when the server was asked and nothing came of it.
 pub fn is_no_answer(why: &str) -> bool {
@@ -660,6 +665,75 @@ pub fn is_plain_failure(why: &str) -> bool {
         || (why.starts_with(DAMAGED_START) && why.ends_with(DAMAGED_END))
 }
 const NET_OFF: &str = "Internet off for plugins";
+
+/// The most characters of a failure the job chip shows whole.
+const CHIP_MAX: usize = 32;
+
+/// A failure's reason in the few words the job chip has room for. The panel
+/// shows `why` itself; a tap on the chip opens it.
+pub fn chip_reason(why: &str) -> String {
+    let fits = |t: &str| t.chars().count() <= CHIP_MAX;
+    // These lose their advice however long the name is.
+    if let Some(head) = why.strip_suffix(SIGN_IN).and_then(|r| r.strip_suffix(". ")) {
+        if let Some(who) = head.strip_prefix(CANT_REACH) {
+            return format!("No connection to {who}");
+        }
+        if let Some(who) = head.strip_suffix(WEB_PAGE) {
+            return format!("{who}sent no forecast");
+        }
+    }
+    if let Some(who) = why.strip_suffix(BUSY_SERVER) {
+        return format!("{who}is busy");
+    }
+    if let Some(who) = why.strip_suffix(FAULT) {
+        return format!("{who}has a fault");
+    }
+    if fits(why) {
+        return why.to_string();
+    }
+    if let Some(who) = why
+        .strip_prefix(DAMAGED_START)
+        .and_then(|r| r.strip_suffix(DAMAGED_END))
+    {
+        return format!("Damaged file from {}", who.trim_end());
+    }
+    if why == datasets::NO_WEATHER {
+        return "No weather Dhruva can show".to_string();
+    }
+    // Ours, with the engine's words or the person's after them.
+    for start in [
+        datasets::READ_FAILED,
+        datasets::SAVE_FAILED,
+        datasets::CHART_REMOVE_FAILED,
+        offers::FORECAST_NEEDED,
+        UNKNOWN_PARAMETER,
+    ] {
+        if why.starts_with(start) {
+            return start.to_string();
+        }
+    }
+    if why.starts_with(store::MISSING_START) && why.ends_with(store::MISSING_END) {
+        return "A saved file is missing".to_string();
+    }
+    let server = [Server::Nomads, Server::Bosun]
+        .into_iter()
+        .map(label)
+        .find_map(|who| Some((who, why.strip_prefix(who)?.strip_prefix(": ")?)));
+    if let Some((who, MODELS_UNREADABLE)) = server {
+        return format!("{who}: bad model list");
+    }
+    let first = why.split(". ").next().and_then(|s| s.lines().next());
+    if let Some(first) = first.map(|s| s.trim_end_matches('.'))
+        && fits(first)
+    {
+        return first.to_string();
+    }
+    match server {
+        // What the server said of the request, at length.
+        Some((who, _)) => format!("{who}: request refused"),
+        None => "Failed. Tap for the reason".to_string(),
+    }
+}
 /// Why a download over the size the plugin can keep is refused.
 pub const TOO_BIG: &str = "Too big: zoom in";
 
@@ -756,7 +830,7 @@ fn plain_reply(task: &Task, e: &ReplyError) -> String {
         ReplyError::Http(500..=599) => format!("{} {FAULT}", task.name()),
         ReplyError::NotGrib => task.damaged(),
         ReplyError::WebPage => {
-            format!("{} sent a web page, not a forecast. {SIGN_IN}", task.name())
+            format!("{} {WEB_PAGE}. {SIGN_IN}", task.name())
         }
         other => reply_text(task.who(), other),
     }
@@ -772,7 +846,7 @@ fn reply_text(who: &str, e: &ReplyError) -> String {
         ReplyError::Refused(_) => format!("{who}: too many requests. Try later."),
         ReplyError::Http(404) => format!("{who}: not posted yet"),
         ReplyError::Http(c) => format!("{who}: HTTP {c}"),
-        ReplyError::BadModelsReply(_) => format!("{who}: model list unreadable"),
+        ReplyError::BadModelsReply(_) => format!("{who}: {MODELS_UNREADABLE}"),
         ReplyError::ModelMissing(_) => format!("{who}: model not listed"),
         ReplyError::ModelOutdated(_) => format!("{who}: model out of date"),
     }
@@ -3018,6 +3092,160 @@ mod tests {
     fn the_name_waited_for_is_the_one_in_the_failures() {
         assert_eq!(server_name("gfs"), "NOAA");
         assert_eq!(server_name("ecmwf0p25"), "ECMWF");
+    }
+
+    #[test]
+    fn a_long_reason_has_a_short_form_for_the_chip() {
+        // The longest name a failure can give, from the list itself.
+        let x = catalogue()
+            .models()
+            .iter()
+            .map(|m| m.short.as_str())
+            .max_by_key(|n| n.chars().count())
+            .unwrap();
+        let server = label(Server::Bosun);
+        let table: Vec<(String, String)> = vec![
+            (
+                format!("{CANT_REACH}{x}. {SIGN_IN}"),
+                format!("No connection to {x}"),
+            ),
+            (
+                format!("{x} {WEB_PAGE}. {SIGN_IN}"),
+                format!("{x} sent no forecast"),
+            ),
+            (format!("{x} {BUSY_SERVER}"), format!("{x} is busy")),
+            (format!("{x} {FAULT}"), format!("{x} has a fault")),
+            (
+                format!("{DAMAGED_START}{x} {DAMAGED_END}"),
+                format!("Damaged file from {x}"),
+            ),
+            (
+                datasets::NO_WEATHER.into(),
+                "No weather Dhruva can show".into(),
+            ),
+            (
+                format!("{server}: {MODELS_UNREADABLE}"),
+                format!("{server}: bad model list"),
+            ),
+            (
+                reply_text(server, &ReplyError::Refused(Server::Bosun)),
+                format!("{server}: too many requests"),
+            ),
+            // What a server said: its first sentence, or that it refused.
+            (
+                format!("{server}: area too large. Ask for a smaller one"),
+                format!("{server}: area too large"),
+            ),
+            (
+                format!("{server}: requested area is too large"),
+                format!("{server}: request refused"),
+            ),
+            (
+                "NOAA: the value given for toplat is out of range".into(),
+                "NOAA: request refused".into(),
+            ),
+            // Errors with the engine's words in them.
+            (
+                format!(
+                    "{}: Failed(\"the picked file went away\")",
+                    datasets::READ_FAILED
+                ),
+                datasets::READ_FAILED.into(),
+            ),
+            (
+                format!(
+                    "{}: the file datasets/a/index.json is missing",
+                    datasets::SAVE_FAILED
+                ),
+                datasets::SAVE_FAILED.into(),
+            ),
+            (
+                format!("{}: Unavailable(\"no\")", datasets::CHART_REMOVE_FAILED),
+                datasets::CHART_REMOVE_FAILED.into(),
+            ),
+            (
+                "the file datasets/file-0123abcd/index.json is missing".into(),
+                "A saved file is missing".into(),
+            ),
+            (
+                format!("{UNKNOWN_PARAMETER}: humidity at two metres"),
+                UNKNOWN_PARAMETER.into(),
+            ),
+            (
+                crate::offers::FORECAST_NEEDED.to_string() + " (argument \"dataset\")",
+                crate::offers::FORECAST_NEEDED.into(),
+            ),
+            (
+                "Something nobody wrote a short form for".into(),
+                "Failed. Tap for the reason".into(),
+            ),
+            (
+                "It broke. And here is a long story about how".into(),
+                "It broke".into(),
+            ),
+        ];
+        for (long, short) in &table {
+            assert_eq!(&chip_reason(long), short, "{long}");
+            assert!(short.chars().count() <= 32, "{short}");
+        }
+    }
+
+    #[test]
+    fn every_reason_fits_the_chip_whatever_the_name() {
+        let mut names: Vec<&str> = catalogue()
+            .models()
+            .iter()
+            .map(|m| m.short.as_str())
+            .collect();
+        names.push(label(Server::Nomads));
+        names.push(label(Server::Bosun));
+        let replies = [
+            ReplyError::NotGrib,
+            ReplyError::WebPage,
+            ReplyError::ServerSaid(String::new()),
+            ReplyError::Refused(Server::Bosun),
+            ReplyError::Http(404),
+            ReplyError::Http(418),
+            ReplyError::BadModelsReply("x".into()),
+            ReplyError::ModelMissing("x".into()),
+            ReplyError::ModelOutdated("x".into()),
+        ];
+        let mut all: Vec<String> = vec![format!("{}: reply too large", label(Server::Bosun))];
+        for x in names {
+            all.extend([
+                format!("{CANT_REACH}{x}. {SIGN_IN}"),
+                format!("{x} {WEB_PAGE}. {SIGN_IN}"),
+                format!("{x} {BUSY_SERVER}"),
+                format!("{x} {FAULT}"),
+                format!("{x} {NOT_ANSWERING}"),
+                format!("{DAMAGED_START}{x} {DAMAGED_END}"),
+            ]);
+        }
+        for server in [Server::Nomads, Server::Bosun] {
+            all.extend(replies.iter().map(|e| reply_text(label(server), e)));
+        }
+        for reason in all {
+            let short = chip_reason(&reason);
+            assert!(short.chars().count() <= 32, "{short}");
+            assert_ne!(short, "Failed. Tap for the reason", "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_reason_that_fits_is_left_alone() {
+        for why in [
+            NO_INTERNET,
+            STORAGE_FULL,
+            NET_OFF,
+            TOO_BIG,
+            datasets::FILE_DAMAGED,
+            "NOAA is not answering",
+            "The file from NOAA is damaged",
+            "grib.bosun.io: area too large",
+            "Too many similar forecasts saved",
+        ] {
+            assert_eq!(chip_reason(why), why);
+        }
     }
 
     #[test]
