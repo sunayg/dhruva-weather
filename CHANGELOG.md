@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Clearer words: "Along route" for "Around route", "air temperature" and
+  "storm energy" in "Not shown", and a plainer line for GFS.
 - **Get forecast** opens for the place on screen, not the last area. From
   "No forecast here" it does so also with an active route.
 - Wind starts with colours under the barbs.

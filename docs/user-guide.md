@@ -24,7 +24,7 @@ Open **Menu → Weather**, or tap the model button on the chart. With
 nothing saved it is the form for getting a forecast:
 
 - **Area**: what the chart shows (move or zoom the chart to choose it).
-  With an active route you can pick **Around route** instead.
+  With an active route you can pick **Along route** instead.
 - **Model**: the row says which one is picked. Tap it for the list, with a
   line on each: whose it is, how many days and how fine. **More models**
   shows the finer and the less used ones.
@@ -71,7 +71,7 @@ the progress, with **Cancel**. When it ends it says the result ("GFS
 ("No connection to NOAA"). Tap it for the whole reason in the panel.
 
 A file with more than the plugin shows lists the rest as "Not shown:
-air temp, humidity, other (3)".
+air temperature, humidity, other (3)".
 
 ## On the chart
 
@@ -89,7 +89,7 @@ With a forecast saved, two buttons sit on the chart.
 
 Where the chart is outside every saved forecast, a third button says "No
 forecast here. Get it". It opens for what is on screen, also while you follow
-a route; "Around route" is still there to pick.
+a route; "Along route" is still there to pick.
 
 ## Sources
 

@@ -553,7 +553,7 @@ fn what_is_not_shown_has_plain_names_never_grib_codes() {
     assert!(r.starts_with("Opened: wind"), "{r}");
     let said = said(&kit);
     assert!(
-        said.contains(&"Not shown: air temp, humidity, CAPE, other (1)".to_string()),
+        said.contains(&"Not shown: air temperature, humidity, storm energy, other (1)".to_string()),
         "{said:?}"
     );
     assert!(said.iter().all(|t| !t.contains("discipline")), "{said:?}");
