@@ -22,8 +22,12 @@ const MODELS: &str =
     r#"[{"name":"ecmwf0p25","lastrun":"2026122100","status":"ok","maxlength":360}]"#;
 const MODELS_URL: &str = "https://grib.bosun.io/models";
 
+/// The kit's warnings, but for hints newer than the kit pinned here. Drop
+/// the filter once the pinned kit knows them.
 fn warnings(kit: &Kit) -> Vec<String> {
-    kit.warnings()
+    let mut all = kit.warnings();
+    all.retain(|w| !(w.contains("hint \"nav\"") && w.ends_with("is not known")));
+    all
 }
 
 fn wasm_path() -> PathBuf {
@@ -431,6 +435,25 @@ fn get_another_starts_at_the_form_not_a_list_left_open() {
     assert!(in_panel(&kit, "get", "pick-wind"));
     press(&mut kit, "get-another");
     assert!(!in_panel(&kit, "get", "pick-wind") && in_panel(&kit, "get", "download"));
+}
+
+/// The pages other than the panel's first have a way back to it.
+#[test]
+fn other_pages_go_back_to_the_weather_panel() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    for page in ["get", "here", "what"] {
+        assert!(!in_panel(&kit, page, "back"), "{page}: nothing saved");
+    }
+    press(&mut kit, "open-file");
+    assert!(!has(&kit, "back"));
+    for page in ["get", "here", "what"] {
+        assert!(in_panel(&kit, page, "back"), "{page}");
+        kit.ui(page, "back", UiAction::Press).unwrap();
+    }
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
 
 #[test]
