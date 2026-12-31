@@ -756,10 +756,8 @@ fn chart_press(panel: &str, node: &str, action: UiAction) {
         }
         Outcome::Delete(ids) => {
             if !STATE.with(|s| s.borrow().panel.is_running()) {
-                let args: Vec<Arg> = ids
-                    .into_iter()
-                    .map(|id| ("dataset".to_string(), Value::Text(id)))
-                    .collect();
+                // One argument: the host refuses two of the same name.
+                let args = vec![("dataset".to_string(), Value::Text(ids.join(",")))];
                 start(offers::JOB_DELETE_DATASET, args);
             }
         }
@@ -865,14 +863,16 @@ fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
     Ok(result.to_value())
 }
 
-/// Deletes each forecast given as a "dataset" argument.
+/// Deletes each forecast in the "dataset" argument: one id, or several
+/// joined with "," (an id cannot hold one).
 fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
-    let ids: Vec<&String> = args
+    let ids: Vec<&str> = args
         .iter()
         .filter_map(|(n, v)| match v {
             Value::Text(t) if n == "dataset" => Some(t),
             _ => None,
         })
+        .flat_map(|t| t.split(','))
         .collect();
     let mut last = None;
     for id in &ids {
