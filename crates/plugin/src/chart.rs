@@ -697,7 +697,9 @@ mod tests {
         assert_eq!(label(&t, "delete"), "Delete GFS");
         let delete = find(&t, "delete").unwrap();
         assert!(delete.hints.is_empty());
-        assert!(matches!(&delete.kind, UiKind::Button(b) if matches!(b.style, ButtonStyle::Danger)));
+        assert!(
+            matches!(&delete.kind, UiKind::Button(b) if matches!(b.style, ButtonStyle::Danger))
+        );
         let row: Vec<&str> = find(&t, "actions")
             .unwrap()
             .children
