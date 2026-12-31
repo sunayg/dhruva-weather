@@ -486,6 +486,44 @@ fn delete_asks_in_place() {
 }
 
 #[test]
+fn delete_takes_every_area() {
+    let dir = folder("areas");
+    // Two files of one name are one row, with an area each.
+    let start = |file: &str| {
+        let mut kit = plugin()
+            .data_dir(&dir)
+            .picked_file("gfs.grb2", testdata(file))
+            .start()
+            .unwrap();
+        press(&mut kit, "open-file");
+        kit
+    };
+    drop(start("nomads_gfs_f024_10x10.grb2"));
+    let mut kit = start("irish-sea-uniform-wind.grb");
+    // The host may remove the folders with the last file.
+    let saved = || -> Vec<PathBuf> {
+        std::fs::read_dir(dir.join("datasets"))
+            .into_iter()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().path())
+            .collect()
+    };
+    press(&mut kit, "delete");
+    assert_eq!(said(&kit, "delete-ask"), "Delete gfs.grb2, 2 areas?");
+    assert!(!saved().is_empty());
+    press(&mut kit, "delete-yes");
+    let jobs = kit.started_jobs();
+    let job = jobs.last().expect("a job");
+    assert_eq!(job.name, "delete-dataset", "{:?}", kit.logs());
+    assert_eq!(line(&job.result), Ok("Deleted".to_string()));
+    assert!(kit.published_fields().iter().all(|f| f.removed));
+    assert!(!has(&kit, "models") && has(&kit, "download"));
+    assert!(saved().is_empty(), "{:?}", saved());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn no_duplicate_node_ids() {
     // A press that starts a job within a moment of one that ended is
     // ignored (a queued double tap), so each job here comes last in its step.
