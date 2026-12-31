@@ -1551,8 +1551,9 @@ fn the_form_is_in_order_with_the_button_last_and_pinned() {
             "download"
         ]
     );
-    let pin = vec![("pin".to_string(), "bottom".to_string())];
-    assert_eq!(find(t, ids::DOWNLOAD).unwrap().hints, pin);
+    let pinned = ("pin".to_string(), "bottom".to_string());
+    let pin = vec![pinned.clone()];
+    assert!(find(t, ids::DOWNLOAD).unwrap().hints.contains(&pinned));
     assert_eq!(
         find(t, ids::OPEN_FILE).unwrap().hints,
         vec![("look".to_string(), "quiet".to_string())]
@@ -1723,7 +1724,6 @@ fn no_internet_is_said_in_the_form_which_keeps_what_was_chosen() {
     choose_days(&mut st, "3");
     let before = text_of(&tree(&st), ids::DOWNLOAD);
     st.started(7, "download", Vec::new());
-    assert!(!st.begin(7, None), "asking the server is not yet a start");
     st.job_ended(
         7,
         "download",
@@ -1744,12 +1744,63 @@ fn no_internet_is_said_in_the_form_which_keeps_what_was_chosen() {
 }
 
 #[test]
-fn a_download_on_its_way_lets_the_form_start_afresh_once() {
+fn get_can_be_pressed_again_after_a_download_with_the_form_open() {
     let mut st = PanelState::default();
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
     st.started(7, "download", Vec::new());
-    assert!(!st.begin(8, Some(0.1)), "another job");
-    assert!(st.begin(7, Some(0.1)));
-    assert!(!st.begin(7, Some(0.2)));
-    assert!(st.area().is_none());
+    assert!(st.set_progress(7, Some(0.5), "Downloading"));
+    st.job_ended(
+        7,
+        "download",
+        Ok(&json(serde_json::json!({"status":"done"}))),
+        download::catalogue(),
+    );
+    assert_eq!(off_of(&tree(&st), ids::DOWNLOAD), None);
+}
+
+#[test]
+fn the_next_form_starts_around_the_route_once_a_forecast_came() {
+    let mut st = PanelState::default();
+    st.set_route(Some(route()));
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.started(7, "download", Vec::new());
+    st.open_form();
+    assert!(!st.around_route(), "nothing came yet: as it was left");
+    st.set_progress(7, Some(0.5), "Downloading");
+    assert!(!st.around_route(), "never under the person's eyes");
+    st.open_form();
+    assert!(st.around_route());
+}
+
+#[test]
+fn only_one_line_stands_with_the_main_button() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.report = Report {
+        lines: vec![
+            (Tone::Info, "Forecast ready".to_string()),
+            (Tone::Info, "Not shown: Waves".to_string()),
+        ],
+        ..Report::default()
+    };
+    let t = tree(&st);
+    let foot = find(&t, ids::FOOT).unwrap();
+    assert!(has(foot, "msg-0") && has(foot, ids::DOWNLOAD));
+    assert!(!has(foot, "msg-1") && has(&t, "msg-1"));
+}
+
+#[test]
+fn the_buttons_that_start_a_download_close_the_form_once_it_is_on_its_way() {
+    let hinted = |t: &Node, id: &str| {
+        find(t, id)
+            .unwrap()
+            .hints
+            .contains(&("closes".to_string(), "job".to_string()))
+    };
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    assert!(hinted(&tree(&st), ids::DOWNLOAD));
+    assert!(!hinted(&tree(&st), ids::OPEN_FILE));
+    st.ask = Some(300.0);
+    assert!(hinted(&tree(&st), ids::ASK_YES));
 }

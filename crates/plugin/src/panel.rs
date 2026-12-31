@@ -58,6 +58,7 @@ pub mod ids {
     pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
+    pub const FIRST_MSG: &str = "msg-0";
     pub const OFFER: &str = "offer";
     pub const OFFER_DELETE: &str = "offer-delete";
     /// "Storage full" after a download: the oldest forecast to delete.
@@ -761,19 +762,13 @@ impl PanelState {
         self.report = Report::line(Tone::Warn, t);
     }
 
-    /// The running download got its first part, once: true then. Until that
-    /// the form keeps what was chosen, for with no internet the person tries
-    /// again. After it the next forecast starts from what is on screen then.
-    pub fn begin(&mut self, job: u64, fraction: Option<f32>) -> bool {
-        let ours = self.running.as_ref().is_some_and(|r| r.job == job);
-        if !ours || self.begun || self.started.is_none() || fraction.is_none() {
-            return false;
+    /// The Get form is opened for another forecast. After one that came it
+    /// starts around the route again; the app gives it what is on screen.
+    pub fn open_form(&mut self) {
+        self.close_models();
+        if std::mem::take(&mut self.begun) {
+            self.use_route = true;
         }
-        self.begun = true;
-        self.drawn = None;
-        self.use_route = true;
-        self.here_route = false;
-        true
     }
 
     /// The job says how far it is. True if this is the job shown.
@@ -782,6 +777,11 @@ impl PanelState {
             Some(r) if r.job == job => {
                 r.fraction = fraction;
                 r.text = text.to_string();
+                // The form stays as it is: it may still be open.
+                if fraction.is_some() && self.started.is_some() && !self.begun {
+                    self.begun = true;
+                    self.here_route = false;
+                }
                 true
             }
             _ => false,
@@ -1420,10 +1420,11 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     );
     let (said, offers): (Vec<Node>, Vec<Node>) = report_nodes(st, inp)
         .into_iter()
-        .partition(|n| n.id == ids::PROGRESS || n.id.starts_with(ids::MSG));
+        .partition(|n| n.id == ids::PROGRESS || n.id == ids::FIRST_MSG);
     kids.extend(offers);
     // The main button, or the question in its place, stays in view, and with
-    // it what the last job said. A running job's bar stands there instead.
+    // it the first thing the last job said. A running job's bar stands there
+    // instead.
     let main = match st.ask {
         Some(mb) if busy.is_none() => node(
             ids::ASK_BOX,
@@ -1438,7 +1439,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
                     ids::ASK_ROW,
                     UiKind::Row,
                     vec![
-                        button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
+                        closing(button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary)),
                         button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
                     ],
                 ),
@@ -1451,7 +1452,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
                 Some(mb) if off != Some(text::TOO_BIG) => format!("{get}, {} MB", fmt_mb(mb)),
                 _ => get,
             };
-            button(ids::DOWNLOAD, &words, ButtonStyle::Primary).off_if(busy.or(off))
+            closing(button(ids::DOWNLOAD, &words, ButtonStyle::Primary)).off_if(busy.or(off))
         }
     };
     let main = if said.is_empty() {
@@ -1468,6 +1469,12 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     node(ids::GET, UiKind::Column, kids)
 }
 
+/// The app closes the form once the download the button starts is on its way:
+/// "No internet" is still said in it. The chip on the chart follows from there.
+fn closing(button: Node) -> Node {
+    button.hint("closes", "job")
+}
+
 /// The running job's bar, or what the last one said and what the person may
 /// do about it.
 pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
@@ -1480,7 +1487,11 @@ pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
             kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
         }
         if st.report.resume.is_some() {
-            kids.push(button(ids::RESUME, text::RESUME, ButtonStyle::Primary));
+            kids.push(closing(button(
+                ids::RESUME,
+                text::RESUME,
+                ButtonStyle::Primary,
+            )));
         }
         if st.report.use_gfs {
             kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));
