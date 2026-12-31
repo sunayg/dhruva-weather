@@ -186,6 +186,8 @@ struct State {
     last_bar_ms: Option<u64>,
     /// The text the bar last showed: a new text is always sent.
     last_bar_text: String,
+    /// The form a download was asked for in closes at its first part.
+    close_form: bool,
 }
 
 thread_local! {
@@ -643,12 +645,16 @@ fn open_panel(panel: &str) {
 /// most ten a second).
 fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
     let _ = jobs::progress(job, fraction, text);
+    let mut close = false;
     let node = STATE.with(|s| {
         let Ok(mut st) = s.try_borrow_mut() else {
             return None;
         };
         if !st.panel.set_progress(job, fraction, text) {
             return None;
+        }
+        if st.panel.begin(job, fraction) && std::mem::take(&mut st.close_form) {
+            close = true;
         }
         let now = Mono.now_ms();
         let same = st.last_bar_text == text;
@@ -659,6 +665,12 @@ fn report_progress(job: u64, fraction: Option<f32>, text: &str) {
         st.last_bar_text = text.to_string();
         panel::progress_node(&st.panel)
     });
+    if close {
+        // The chip on the chart follows the download from here.
+        if let Err(e) = ui::close_panel() {
+            warn(format!("Cannot close the panel: {e:?}"));
+        }
+    }
     let Some(n) = node else { return };
     let n = n.flatten();
     for panel in [PANEL, chart::GET, chart::HERE] {
@@ -718,6 +730,10 @@ fn source_of(dataset: &str) -> Option<String> {
 /// is waiting.
 fn ui_press(panel: String, node: String, action: UiAction) {
     drain();
+    // Whoever went on to something else is not thrown out of it.
+    if matches!(action, UiAction::Press | UiAction::PickRow(_)) {
+        STATE.with(|s| s.borrow_mut().close_form = false);
+    }
     match panel.as_str() {
         PANEL | chart::GET | chart::HERE if node == panel::ids::GET_ANOTHER => {
             STATE.with(|s| s.borrow_mut().panel.close_models());
@@ -822,17 +838,14 @@ fn panel_press(panel: &str, node: &str, action: UiAction) {
         Effect::None => false,
     };
     show_panel();
-    // The chip on the chart follows the download from here. Update leaves
-    // the list it was pressed in open.
+    // The form closes when the forecast is on its way, so that "No internet"
+    // is said in it, above the button. Update leaves the list it was pressed
+    // in open.
     let from_form = matches!(
         node,
         panel::ids::DOWNLOAD | panel::ids::ASK_YES | panel::ids::RESUME
     );
-    if started && from_form {
-        if let Err(e) = ui::close_panel() {
-            warn(format!("Cannot close the panel: {e:?}"));
-        }
-    }
+    STATE.with(|s| s.borrow_mut().close_form = started && from_form);
     // GFS is chosen: show the form that has the button.
     if node == panel::ids::USE_GFS && panel != chart::GET && panel != chart::HERE {
         open_panel(chart::GET);

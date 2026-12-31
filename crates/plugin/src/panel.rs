@@ -296,6 +296,8 @@ pub struct PanelState {
     all_models: bool,
     /// The arguments of the download last started from here.
     started: Option<Vec<Arg>>,
+    /// The first part of that download is in: it is on its way.
+    begun: bool,
     saved: SavedView,
     /// The run of the forecast on the chart (see `chart::shown_run_ms`).
     showing_run_ms: Option<i64>,
@@ -328,6 +330,7 @@ impl Default for PanelState {
             picking: false,
             all_models: false,
             started: None,
+            begun: false,
             saved: SavedView::default(),
             showing_run_ms: None,
             ended_ms: None,
@@ -734,10 +737,7 @@ impl PanelState {
         self.close_models();
         if name == "download" {
             self.started = Some(args);
-            // The next forecast starts from what is on screen then.
-            self.drawn = None;
-            self.use_route = true;
-            self.here_route = false;
+            self.begun = false;
         }
     }
 
@@ -757,6 +757,21 @@ impl PanelState {
     pub fn start_failed(&mut self, busy: bool) {
         let t = if busy { text::BUSY } else { text::CANT_START };
         self.report = Report::line(Tone::Warn, t);
+    }
+
+    /// The running download got its first part, once: true then. Until that
+    /// the form keeps what was chosen, for with no internet the person tries
+    /// again. After it the next forecast starts from what is on screen then.
+    pub fn begin(&mut self, job: u64, fraction: Option<f32>) -> bool {
+        let ours = self.running.as_ref().is_some_and(|r| r.job == job);
+        if !ours || self.begun || self.started.is_none() || fraction.is_none() {
+            return false;
+        }
+        self.begun = true;
+        self.drawn = None;
+        self.use_route = true;
+        self.here_route = false;
+        true
     }
 
     /// The job says how far it is. True if this is the job shown.

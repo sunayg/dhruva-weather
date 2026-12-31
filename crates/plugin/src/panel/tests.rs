@@ -1721,3 +1721,37 @@ fn a_page_back_comes_first() {
     assert_eq!(t.children[0].id, ids::BACK);
     assert!(is_back(&t.children[0], "Get forecast"));
 }
+
+#[test]
+fn no_internet_is_said_in_the_form_which_keeps_what_was_chosen() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    choose_days(&mut st, "3");
+    let before = text_of(&tree(&st), ids::DOWNLOAD);
+    st.started(7, "download", Vec::new());
+    assert!(!st.begin(7, None), "asking the server is not yet a start");
+    st.job_ended(
+        7,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"failed","reason":"No internet"}),
+        )),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    let at = |id: &str| nodes(&t).iter().position(|n| n.id == id).expect(id);
+    assert!(at("msg-0") < at(ids::DOWNLOAD));
+    assert_eq!(text_of(&t, ids::DOWNLOAD), before);
+    assert_eq!(off_of(&t, ids::DOWNLOAD), None, "try again at once");
+}
+
+#[test]
+fn a_download_on_its_way_lets_the_form_start_afresh_once() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.started(7, "download", Vec::new());
+    assert!(!st.begin(8, Some(0.1)), "another job");
+    assert!(st.begin(7, Some(0.1)));
+    assert!(!st.begin(7, Some(0.2)));
+    assert!(st.area().is_none());
+}
