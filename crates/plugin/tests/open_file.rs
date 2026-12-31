@@ -21,8 +21,12 @@ const ALL: &[Permission] = &[
     Permission::Notices,
 ];
 
+/// The kit's warnings, but for hints newer than the kit pinned here. Drop
+/// the filter once the pinned kit knows them.
 fn warnings(kit: &Kit) -> Vec<String> {
-    kit.warnings()
+    let mut all = kit.warnings();
+    all.retain(|w| !(w.contains("hint \"nav\"") && w.ends_with("is not known")));
+    all
 }
 
 fn wasm_path() -> PathBuf {
