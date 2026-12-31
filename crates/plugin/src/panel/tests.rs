@@ -1779,6 +1779,18 @@ fn the_next_form_starts_around_the_route_once_a_forecast_came() {
 }
 
 #[test]
+fn another_forecast_starts_without_the_last_good_news() {
+    let mut st = PanelState::default();
+    st.report = Report::line(Tone::Info, "Forecast ready");
+    st.open_form();
+    assert!(!has(&tree(&st), "msg-0"));
+    // What went wrong stays.
+    st.report = Report::line(Tone::Warn, "No internet");
+    st.open_form();
+    assert!(has(&tree(&st), "msg-0"));
+}
+
+#[test]
 fn only_one_line_stands_with_the_main_button() {
     let mut st = PanelState::default();
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);

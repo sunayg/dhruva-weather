@@ -771,6 +771,10 @@ impl PanelState {
         if std::mem::take(&mut self.begun) {
             self.use_route = true;
         }
+        // Good news about the last one is old by now; what went wrong stays.
+        if self.report.lines.iter().all(|(t, _)| *t == Tone::Info) {
+            self.report.lines.clear();
+        }
     }
 
     /// The job says how far it is. True if this is the job shown.
