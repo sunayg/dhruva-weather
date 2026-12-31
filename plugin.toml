@@ -15,9 +15,9 @@ memory_mib = 256
 storage_mib = 256
 
 [permissions]
-network = "download forecasts"
-files = "open a GRIB file"
-routes_read = "area around the active route"
+network = "Download forecasts"
+files = "GRIB files"
+routes_read = "For the area along your route"
 
 [network]
 hosts = ["grib.bosun.io", "nomads.ncep.noaa.gov"]
