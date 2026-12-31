@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Shorter, clearer words in the model list, the panel, the job messages and
+  the permission reasons. For example "Open file", "Forecast ended", "No
+  forecast here. Get one" and "Still saving. Try again."
 - Has its own icon in Dhruva: wind lines. Needs a Dhruva
   with dhruva-nav 4909dec or later; test builds before it say that the
   plugin file is not valid.

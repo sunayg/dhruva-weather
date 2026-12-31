@@ -266,8 +266,8 @@ fn the_model_is_one_row_that_opens_the_list() {
     assert_eq!(text_of(&t, ids::MORE), "More models");
     assert_eq!(
         text_of(&t, ids::MODEL_NOTE),
-        "GFS comes from NOAA. The rest come from a community server, grib.bosun.io. \
-         The server you use sees the area you ask for."
+        "GFS is from NOAA, the rest from grib.bosun.io, a community server. \
+         Each sees the area you ask for."
     );
     for gone in [ids::DAYS, ids::WIND_ONLY, ids::OPEN_FILE, ids::DOWNLOAD] {
         assert!(!has(&t, gone), "{gone} while the list is open");
@@ -356,8 +356,14 @@ fn progress_and_cancel_are_the_engines_progress_node() {
     assert_eq!(p.text, "12 of 41 steps");
     assert_eq!(p.fraction, Some(0.3));
     // Nothing else can be started meanwhile: the buttons are off.
-    assert_eq!(off_of(&t, ids::DOWNLOAD).as_deref(), Some("Busy"));
-    assert_eq!(off_of(&t, ids::OPEN_FILE).as_deref(), Some("Busy"));
+    assert_eq!(
+        off_of(&t, ids::DOWNLOAD).as_deref(),
+        Some("Wait, or cancel first")
+    );
+    assert_eq!(
+        off_of(&t, ids::OPEN_FILE).as_deref(),
+        Some("Wait, or cancel first")
+    );
     assert!(!has(&t, ids::ASK));
     drawn(&mut st, 40.0, 41.0, 1.0, 2.0);
     let e = st.handle(ids::DOWNLOAD, UiAction::Press, &inp());
@@ -487,7 +493,10 @@ fn storage_full_shows_the_offer_to_delete_the_oldest() {
     );
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "Storage full");
-    assert_eq!(text_of(&t, ids::FULL_OFFER), "Delete oldest (GFS, 12 MB)?");
+    assert_eq!(
+        text_of(&t, ids::FULL_OFFER),
+        "Delete the oldest (GFS, 12 MB)?"
+    );
     assert_eq!(text_of(&t, ids::FULL_DELETE), "Delete");
     let (name, args) = start(st.handle(ids::FULL_DELETE, UiAction::Press, &inp()));
     assert_eq!(name, "delete-dataset");
@@ -582,10 +591,10 @@ fn a_failed_delete_speaks_in_the_weather_panel() {
     st.job_ended(
         1,
         "delete-dataset",
-        Err("Storage busy"),
+        Err("Still saving. Try again."),
         download::catalogue(),
     );
-    assert_eq!(said_saved(&st, ids::SAVED_MSG), "Storage busy");
+    assert_eq!(said_saved(&st, ids::SAVED_MSG), "Still saving. Try again.");
     assert!(!has(&tree(&st), "msg-0"), "not in Get forecast");
     // The next delete clears it.
     st.job_ended(2, "delete-dataset", Ok("{}"), download::catalogue());
@@ -604,7 +613,7 @@ fn over_the_limit_offers_the_oldest_one_that_is_not_shown() {
     st.set_saved(view(vec![g, ecmwf_saved(41)], &[&id_g], 40.0));
     assert_eq!(
         said_saved(&st, ids::OFFER),
-        "Over 40 MB. Delete oldest (ECMWF 00Z, 41 MB)?"
+        "Over your 40 MB limit. Delete the oldest (ECMWF 00Z, 41 MB)?"
     );
     assert_eq!(said_saved(&st, ids::OFFER_DELETE), "Delete");
     let (name, args) = start(st.handle(ids::OFFER_DELETE, UiAction::Press, &inp()));
@@ -788,7 +797,10 @@ fn a_job_that_never_ran_is_stopped_not_busy() {
     let mut st = PanelState::default();
     assert!(!st.lose_job(), "nothing was running");
     st.started(7, "download", vec![]);
-    assert_eq!(off_of(&tree(&st), ids::DOWNLOAD).as_deref(), Some("Busy"));
+    assert_eq!(
+        off_of(&tree(&st), ids::DOWNLOAD).as_deref(),
+        Some("Wait, or cancel first")
+    );
     assert!(st.lose_job());
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "Stopped");
@@ -805,7 +817,7 @@ fn a_job_that_never_ran_is_stopped_not_busy() {
 fn busy_is_said_in_the_panel() {
     let mut st = PanelState::default();
     st.start_failed(true);
-    assert_eq!(text_of(&tree(&st), "msg-0"), "Busy");
+    assert_eq!(text_of(&tree(&st), "msg-0"), "Wait, or cancel first");
 }
 
 #[test]
@@ -903,7 +915,7 @@ fn ids_stay_unique_and_short_in_every_state() {
     s.job_ended(
         1,
         "delete-dataset",
-        Err("Storage busy"),
+        Err("Still saving. Try again."),
         download::catalogue(),
     );
     assert!(!saved_notes(&s).is_empty());
@@ -1100,8 +1112,14 @@ fn while_a_job_runs_every_job_control_is_off_busy_but_cancel_is_not() {
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
     st.started(3, "download", Vec::new());
     let t = tree(&st);
-    assert_eq!(off_of(&t, ids::DOWNLOAD).as_deref(), Some("Busy"));
-    assert_eq!(off_of(&t, ids::OPEN_FILE).as_deref(), Some("Busy"));
+    assert_eq!(
+        off_of(&t, ids::DOWNLOAD).as_deref(),
+        Some("Wait, or cancel first")
+    );
+    assert_eq!(
+        off_of(&t, ids::OPEN_FILE).as_deref(),
+        Some("Wait, or cancel first")
+    );
     // The progress bar (Cancel) is never off.
     assert_eq!(off_of(&t, ids::PROGRESS), None);
     // And a press that crossed with the update does nothing.
@@ -1138,13 +1156,13 @@ fn resume_and_delete_oldest_are_off_busy_too() {
     st.started(3, "download", Vec::new());
     // Resume is not shown while a job runs, so the progress row stands alone.
     assert!(!has(&tree(&st), ids::RESUME));
-    // Storage nearly full: Delete oldest waits too.
+    // Storage nearly full: the offer to delete waits too.
     let off = |st: &PanelState| saved_notes(st).last().expect("a button").off.clone();
     let mut st = PanelState::default();
     st.set_saved(view(vec![gfs_saved(), ecmwf_saved(300)], &[], 200.0));
     assert_eq!(off(&st), None);
     st.started(4, "download", Vec::new());
-    assert_eq!(off(&st).as_deref(), Some("Busy"));
+    assert_eq!(off(&st).as_deref(), Some("Wait, or cancel first"));
 }
 
 #[test]
@@ -1174,7 +1192,7 @@ fn a_request_the_planner_refuses_turns_download_off_with_a_short_phrase() {
     let t = tree(&st);
     assert_eq!(
         off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Area too big for 3+ days")
+        Some("Area too big for 3 days or more")
     );
     assert!(
         words(&t).iter().all(|w| !w.contains("square degrees")),
@@ -1304,7 +1322,7 @@ fn a_download_that_needs_the_yes_says_so() {
             "download",
             serde_json::json!({"status":"needs-confirm","size_mb":34.2})
         ),
-        Ok("34 MB: confirm in the panel".to_string())
+        Ok("34 MB. Confirm in Weather.".to_string())
     );
 }
 
@@ -1343,8 +1361,8 @@ fn file_and_delete_lines() {
         Ok("Deleted".to_string())
     );
     assert_eq!(
-        job_line("delete-dataset", Err("Storage busy")),
-        Err("Storage busy".to_string())
+        job_line("delete-dataset", Err("Still saving. Try again.")),
+        Err("Still saving. Try again.".to_string())
     );
 }
 
@@ -1545,7 +1563,7 @@ fn the_form_is_in_order_with_the_button_last_and_pinned() {
         find(t, ids::OPEN_FILE).unwrap().hints,
         vec![("look".to_string(), "quiet".to_string())]
     );
-    assert_eq!(text_of(t, ids::OPEN_FILE), "Open a file instead");
+    assert_eq!(text_of(t, ids::OPEN_FILE), "Open file");
     // A big download asks first, in the button's place, pinned the same.
     st.handle(ids::WHERE, UiAction::SetChoice(0), &inp());
     drawn(&mut st, 20.0, 60.0, -60.0, 0.0);
@@ -1658,4 +1676,20 @@ fn the_step_is_3_h_or_6_h_for_aifs() {
             "{model}"
         );
     }
+}
+
+#[test]
+fn waiting_for_the_file_picker_says_so() {
+    let bar = |name: &str| {
+        let mut st = PanelState::default();
+        st.started(1, name, Vec::new());
+        let t = tree(&st);
+        match &find(&t, ids::PROGRESS).expect("a bar").kind {
+            UiKind::Progress(p) => p.text.clone(),
+            _ => panic!("not a bar"),
+        }
+    };
+    assert_eq!(bar("open-file"), "Waiting for your file");
+    // Any other job is only starting.
+    assert_eq!(bar("download"), "Starting");
 }
