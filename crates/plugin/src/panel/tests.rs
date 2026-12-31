@@ -356,10 +356,8 @@ fn progress_and_cancel_are_the_engines_progress_node() {
     assert_eq!(p.text, "12 of 41 steps");
     assert_eq!(p.fraction, Some(0.3));
     // Nothing else can be started meanwhile: the buttons are off.
-    assert_eq!(
-        off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&t, ids::DOWNLOAD));
     assert_eq!(
         off_of(&t, ids::OPEN_FILE).as_deref(),
         Some("Wait, or cancel first")
@@ -797,10 +795,8 @@ fn a_job_that_never_ran_is_stopped_not_busy() {
     let mut st = PanelState::default();
     assert!(!st.lose_job(), "nothing was running");
     st.started(7, "download", vec![]);
-    assert_eq!(
-        off_of(&tree(&st), ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&tree(&st), ids::DOWNLOAD));
     assert!(st.lose_job());
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "Stopped");
@@ -1112,10 +1108,8 @@ fn while_a_job_runs_every_job_control_is_off_busy_but_cancel_is_not() {
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
     st.started(3, "download", Vec::new());
     let t = tree(&st);
-    assert_eq!(
-        off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&t, ids::DOWNLOAD));
     assert_eq!(
         off_of(&t, ids::OPEN_FILE).as_deref(),
         Some("Wait, or cancel first")
@@ -1489,8 +1483,14 @@ fn no_internet_says_what_still_shows() {
     // The one on show, told by the plugin: not the newest saved.
     st.set_showing(Some(NOW - 31 * HOUR));
     ended(&mut st, "download", failed("No internet"));
+    // In the form what went wrong stands with the button, the rest after it.
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "No internet");
+    assert_eq!(text_of(&t, ids::STILL), "Still showing the one 31 h old.");
+    assert!(!has(find(&t, ids::FOOT).unwrap(), ids::STILL));
+    // In the Weather panel it is one line.
     assert_eq!(
-        text_of(&tree(&st), "msg-0"),
+        text_of(&report_nodes(&st, &inp())[0], "msg-0"),
         "No internet. Still showing the one 31 h old."
     );
 }
@@ -1557,8 +1557,9 @@ fn the_form_is_in_order_with_the_button_last_and_pinned() {
             "download"
         ]
     );
-    let pin = vec![("pin".to_string(), "bottom".to_string())];
-    assert_eq!(find(t, ids::DOWNLOAD).unwrap().hints, pin);
+    let pinned = ("pin".to_string(), "bottom".to_string());
+    let pin = vec![pinned.clone()];
+    assert!(find(t, ids::DOWNLOAD).unwrap().hints.contains(&pinned));
     assert_eq!(
         find(t, ids::OPEN_FILE).unwrap().hints,
         vec![("look".to_string(), "quiet".to_string())]
@@ -1720,4 +1721,106 @@ fn a_page_back_comes_first() {
     let t = with_back(tree(&st), "Get forecast");
     assert_eq!(t.children[0].id, ids::BACK);
     assert!(is_back(&t.children[0], "Get forecast"));
+}
+
+#[test]
+fn no_internet_is_said_in_the_form_which_keeps_what_was_chosen() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    choose_days(&mut st, "3");
+    let before = text_of(&tree(&st), ids::DOWNLOAD);
+    st.started(7, "download", Vec::new());
+    st.job_ended(
+        7,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"failed","reason":"No internet"}),
+        )),
+        download::catalogue(),
+    );
+    let t = tree(&st);
+    let at = |id: &str| nodes(&t).iter().position(|n| n.id == id).expect(id);
+    // Both stay in view: the message right above the button.
+    let foot = find(&t, ids::FOOT).unwrap();
+    assert_eq!(foot.hints, [("pin".to_string(), "bottom".to_string())]);
+    assert!(has(foot, "msg-0") && has(foot, ids::DOWNLOAD));
+    assert!(at("msg-0") < at(ids::DOWNLOAD));
+    assert_eq!(text_of(&t, ids::DOWNLOAD), before);
+    assert_eq!(off_of(&t, ids::DOWNLOAD), None, "try again at once");
+}
+
+#[test]
+fn get_can_be_pressed_again_after_a_download_with_the_form_open() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.started(7, "download", Vec::new());
+    assert!(st.set_progress(7, Some(0.5), "Downloading"));
+    st.job_ended(
+        7,
+        "download",
+        Ok(&json(serde_json::json!({"status":"done"}))),
+        download::catalogue(),
+    );
+    assert_eq!(off_of(&tree(&st), ids::DOWNLOAD), None);
+}
+
+#[test]
+fn the_next_form_starts_around_the_route_once_a_forecast_came() {
+    let mut st = PanelState::default();
+    st.set_route(Some(route()));
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.started(7, "download", Vec::new());
+    st.open_form();
+    assert!(!st.around_route(), "nothing came yet: as it was left");
+    st.set_progress(7, Some(0.5), "Downloading");
+    assert!(!st.around_route(), "never under the person's eyes");
+    st.open_form();
+    assert!(st.around_route());
+}
+
+#[test]
+fn another_forecast_starts_without_the_last_good_news() {
+    let mut st = PanelState {
+        report: Report::line(Tone::Info, "Forecast ready"),
+        ..PanelState::default()
+    };
+    st.open_form();
+    assert!(!has(&tree(&st), "msg-0"));
+    // What went wrong stays.
+    st.report = Report::line(Tone::Warn, "No internet");
+    st.open_form();
+    assert!(has(&tree(&st), "msg-0"));
+}
+
+#[test]
+fn only_one_line_stands_with_the_main_button() {
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    st.report = Report {
+        lines: vec![
+            (Tone::Info, "Forecast ready".to_string()),
+            (Tone::Info, "Not shown: Waves".to_string()),
+        ],
+        ..Report::default()
+    };
+    let t = tree(&st);
+    let foot = find(&t, ids::FOOT).unwrap();
+    assert!(has(foot, "msg-0") && has(foot, ids::DOWNLOAD));
+    assert!(!has(foot, "msg-1") && has(&t, "msg-1"));
+}
+
+#[test]
+fn the_buttons_that_start_a_download_close_the_form_once_it_is_on_its_way() {
+    let hinted = |t: &Node, id: &str| {
+        find(t, id)
+            .unwrap()
+            .hints
+            .contains(&("closes".to_string(), "job".to_string()))
+    };
+    let mut st = PanelState::default();
+    drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
+    assert!(hinted(&tree(&st), ids::DOWNLOAD));
+    assert!(!hinted(&tree(&st), ids::OPEN_FILE));
+    st.ask = Some(300.0);
+    assert!(hinted(&tree(&st), ids::ASK_YES));
 }

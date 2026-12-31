@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Get forecast stays open until the forecast is on its way. With no internet
+  it says so in the form and keeps what was chosen. If the form is still open
+  after a download, another forecast can be got at once.
 - Delete works again for a model saved for two or more areas. It said "Can't
   start".
 - Shorter, clearer words in the model list, the panel, the job messages and

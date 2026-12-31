@@ -44,6 +44,8 @@ pub mod ids {
     pub const ASK: &str = "ask";
     /// The question and its buttons, where Download was.
     pub const ASK_BOX: &str = "ask-box";
+    /// The main button with what the last job said.
+    pub const FOOT: &str = "foot";
     pub const ASK_ROW: &str = "ask-row";
     pub const ASK_YES: &str = "ask-yes";
     pub const ASK_NO: &str = "ask-no";
@@ -56,6 +58,9 @@ pub mod ids {
     pub const SAVED_MSG: &str = "saved-msg";
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
+    pub const FIRST_MSG: &str = "msg-0";
+    /// "Still showing the one 31 h old.", in the form.
+    pub const STILL: &str = "still";
     pub const OFFER: &str = "offer";
     pub const OFFER_DELETE: &str = "offer-delete";
     /// "Storage full" after a download: the oldest forecast to delete.
@@ -296,6 +301,8 @@ pub struct PanelState {
     all_models: bool,
     /// The arguments of the download last started from here.
     started: Option<Vec<Arg>>,
+    /// The first part of that download is in: it is on its way.
+    begun: bool,
     saved: SavedView,
     /// The run of the forecast on the chart (see `chart::shown_run_ms`).
     showing_run_ms: Option<i64>,
@@ -328,6 +335,7 @@ impl Default for PanelState {
             picking: false,
             all_models: false,
             started: None,
+            begun: false,
             saved: SavedView::default(),
             showing_run_ms: None,
             ended_ms: None,
@@ -734,10 +742,7 @@ impl PanelState {
         self.close_models();
         if name == "download" {
             self.started = Some(args);
-            // The next forecast starts from what is on screen then.
-            self.drawn = None;
-            self.use_route = true;
-            self.here_route = false;
+            self.begun = false;
         }
     }
 
@@ -759,12 +764,30 @@ impl PanelState {
         self.report = Report::line(Tone::Warn, t);
     }
 
+    /// The Get form is opened for another forecast. After one that came it
+    /// starts around the route again; the app gives it what is on screen.
+    pub fn open_form(&mut self) {
+        self.close_models();
+        if std::mem::take(&mut self.begun) {
+            self.use_route = true;
+        }
+        // Good news about the last one is old by now; what went wrong stays.
+        if self.report.lines.iter().all(|(t, _)| *t == Tone::Info) {
+            self.report.lines.clear();
+        }
+    }
+
     /// The job says how far it is. True if this is the job shown.
     pub fn set_progress(&mut self, job: u64, fraction: Option<f32>, text: &str) -> bool {
         match &mut self.running {
             Some(r) if r.job == job => {
                 r.fraction = fraction;
                 r.text = text.to_string();
+                // The form stays as it is: it may still be open.
+                if fraction.is_some() && self.started.is_some() && !self.begun {
+                    self.begun = true;
+                    self.here_route = false;
+                }
                 true
             }
             _ => false,
@@ -1025,18 +1048,13 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
     r
 }
 
-/// "No internet. Still showing the one 31 h old."
-fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> String {
-    if !download::is_plain_failure(why) {
-        return why.to_string();
-    }
-    match st.showing_run_ms {
-        Some(run_ms) => {
-            let h = (now_ms - run_ms).max(0) / 3_600_000;
-            format!("{why}. Still showing the one {h} h old.")
-        }
-        None => why.to_string(),
-    }
+/// "Still showing the one 31 h old.", after a plain failure like "No internet".
+fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> Option<String> {
+    let run_ms = st
+        .showing_run_ms
+        .filter(|_| download::is_plain_failure(why))?;
+    let h = (now_ms - run_ms).max(0) / 3_600_000;
+    Some(format!("Still showing the one {h} h old."))
 }
 
 /// The rest of a cut download: the same request, that run, yes. `None` when
@@ -1401,8 +1419,30 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
             .hint("look", "quiet")
             .off_if(busy),
     );
-    kids.extend(report_nodes(st, inp));
-    // The main button, or the question in its place, stays in view.
+    // The first line stands with the button; the others come after it, so
+    // that both are in view also with large text.
+    let mut said = Vec::new();
+    let mut more = Vec::new();
+    for mut n in report_nodes(st, inp) {
+        if n.id == ids::FIRST_MSG {
+            if let Some((tone, why)) = st.report.lines.first()
+                && let Some(still) = still_showing(st, why, inp.now_ms)
+            {
+                n = status(ids::FIRST_MSG, *tone, why);
+                more.push(status(ids::STILL, Tone::Info, &still));
+            }
+            said.push(n);
+        } else if n.id == ids::PROGRESS {
+            said.push(n);
+        } else if n.id.starts_with(ids::MSG) {
+            more.push(n);
+        } else {
+            kids.push(n);
+        }
+    }
+    // The main button, or the question in its place, stays in view, and with
+    // it the first thing the last job said. A running job's bar stands there
+    // instead.
     let main = match st.ask {
         Some(mb) if busy.is_none() => node(
             ids::ASK_BOX,
@@ -1417,7 +1457,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
                     ids::ASK_ROW,
                     UiKind::Row,
                     vec![
-                        button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary),
+                        closing(button(ids::ASK_YES, text::DOWNLOAD, ButtonStyle::Primary)),
                         button(ids::ASK_NO, text::CANCEL, ButtonStyle::Normal),
                     ],
                 ),
@@ -1430,12 +1470,28 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
                 Some(mb) if off != Some(text::TOO_BIG) => format!("{get}, {} MB", fmt_mb(mb)),
                 _ => get,
             };
-            button(ids::DOWNLOAD, &words, ButtonStyle::Primary).off_if(busy.or(off))
+            closing(button(ids::DOWNLOAD, &words, ButtonStyle::Primary)).off_if(busy.or(off))
         }
     };
+    let main = if said.is_empty() {
+        main
+    } else {
+        let mut foot = said;
+        if busy.is_none() {
+            foot.push(main);
+        }
+        node(ids::FOOT, UiKind::Column, foot)
+    };
     kids.push(main.hint("pin", "bottom"));
+    kids.extend(more);
 
     node(ids::GET, UiKind::Column, kids)
+}
+
+/// The app closes the form once the download the button starts is on its way:
+/// "No internet" is still said in it. The chip on the chart follows from there.
+fn closing(button: Node) -> Node {
+    button.hint("closes", "job")
 }
 
 /// The running job's bar, or what the last one said and what the person may
@@ -1446,11 +1502,18 @@ pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
         kids.push(p);
     } else {
         for (i, (tone, t)) in st.report.lines.iter().enumerate() {
-            let t = still_showing(st, t, inp.now_ms);
+            let t = match still_showing(st, t, inp.now_ms) {
+                Some(still) => format!("{t}. {still}"),
+                None => t.clone(),
+            };
             kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
         }
         if st.report.resume.is_some() {
-            kids.push(button(ids::RESUME, text::RESUME, ButtonStyle::Primary));
+            kids.push(closing(button(
+                ids::RESUME,
+                text::RESUME,
+                ButtonStyle::Primary,
+            )));
         }
         if st.report.use_gfs {
             kids.push(button(ids::USE_GFS, text::USE_GFS, ButtonStyle::Primary));

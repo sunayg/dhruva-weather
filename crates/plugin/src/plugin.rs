@@ -720,7 +720,7 @@ fn ui_press(panel: String, node: String, action: UiAction) {
     drain();
     match panel.as_str() {
         PANEL | chart::GET | chart::HERE if node == panel::ids::GET_ANOTHER => {
-            STATE.with(|s| s.borrow_mut().panel.close_models());
+            STATE.with(|s| s.borrow_mut().panel.open_form());
             show_panel();
             open_panel(chart::GET)
         }
@@ -787,18 +787,14 @@ fn chart_press(panel: &str, node: &str, action: UiAction) {
     show_panel();
 }
 
-/// Starts a job and says so in the panel. True if it started.
-fn start(name: &'static str, args: Vec<Arg>) -> bool {
+/// Starts a job and says so in the panel.
+fn start(name: &'static str, args: Vec<Arg>) {
     match jobs::start(name, &args) {
-        Ok(job) => {
-            STATE.with(|s| s.borrow_mut().panel.started(job, name, args));
-            true
-        }
+        Ok(job) => STATE.with(|s| s.borrow_mut().panel.started(job, name, args)),
         Err(e) => {
             warn(format!("Cannot start {name}: {e:?}"));
             let busy = matches!(e, HostError::Busy);
             STATE.with(|s| s.borrow_mut().panel.start_failed(busy));
-            false
         }
     }
 }
@@ -817,22 +813,10 @@ fn panel_press(panel: &str, node: &str, action: UiAction) {
             st.panel.handle(node, action, &inp)
         }
     });
-    let started = match effect {
-        Effect::Start { name, args } => start(name, args),
-        Effect::None => false,
-    };
-    show_panel();
-    // The chip on the chart follows the download from here. Update leaves
-    // the list it was pressed in open.
-    let from_form = matches!(
-        node,
-        panel::ids::DOWNLOAD | panel::ids::ASK_YES | panel::ids::RESUME
-    );
-    if started && from_form {
-        if let Err(e) = ui::close_panel() {
-            warn(format!("Cannot close the panel: {e:?}"));
-        }
+    if let Effect::Start { name, args } = effect {
+        start(name, args);
     }
+    show_panel();
     // GFS is chosen: show the form that has the button.
     if node == panel::ids::USE_GFS && panel != chart::GET && panel != chart::HERE {
         open_panel(chart::GET);
