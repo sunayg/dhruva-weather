@@ -565,10 +565,22 @@ fn show_panel() {
                 messages,
             )
         };
+        // The other pages go back to the panel, once it is more than the
+        // form itself.
+        let back = |page, title| {
+            if st.saved.is_empty() {
+                page
+            } else {
+                panel::with_back(page, title)
+            }
+        };
         (
             main,
-            panel::render_get(&st.panel, &inp),
-            chart::what_panel(&st.view, &st.saved, &published),
+            back(panel::render_get(&st.panel, &inp), "Get forecast"),
+            back(
+                chart::what_panel(&st.view, &st.saved, &published),
+                "What to show",
+            ),
             chart::buttons(&st.view, &st.saved, inp.now_ms),
             show_list(&st.view, &published),
         )
@@ -576,10 +588,15 @@ fn show_panel() {
     let here = STATE.with(|s| {
         let st = &mut *s.borrow_mut();
         st.panel.mark_shown();
-        st.panel.as_here(|p| {
+        let page = st.panel.as_here(|p| {
             p.mark_shown();
             panel::render_get(p, &inp)
-        })
+        });
+        if st.saved.is_empty() {
+            page
+        } else {
+            panel::with_back(page, "Get forecast")
+        }
     });
     set_panel(PANEL, main);
     set_panel(chart::HERE, here);
@@ -706,6 +723,11 @@ fn ui_press(panel: String, node: String, action: UiAction) {
             STATE.with(|s| s.borrow_mut().panel.close_models());
             show_panel();
             open_panel(chart::GET)
+        }
+        chart::GET | chart::HERE | chart::WHAT if node == panel::ids::BACK => {
+            STATE.with(|s| s.borrow_mut().panel.close_models());
+            show_panel();
+            open_panel(PANEL)
         }
         chart::GET | chart::HERE => panel_press(&panel, &node, action),
         // What is not the pick panel's own goes on to the form in it.

@@ -1693,3 +1693,31 @@ fn waiting_for_the_file_picker_says_so() {
     // Any other job is only starting.
     assert_eq!(bar("download"), "Starting");
 }
+
+fn is_back(n: &Node, title: &str) -> bool {
+    matches!(&n.kind, UiKind::Button(b) if b.label == format!("‹ {title}"))
+        && n.hints.iter().any(|(k, v)| k == "nav" && v == "back")
+}
+
+#[test]
+fn the_model_list_has_a_way_back_that_keeps_the_pick() {
+    let mut st = PanelState::default();
+    let before = st.model_id().to_string();
+    open_models(&mut st);
+    let t = tree(&st);
+    assert!(is_back(find(&t, ids::MODELS_BACK).unwrap(), "Model"));
+    // Only one way back on the page, also when a page back is added.
+    assert!(find(&with_back(t, "Get forecast"), ids::BACK).is_none());
+    st.handle(ids::MODELS_BACK, UiAction::Press, &inp());
+    assert_eq!(st.model_id(), before);
+    let t = tree(&st);
+    assert!(!has(&t, ids::PICK_WIND) && has(&t, ids::DOWNLOAD));
+}
+
+#[test]
+fn a_page_back_comes_first() {
+    let st = PanelState::default();
+    let t = with_back(tree(&st), "Get forecast");
+    assert_eq!(t.children[0].id, ids::BACK);
+    assert!(is_back(&t.children[0], "Get forecast"));
+}

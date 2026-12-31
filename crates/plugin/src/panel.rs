@@ -23,6 +23,10 @@ use std::collections::BTreeSet;
 /// Node ids. The saved rows add the dataset id to a prefix.
 pub mod ids {
     pub const ROOT: &str = "root";
+    /// Back to the Weather panel from one of its other pages.
+    pub const BACK: &str = "back";
+    /// Back to the form from the model list.
+    pub const MODELS_BACK: &str = "models-back";
     pub const GET: &str = "get";
     pub const AREA: &str = "area";
     /// The one row with the model; a pick opens the list in its place.
@@ -65,6 +69,7 @@ pub mod ids {
 pub mod text {
     pub const GET: &str = "Get forecast";
     pub const AREA: &str = "Area";
+    pub const MODEL: &str = "Model";
     pub const AREA_ROUTE: &str = "Area · along route";
     pub const WHERE: &str = "Where";
     pub const THIS_VIEW: &str = "This view";
@@ -595,6 +600,7 @@ impl PanelState {
                 self.ask = None;
             }
             (ids::MODEL, UiAction::PickRow(_)) => self.picking = true,
+            (ids::MODELS_BACK, _) if press => self.close_models(),
             (ids::PICK_WIND | ids::PICK_CUR, UiAction::PickRow(id)) => {
                 if *id != self.model(cat).id {
                     self.choose_model(id, cat);
@@ -1209,6 +1215,24 @@ pub fn render_get(state: &PanelState, inp: &Inputs) -> Node {
     node(ids::ROOT, UiKind::Column, vec![get_section(state, inp)])
 }
 
+/// The way back, named by the page it is on. The hint lets the app draw it
+/// in the header.
+fn back(id: &str, title: &str) -> Node {
+    button(id, &format!("‹ {title}"), ButtonStyle::Normal)
+        .hint("look", "quiet")
+        .hint("nav", "back")
+}
+
+/// `page` with a way back to the Weather panel at its top, unless it has one
+/// of its own.
+pub fn with_back(mut page: Node, title: &str) -> Node {
+    let own = |n: &Node| n.id == ids::MODELS_BACK;
+    if !page.children.iter().any(own) && !page.children.iter().any(|c| c.children.iter().any(own)) {
+        page.children.insert(0, back(ids::BACK, title));
+    }
+    page
+}
+
 /// What the Weather panel says about what is kept: a delete that failed, and
 /// storage when it is nearly full.
 pub fn saved_notes(st: &PanelState) -> Vec<Node> {
@@ -1347,6 +1371,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     );
 
     if st.picking {
+        kids.insert(0, back(ids::MODELS_BACK, text::MODEL));
         kids.extend(model_list(st, cat));
         kids.extend(report_nodes(st, inp));
         return node(ids::GET, UiKind::Column, kids);

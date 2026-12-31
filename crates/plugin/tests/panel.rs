@@ -433,6 +433,25 @@ fn get_another_starts_at_the_form_not_a_list_left_open() {
     assert!(!in_panel(&kit, "get", "pick-wind") && in_panel(&kit, "get", "download"));
 }
 
+/// The pages other than the panel's first have a way back to it.
+#[test]
+fn other_pages_go_back_to_the_weather_panel() {
+    let mut kit = plugin()
+        .picked_file("gfs-biscay.grb2", testdata("nomads_gfs_f024_10x10.grb2"))
+        .start()
+        .unwrap();
+    for page in ["get", "here", "what"] {
+        assert!(!in_panel(&kit, page, "back"), "{page}: nothing saved");
+    }
+    press(&mut kit, "open-file");
+    assert!(!has(&kit, "back"));
+    for page in ["get", "here", "what"] {
+        assert!(in_panel(&kit, page, "back"), "{page}");
+        kit.ui(page, "back", UiAction::Press).unwrap();
+    }
+    assert!(kit.problems().is_empty(), "{:?}", kit.problems());
+}
+
 #[test]
 fn delete_asks_in_place() {
     let mut kit = plugin()

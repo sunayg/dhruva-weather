@@ -403,9 +403,9 @@ pub fn weather_panel(
             let delete = button_node(
                 "delete",
                 format!("{} {}", panel::text::DELETE, name_of(d)),
-                ButtonStyle::Normal,
+                ButtonStyle::Danger,
             );
-            kids.push(when_free(delete.hint("look", "quiet")));
+            kids.push(when_free(delete));
         }
     }
     node("root", UiKind::Column, kids)
@@ -696,7 +696,10 @@ mod tests {
         assert_eq!(label(&t, "get-another"), "Get another");
         assert_eq!(label(&t, "delete"), "Delete GFS");
         let delete = find(&t, "delete").unwrap();
-        assert_eq!(delete.hints, [("look".to_string(), "quiet".to_string())]);
+        assert!(delete.hints.is_empty());
+        assert!(
+            matches!(&delete.kind, UiKind::Button(b) if matches!(b.style, ButtonStyle::Danger))
+        );
         let row: Vec<&str> = find(&t, "actions")
             .unwrap()
             .children
