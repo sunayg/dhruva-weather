@@ -1483,8 +1483,14 @@ fn no_internet_says_what_still_shows() {
     // The one on show, told by the plugin: not the newest saved.
     st.set_showing(Some(NOW - 31 * HOUR));
     ended(&mut st, "download", failed("No internet"));
+    // In the form what went wrong stands with the button, the rest after it.
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "No internet");
+    assert_eq!(text_of(&t, ids::STILL), "Still showing the one 31 h old.");
+    assert!(!has(find(&t, ids::FOOT).unwrap(), ids::STILL));
+    // In the Weather panel it is one line.
     assert_eq!(
-        text_of(&tree(&st), "msg-0"),
+        text_of(&report_nodes(&st, &inp())[0], "msg-0"),
         "No internet. Still showing the one 31 h old."
     );
 }

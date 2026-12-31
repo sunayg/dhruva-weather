@@ -59,6 +59,8 @@ pub mod ids {
     /// `msg-0`, `msg-1`…: what the last job said.
     pub const MSG: &str = "msg-";
     pub const FIRST_MSG: &str = "msg-0";
+    /// "Still showing the one 31 h old.", in the form.
+    pub const STILL: &str = "still";
     pub const OFFER: &str = "offer";
     pub const OFFER_DELETE: &str = "offer-delete";
     /// "Storage full" after a download: the oldest forecast to delete.
@@ -1042,18 +1044,13 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
     r
 }
 
-/// "No internet. Still showing the one 31 h old."
-fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> String {
-    if !download::is_plain_failure(why) {
-        return why.to_string();
-    }
-    match st.showing_run_ms {
-        Some(run_ms) => {
-            let h = (now_ms - run_ms).max(0) / 3_600_000;
-            format!("{why}. Still showing the one {h} h old.")
-        }
-        None => why.to_string(),
-    }
+/// "Still showing the one 31 h old.", after a plain failure like "No internet".
+fn still_showing(st: &PanelState, why: &str, now_ms: i64) -> Option<String> {
+    let run_ms = st
+        .showing_run_ms
+        .filter(|_| download::is_plain_failure(why))?;
+    let h = (now_ms - run_ms).max(0) / 3_600_000;
+    Some(format!("Still showing the one {h} h old."))
 }
 
 /// The rest of a cut download: the same request, that run, yes. `None` when
@@ -1418,10 +1415,27 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
             .hint("look", "quiet")
             .off_if(busy),
     );
-    let (said, offers): (Vec<Node>, Vec<Node>) = report_nodes(st, inp)
-        .into_iter()
-        .partition(|n| n.id == ids::PROGRESS || n.id == ids::FIRST_MSG);
-    kids.extend(offers);
+    // The first line stands with the button; the others come after it, so
+    // that both are in view also with large text.
+    let mut said = Vec::new();
+    let mut more = Vec::new();
+    for mut n in report_nodes(st, inp) {
+        if n.id == ids::FIRST_MSG {
+            if let Some((tone, why)) = st.report.lines.first() {
+                if let Some(still) = still_showing(st, why, inp.now_ms) {
+                    n = status(ids::FIRST_MSG, *tone, why);
+                    more.push(status(ids::STILL, Tone::Info, &still));
+                }
+            }
+            said.push(n);
+        } else if n.id == ids::PROGRESS {
+            said.push(n);
+        } else if n.id.starts_with(ids::MSG) {
+            more.push(n);
+        } else {
+            kids.push(n);
+        }
+    }
     // The main button, or the question in its place, stays in view, and with
     // it the first thing the last job said. A running job's bar stands there
     // instead.
@@ -1465,6 +1479,7 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
         node(ids::FOOT, UiKind::Column, foot)
     };
     kids.push(main.hint("pin", "bottom"));
+    kids.extend(more);
 
     node(ids::GET, UiKind::Column, kids)
 }
@@ -1483,7 +1498,10 @@ pub fn report_nodes(st: &PanelState, inp: &Inputs) -> Vec<Node> {
         kids.push(p);
     } else {
         for (i, (tone, t)) in st.report.lines.iter().enumerate() {
-            let t = still_showing(st, t, inp.now_ms);
+            let t = match still_showing(st, t, inp.now_ms) {
+                Some(still) => format!("{t}. {still}"),
+                None => t.clone(),
+            };
             kids.push(status(&format!("{}{i}", ids::MSG), *tone, &t));
         }
         if st.report.resume.is_some() {
