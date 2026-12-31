@@ -1780,8 +1780,10 @@ fn the_next_form_starts_around_the_route_once_a_forecast_came() {
 
 #[test]
 fn another_forecast_starts_without_the_last_good_news() {
-    let mut st = PanelState::default();
-    st.report = Report::line(Tone::Info, "Forecast ready");
+    let mut st = PanelState {
+        report: Report::line(Tone::Info, "Forecast ready"),
+        ..PanelState::default()
+    };
     st.open_form();
     assert!(!has(&tree(&st), "msg-0"));
     // What went wrong stays.
