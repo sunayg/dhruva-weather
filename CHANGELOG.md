@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Delete works again for a model saved for two or more areas. It said "Can't
+  start".
 - Shorter, clearer words in the model list, the panel, the job messages and
   the permission reasons. For example "Open file", "Forecast ended", "No
   forecast here. Get one" and "Still saving. Try again."
