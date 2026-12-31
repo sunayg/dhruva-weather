@@ -356,10 +356,8 @@ fn progress_and_cancel_are_the_engines_progress_node() {
     assert_eq!(p.text, "12 of 41 steps");
     assert_eq!(p.fraction, Some(0.3));
     // Nothing else can be started meanwhile: the buttons are off.
-    assert_eq!(
-        off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&t, ids::DOWNLOAD));
     assert_eq!(
         off_of(&t, ids::OPEN_FILE).as_deref(),
         Some("Wait, or cancel first")
@@ -797,10 +795,8 @@ fn a_job_that_never_ran_is_stopped_not_busy() {
     let mut st = PanelState::default();
     assert!(!st.lose_job(), "nothing was running");
     st.started(7, "download", vec![]);
-    assert_eq!(
-        off_of(&tree(&st), ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&tree(&st), ids::DOWNLOAD));
     assert!(st.lose_job());
     let t = tree(&st);
     assert_eq!(text_of(&t, "msg-0"), "Stopped");
@@ -1112,10 +1108,8 @@ fn while_a_job_runs_every_job_control_is_off_busy_but_cancel_is_not() {
     drawn(&mut st, 44.0, 46.0, -6.0, -4.0);
     st.started(3, "download", Vec::new());
     let t = tree(&st);
-    assert_eq!(
-        off_of(&t, ids::DOWNLOAD).as_deref(),
-        Some("Wait, or cancel first")
-    );
+    // The bar stands in the main button\'s place.
+    assert!(!has(&t, ids::DOWNLOAD));
     assert_eq!(
         off_of(&t, ids::OPEN_FILE).as_deref(),
         Some("Wait, or cancel first")
@@ -1740,6 +1734,10 @@ fn no_internet_is_said_in_the_form_which_keeps_what_was_chosen() {
     );
     let t = tree(&st);
     let at = |id: &str| nodes(&t).iter().position(|n| n.id == id).expect(id);
+    // Both stay in view: the message right above the button.
+    let foot = find(&t, ids::FOOT).unwrap();
+    assert_eq!(foot.hints, [("pin".to_string(), "bottom".to_string())]);
+    assert!(has(foot, "msg-0") && has(foot, ids::DOWNLOAD));
     assert!(at("msg-0") < at(ids::DOWNLOAD));
     assert_eq!(text_of(&t, ids::DOWNLOAD), before);
     assert_eq!(off_of(&t, ids::DOWNLOAD), None, "try again at once");

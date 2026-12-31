@@ -44,6 +44,8 @@ pub mod ids {
     pub const ASK: &str = "ask";
     /// The question and its buttons, where Download was.
     pub const ASK_BOX: &str = "ask-box";
+    /// The main button with what the last job said.
+    pub const FOOT: &str = "foot";
     pub const ASK_ROW: &str = "ask-row";
     pub const ASK_YES: &str = "ask-yes";
     pub const ASK_NO: &str = "ask-no";
@@ -1416,8 +1418,12 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
             .hint("look", "quiet")
             .off_if(busy),
     );
-    kids.extend(report_nodes(st, inp));
-    // The main button, or the question in its place, stays in view.
+    let (said, offers): (Vec<Node>, Vec<Node>) = report_nodes(st, inp)
+        .into_iter()
+        .partition(|n| n.id == ids::PROGRESS || n.id.starts_with(ids::MSG));
+    kids.extend(offers);
+    // The main button, or the question in its place, stays in view, and with
+    // it what the last job said. A running job's bar stands there instead.
     let main = match st.ask {
         Some(mb) if busy.is_none() => node(
             ids::ASK_BOX,
@@ -1447,6 +1453,15 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
             };
             button(ids::DOWNLOAD, &words, ButtonStyle::Primary).off_if(busy.or(off))
         }
+    };
+    let main = if said.is_empty() {
+        main
+    } else {
+        let mut foot = said;
+        if busy.is_none() {
+            foot.push(main);
+        }
+        node(ids::FOOT, UiKind::Column, foot)
     };
     kids.push(main.hint("pin", "bottom"));
 
