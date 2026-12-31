@@ -22,12 +22,8 @@ const MODELS: &str =
     r#"[{"name":"ecmwf0p25","lastrun":"2026122100","status":"ok","maxlength":360}]"#;
 const MODELS_URL: &str = "https://grib.bosun.io/models";
 
-/// The kit's warnings, but for hints newer than the kit pinned here. Drop
-/// the filter once the pinned kit knows them.
 fn warnings(kit: &Kit) -> Vec<String> {
-    let mut all = kit.warnings();
-    all.retain(|w| !(w.contains("hint \"nav\"") && w.ends_with("is not known")));
-    all
+    kit.warnings()
 }
 
 fn wasm_path() -> PathBuf {
