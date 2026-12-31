@@ -1421,11 +1421,11 @@ fn get_section(st: &PanelState, inp: &Inputs) -> Node {
     let mut more = Vec::new();
     for mut n in report_nodes(st, inp) {
         if n.id == ids::FIRST_MSG {
-            if let Some((tone, why)) = st.report.lines.first() {
-                if let Some(still) = still_showing(st, why, inp.now_ms) {
-                    n = status(ids::FIRST_MSG, *tone, why);
-                    more.push(status(ids::STILL, Tone::Info, &still));
-                }
+            if let Some((tone, why)) = st.report.lines.first()
+                && let Some(still) = still_showing(st, why, inp.now_ms)
+            {
+                n = status(ids::FIRST_MSG, *tone, why);
+                more.push(status(ids::STILL, Tone::Info, &still));
             }
             said.push(n);
         } else if n.id == ids::PROGRESS {
