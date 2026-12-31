@@ -680,6 +680,9 @@ pub fn replace_older<S: Store, F: FieldSink>(
         .collect()
 }
 
+/// The store would not answer, as when another job is saving.
+pub const STILL_SAVING: &str = "Still saving. Try again.";
+
 /// A file the person picked.
 pub trait PickedSource {
     fn name(&self) -> String;
@@ -865,7 +868,7 @@ pub fn open_file<S: Store, F: FieldSink>(
                 break;
             }
             SavedState::Unreadable(_) => {
-                return OpenResult::failed(some_name, "Storage busy".to_string());
+                return OpenResult::failed(some_name, STILL_SAVING.to_string());
             }
         }
     }
@@ -875,7 +878,7 @@ pub fn open_file<S: Store, F: FieldSink>(
     let had_files = match files_of(store, &id) {
         Ok(f) => !f.is_empty(),
         Err(_) => {
-            return OpenResult::failed(some_name, "Storage busy");
+            return OpenResult::failed(some_name, STILL_SAVING);
         }
     };
 
@@ -1066,7 +1069,7 @@ pub fn put_on_chart<S: Store, F: FieldSink>(
     } else if !r.not_on_chart.is_empty() {
         r.reason = Some("Some not shown".to_string());
     } else if !r.waiting.is_empty() {
-        r.reason = Some("Rest follows shortly".to_string());
+        r.reason = Some("Still loading the rest".to_string());
     }
     if let Ok(l) = list_datasets(store) {
         let mut shown = on_chart.clone();
@@ -1488,7 +1491,10 @@ mod tests {
         );
         assert_eq!(b.status, Status::Failed, "{b:?}");
         assert!(
-            b.reason.as_deref().unwrap().contains("Storage busy"),
+            b.reason
+                .as_deref()
+                .unwrap()
+                .contains("Still saving. Try again."),
             "{b:?}"
         );
         *store.fail_size.borrow_mut() = None;
@@ -1621,6 +1627,7 @@ mod tests {
         assert_eq!(r.status, Status::Opened, "{r:?}");
         assert_eq!(r.on_chart.len(), 1, "{r:?}");
         assert!(!r.waiting.is_empty(), "the rest is named: {r:?}");
+        assert_eq!(r.reason.as_deref(), Some("Still loading the rest"), "{r:?}");
         assert_eq!(backlog.remaining(), r.waiting.len());
         assert!(
             backlog

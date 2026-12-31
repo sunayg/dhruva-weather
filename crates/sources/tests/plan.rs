@@ -754,3 +754,34 @@ fn every_model_has_a_plain_line_that_agrees_with_its_days() {
         assert!(m.plain.contains(&days), "{}: {} ({days})", m.id, m.plain);
     }
 }
+
+#[test]
+fn the_plain_lines_read_alike() {
+    let cat = Catalogue::builtin();
+    let plain = |id: &str| cat.get(id).unwrap().plain.clone();
+    for (id, want) in [
+        ("gfs", "Good first choice. 16 days, 15 nm detail"),
+        ("ecmwf0p25", "European. 15 days, 15 nm detail"),
+        ("dwdicon0p25", "German. 7 days, 15 nm detail"),
+        (
+            "ecmwfaifs0p25",
+            "European, made by AI. 15 days, 15 nm detail",
+        ),
+        ("arpege0p25", "French. 4 days, 15 nm detail"),
+        ("gdps0p15", "Canadian. 10 days, 9 nm detail"),
+        (
+            "ecmwf0p1",
+            "European. 15 days, 6 nm detail, bigger download",
+        ),
+        (
+            "dwdicon0p125",
+            "German. 7 days, 8 nm detail, bigger download",
+        ),
+        ("smoc0p083", "Currents and tides. 9 days, 5 nm detail"),
+        ("rtofs0p25", "Currents. 8 days, 15 nm detail"),
+        ("rtofs0p1", "Currents. 8 days, 6 nm detail, bigger download"),
+    ] {
+        assert_eq!(plain(id), want, "{id}");
+    }
+    assert_eq!(cat.models().len(), 11);
+}

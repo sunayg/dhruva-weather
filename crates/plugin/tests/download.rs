@@ -263,7 +263,7 @@ fn ask_above_10_mb_needs_confirm() {
     let mut a = box_args("ecmwf0p25", (15.0, 65.0, -70.0, -20.0), 5, 3);
     let mut kit = plugin(&serde_json::json!([])).start().unwrap();
     let r = line(kit.job(1, "download", &a)).unwrap();
-    assert!(r.ends_with(" MB: confirm in the panel"), "{r}");
+    assert!(r.ends_with(" MB. Confirm in Weather."), "{r}");
     assert!(
         r.split(' ').next().unwrap().parse::<u32>().unwrap() > 10,
         "{r}"

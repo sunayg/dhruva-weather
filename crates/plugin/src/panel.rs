@@ -13,6 +13,7 @@
 
 use crate::datasets::{Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check};
 use crate::download::{self, GFS_MODEL};
+use crate::offers;
 use crate::settings::Settings;
 use dhruva_plugin_sdk::prelude::*;
 use serde_json::Value as Json;
@@ -71,14 +72,14 @@ pub mod text {
     pub const WIND_MODELS: &str = "Wind, waves and rain";
     pub const CURRENT_MODELS: &str = "Sea currents";
     pub const MORE_MODELS: &str = "More models";
-    pub const SERVERS: &str = "GFS comes from NOAA. The rest come from a community server, \
-        grib.bosun.io. The server you use sees the area you ask for.";
+    pub const SERVERS: &str = "GFS is from NOAA, the rest from grib.bosun.io, \
+        a community server. Each sees the area you ask for.";
     pub const DAYS: &str = "Days ahead";
     pub const WIND_ONLY: &str = "Wind only";
     /// Before the model's name on the main button.
     pub const GET_MODEL: &str = "Get";
     pub const DOWNLOAD: &str = "Download";
-    pub const OPEN_FILE: &str = "Open a file instead";
+    pub const OPEN_FILE: &str = "Open file";
     pub const GET_ANOTHER: &str = "Get another";
     pub const CANCEL: &str = "Cancel";
     pub const RESUME: &str = "Resume";
@@ -87,10 +88,12 @@ pub mod text {
     pub const UPDATE: &str = "Update";
     pub const DELETE_WHY: &str = "You need internet to get it again.";
     pub const KEEP: &str = "Keep";
-    pub const BUSY: &str = "Busy";
+    pub const BUSY: &str = "Wait, or cancel first";
     pub const SET_AREA: &str = "Set area";
     pub const TOO_BIG: &str = crate::download::TOO_BIG;
     pub const STARTING: &str = "Starting";
+    /// While the file picker is open.
+    pub const WAITING_FOR_FILE: &str = "Waiting for your file";
     pub const UP_TO_DATE: &str = "Up to date";
     pub const NO_OTHER_SOURCE: &str = "No other source";
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
@@ -255,7 +258,7 @@ impl SavedView {
             Some(OfferView {
                 id: o.dataset,
                 text: format!(
-                    "Over {} MB. Delete oldest ({who}, {} MB)?",
+                    "Over your {} MB limit. Delete the oldest ({who}, {} MB)?",
                     num(keep_mb),
                     fmt_mb(o.size_mb)
                 ),
@@ -713,7 +716,12 @@ impl PanelState {
         self.running = Some(Running {
             job,
             fraction: None,
-            text: text::STARTING.to_string(),
+            text: if name == offers::JOB_OPEN_FILE {
+                text::WAITING_FOR_FILE
+            } else {
+                text::STARTING
+            }
+            .to_string(),
         });
         self.report = Report::default();
         self.ask = None;
@@ -999,7 +1007,7 @@ fn report_download(j: &Json, started: Option<&[Arg]>, cat: &Catalogue) -> Report
                 r.offer = Some(OfferView {
                     id,
                     text: format!(
-                        "Delete oldest ({}, {} MB)?",
+                        "Delete the oldest ({}, {} MB)?",
                         short_name(&name),
                         fmt_mb(j["offer"]["size_mb"].as_f64().unwrap_or(0.0))
                     ),
@@ -1089,7 +1097,7 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
             })
         }
         ("download", Some("needs-confirm")) => Ok(format!(
-            "{} MB: confirm in the panel",
+            "{} MB. Confirm in Weather.",
             fmt_mb(j["size_mb"].as_f64().unwrap_or(0.0))
         )),
         ("open-file", Some("opened")) => {

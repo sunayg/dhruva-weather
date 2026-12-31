@@ -201,7 +201,7 @@ pub fn buttons(view: &View, saved: &[DatasetIndex], now_ms: i64) -> Vec<ChartBut
         opens: Some(opens.to_string()),
         outside_only: false,
     };
-    let mut get = button("get-here", vec![text("No forecast here. Get it")], HERE);
+    let mut get = button("get-here", vec![text("No forecast here. Get one")], HERE);
     get.outside_only = true;
     vec![
         button("what", vec![text(group_name(view.group))], WHAT),
@@ -273,7 +273,7 @@ pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node
         kids.push(node(
             "wind-look",
             UiKind::Choice(UiChoice {
-                label: "Wind as".to_string(),
+                label: "Show wind as".to_string(),
                 options: vec!["Barbs".to_string(), "Colours and barbs".to_string()],
                 selected: u32::from(!view.wind_barbs),
             }),
@@ -284,7 +284,7 @@ pub fn what_panel(view: &View, saved: &[DatasetIndex], fields: &[Field]) -> Node
         kids.push(node(
             "lines",
             UiKind::Toggle(UiToggle {
-                label: "Pressure lines on top".to_string(),
+                label: "Add pressure lines".to_string(),
                 on: view.pressure_lines,
             }),
             vec![],
@@ -322,7 +322,7 @@ pub fn weather_panel(
                 wind = ids_of(fields, &d.source, Quantity::Current);
             }
             let detail = if ended {
-                vec![text("Ended"), Cell::Time(until)]
+                vec![text("Forecast ended"), Cell::Time(until)]
             } else {
                 let mut detail = vec![age_cell(d.run_ms), text("ends"), Cell::Time(until)];
                 let areas = areas_of(saved, &d.source);
@@ -609,7 +609,7 @@ mod tests {
                 if a.since_ms == 6 * H && a.old_after_ms == Some(24 * H as u64)));
         assert_eq!(b[1].opens.as_deref(), Some("main"));
         assert!(b[2].outside_only);
-        assert_eq!(texts(&b[2].label), ["No forecast here. Get it"]);
+        assert_eq!(texts(&b[2].label), ["No forecast here. Get one"]);
         assert_eq!(b[2].opens.as_deref(), Some("here"));
     }
 
@@ -637,9 +637,10 @@ mod tests {
         let UiKind::Choice(c) = &find(&t, "wind-look").unwrap().kind else {
             panic!("a choice");
         };
+        assert_eq!(c.label, "Show wind as");
         assert_eq!(c.options, ["Barbs", "Colours and barbs"]);
         assert!(matches!(&find(&t, "lines").unwrap().kind, UiKind::Toggle(t)
-            if t.label == "Pressure lines on top"));
+            if t.label == "Add pressure lines"));
     }
 
     #[test]
@@ -715,7 +716,7 @@ mod tests {
         let r = rows(&t, "models");
         let gfs = &r.rows[1];
         assert!(matches!(&gfs.detail[..], [Cell::Text(w), Cell::Time(e)]
-                if w == "Ended" && *e == 78 * H));
+                if w == "Forecast ended" && *e == 78 * H));
         assert!(matches!(gfs.level, Level::Warning));
         assert!(gfs.value.is_none());
         assert!(matches!(r.rows[0].level, Level::Info));

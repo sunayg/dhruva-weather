@@ -528,8 +528,8 @@ pub fn refusal_phrase(e: &PlanError, hours: u32) -> &'static str {
         PlanError::UnknownModel(_) => "Unknown model",
         PlanError::BadArea(_) => "Bad area",
         PlanError::BadStep(_) => "Step not offered",
-        PlanError::TooLong { .. } => "Too long: fewer days",
-        PlanError::AreaTooLarge { .. } if hours >= 72 => "Area too big for 3+ days",
+        PlanError::TooLong { .. } => "Too long. Pick fewer days.",
+        PlanError::AreaTooLarge { .. } if hours >= 72 => "Area too big for 3 days or more",
         PlanError::AreaTooLarge { .. } => TOO_BIG,
     }
 }
@@ -664,7 +664,9 @@ pub fn is_plain_failure(why: &str) -> bool {
         || why.ends_with(FAULT)
         || (why.starts_with(DAMAGED_START) && why.ends_with(DAMAGED_END))
 }
-const NET_OFF: &str = "Internet off for plugins";
+const NET_OFF: &str = "Plugins can't use the internet. Turn it on in Settings, Plugins.";
+/// [`NET_OFF`] on the job chip.
+const NET_OFF_CHIP: &str = "Internet off for plugins";
 
 /// The most characters of a failure the job chip shows whole.
 const CHIP_MAX: usize = 32;
@@ -673,6 +675,9 @@ const CHIP_MAX: usize = 32;
 /// shows `why` itself; a tap on the chip opens it.
 pub fn chip_reason(why: &str) -> String {
     let fits = |t: &str| t.chars().count() <= CHIP_MAX;
+    if why == NET_OFF {
+        return NET_OFF_CHIP.to_string();
+    }
     // These lose their advice however long the name is.
     if let Some(head) = why.strip_suffix(SIGN_IN).and_then(|r| r.strip_suffix(". ")) {
         if let Some(who) = head.strip_prefix(CANT_REACH) {
@@ -799,7 +804,7 @@ fn run<S: Store, F: FieldSink>(
 
     let listing = match datasets::list_datasets(d.store) {
         Ok(l) => l,
-        Err(_) => return task.failed("Storage busy"),
+        Err(_) => return task.failed(datasets::STILL_SAVING),
     };
 
     // 2. Which run.
@@ -1022,7 +1027,7 @@ fn attempt<S: Store, F: FieldSink>(
         SavedState::Complete(_) => true,
         SavedState::Absent | SavedState::Damaged(_) => false,
         SavedState::Unreadable(_) => {
-            return Attempt::Finished(task.failed("Storage busy"));
+            return Attempt::Finished(task.failed(datasets::STILL_SAVING));
         }
     };
     if complete || saved_newer {
@@ -1037,7 +1042,7 @@ fn attempt<S: Store, F: FieldSink>(
     // short left a `dl-` file that is no use.
     let files = match d.store.list() {
         Ok(f) => f,
-        Err(_) => return Attempt::Finished(task.failed("Storage busy")),
+        Err(_) => return Attempt::Finished(task.failed(datasets::STILL_SAVING)),
     };
     let leftovers = format!("dl-{id}-");
     for (name, _) in &files {
@@ -2199,7 +2204,7 @@ mod tests {
         a.days = 3;
         let mut net = FakeNet::new(&rig.store, rig.log.clone());
         let r = rig.run(&mut net, &a, 10.0);
-        assert_eq!(reason(&r), "Area too big for 3+ days", "{r:?}");
+        assert_eq!(reason(&r), "Area too big for 3 days or more", "{r:?}");
         assert!(rig.requests().is_empty());
         let mut bad = bosun_args();
         bad.step_h = 4;
@@ -2209,9 +2214,11 @@ mod tests {
 
     #[test]
     fn a_net_error_is_named_as_it_is() {
+        const NET_OFF_WORDS: &str =
+            "Plugins can't use the internet. Turn it on in Settings, Plugins.";
         for (e, want, offer) in [
             (NetError::TooLarge, "grib.bosun.io: reply too large", true),
-            (NetError::NotAllowed, "Internet off for plugins", false),
+            (NetError::NotAllowed, NET_OFF_WORDS, false),
             (
                 NetError::Failed("x".into()),
                 "Can't reach ECMWF. If this Wi-Fi needs a sign-in, do that first",
@@ -2232,10 +2239,7 @@ mod tests {
         let fs = fetches(&a, RUN);
         let mut net = FakeNet::new(&rig.store, rig.log.clone())
             .on(&fs[4].url, Reply::Net(NetError::NotAllowed));
-        assert_eq!(
-            reason(&rig.run(&mut net, &a, 10.0)),
-            "Internet off for plugins"
-        );
+        assert_eq!(reason(&rig.run(&mut net, &a, 10.0)), NET_OFF_WORDS);
     }
 
     #[test]
@@ -3105,6 +3109,7 @@ mod tests {
             .unwrap();
         let server = label(Server::Bosun);
         let table: Vec<(String, String)> = vec![
+            (NET_OFF.into(), "Internet off for plugins".into()),
             (
                 format!("{CANT_REACH}{x}. {SIGN_IN}"),
                 format!("No connection to {x}"),
@@ -3236,7 +3241,6 @@ mod tests {
         for why in [
             NO_INTERNET,
             STORAGE_FULL,
-            NET_OFF,
             TOO_BIG,
             datasets::FILE_DAMAGED,
             "NOAA is not answering",

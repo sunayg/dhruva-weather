@@ -234,7 +234,7 @@ fn with_nothing_saved_the_weather_panel_is_the_form() {
         ]
     );
     assert_eq!(said(&kit, "download"), "Get GFS");
-    assert_eq!(said(&kit, "open-file"), "Open a file instead");
+    assert_eq!(said(&kit, "open-file"), "Open file");
     assert!(!has(&kit, "models"));
     assert!(kit.problems().is_empty(), "{:?}", kit.problems());
 }
@@ -407,7 +407,7 @@ fn open_file_shows_what_opened_and_lists_it_saved() {
     // The file's run is long past on any day this runs: it says so, and
     // never "now" for a file opened just now.
     assert!(
-        matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Ended"),
+        matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Forecast ended"),
         "{:?}",
         rows[0].detail
     );
@@ -711,14 +711,14 @@ fn a_restart_keeps_the_model_and_days_but_not_the_area() {
     let kit = plugin().data_dir(&dir).start().unwrap();
     assert_eq!(said(&kit, "model"), model);
     assert_eq!(said(&kit, "days"), "3");
-    // "No forecast here. Get it" must offer this place, not the last one.
+    // "No forecast here. Get one" must offer this place, not the last one.
     assert!(area_at(&kit).is_none());
     assert_eq!(off(&kit, "download").as_deref(), Some("Set area"));
     assert!(!has(&kit, "resume"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// "No forecast here. Get it" says "here": it starts on the view, also with
+/// "No forecast here. Get one" says "here": it starts on the view, also with
 /// an active route. Opening Get forecast from the menu starts on the route.
 #[test]
 fn get_it_here_starts_on_this_view_also_with_a_route() {
@@ -883,7 +883,7 @@ fn an_ended_forecast_stays_in_the_list_and_says_so() {
     let UiKind::Rows { rows, .. } = node(&kit, "models").kind.clone() else {
         panic!("no list");
     };
-    assert!(matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Ended"));
+    assert!(matches!(&rows[0].detail[..], [Cell::Text(t), Cell::Time(_)] if t == "Forecast ended"));
     assert!(rows[0].value.is_none());
     // An opened file has nothing to update from.
     assert!(!has(&kit, "update"));

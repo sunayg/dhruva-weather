@@ -56,10 +56,11 @@ fn manifest_has_no_position_permission() {
     let mut names: Vec<_> = perms.keys().map(String::as_str).collect();
     names.sort();
     assert_eq!(names, ["files", "network", "routes_read"]);
-    for (name, why) in perms {
-        let why = why.as_str().expect("a reason is text");
-        assert!(why.len() > 10, "{name}: give a plain reason");
-    }
+    // What for, after the app has said what it may do.
+    let why = |name: &str| perms[name].as_str();
+    assert_eq!(why("network"), Some("Download forecasts"));
+    assert_eq!(why("files"), Some("GRIB files"));
+    assert_eq!(why("routes_read"), Some("For the area along your route"));
 }
 
 #[test]

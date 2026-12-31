@@ -30,12 +30,13 @@ nothing saved it is the form for getting a forecast:
   shows the finer and the less used ones.
 - **Days ahead**.
 - **Wind only** (GFS) makes it smaller, for a slow link.
-- **Open a file instead**: use a GRIB file you already have. It works
+- **Open file**: use a GRIB file you already have. It works
   offline.
 - **Get GFS, 3 MB** (the model and the size): it asks again above 10 MB.
   The button is grey, with the reason under it, when it can't work: "Set
   area", or "Too big: zoom in" (a download is kept up to 48 MB).
-  Everything that starts a job is grey ("Busy") while one runs.
+  Everything that starts a job is grey ("Wait, or cancel first") while one
+  runs.
 
 Once a forecast is saved the panel lists what you have, one row for each
 model, the one on the chart ticked. A row says how old the forecast is
@@ -50,7 +51,7 @@ model, the one on the chart ticked. A row says how old the forecast is
 - **Get another** opens the form again.
 - **Delete** asks first, and removes all saved forecasts of that model.
 
-A forecast that has run out stays in the list, with "Ended" and the time.
+A forecast that has run out stays in the list, with "Forecast ended" and the time.
 
 When something goes wrong the panel says so in a few words: "No
 internet", "NOAA is not answering", "NOAA is busy. Try again in a few
@@ -80,7 +81,7 @@ With a forecast saved, two buttons sit on the chart.
 - **What shows** (for example "Wind" or "Waves"): pick wind, gusts, waves,
   rain, pressure or currents. The list shows the value in the middle of
   the chart. Wind shows as colours with barbs; pick **Barbs** for barbs
-  alone. You can keep pressure lines on top. **Layers** has one switch for
+  alone. **Add pressure lines** draws them on top. **Layers** has one switch for
   all of Weather.
 - **The model** (for example "GFS, 6 h"): the model and how old its run
   is, with the age shown only after 24 hours. It opens the panel above.
@@ -88,7 +89,7 @@ With a forecast saved, two buttons sit on the chart.
   drawn, and **Update** refreshes that one first.
 
 Where the chart is outside every saved forecast, a third button says "No
-forecast here. Get it". It opens for what is on screen, also while you follow
+forecast here. Get one". It opens for what is on screen, also while you follow
 a route; "Along route" is still there to pick.
 
 ## Sources
