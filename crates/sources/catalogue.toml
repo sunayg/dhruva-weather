@@ -14,6 +14,14 @@
 #   the model's whole set). NOMADS counts from the parameters asked for.
 #   Measured: ecmwf0p25 sends 12 per step (testdata/bosun_ecmwf0p25_ccsds_small.grb2).
 #   Every other bosun value is an ESTIMATE, not measured; check it against a real reply.
+# gives: what a download has that the plugin shows: wind, gust, pressure, rain,
+#   waves, current. Another plugin is only offered a model for what is listed.
+#   Only GFS (NOAA's waves come with it) and ecmwf0p25 (a recorded reply) are
+#   known; the rest leave out what has not been seen in a reply (waves, and
+#   gusts for AIFS).
+# cycle_h, post_h: a run starts every cycle_h hours (from 00 UTC) and can be
+#   expected on the server post_h hours later. Both err late: they say until
+#   when an offered forecast reaches at least.
 # area_limits.max_sq_deg_72h: area limit for requests of 72 h or more.
 
 [[model]]
@@ -30,6 +38,9 @@ fields = 12  # measured
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain", "waves"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -46,6 +57,9 @@ fields = 5
 area_limits = {}
 licence_text = "NOAA"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain", "waves"]
+cycle_h = 6
+post_h = 6
 community = false
 
 [[model]]
@@ -62,6 +76,9 @@ fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -78,6 +95,9 @@ fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "ECMWF AIFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -94,6 +114,9 @@ fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "Météo-France, Licence Ouverte 2.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -110,6 +133,9 @@ fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "Contains information licensed under the Data Server End-use Licence of Environment and Climate Change Canada, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -126,6 +152,9 @@ fields = 12  # estimate: same product family as ecmwf0p25
 area_limits = { max_sq_deg_72h = 20000.0 }  # has its own area x hours limit; numbers unknown, the server's 400 text is shown
 licence_text = "ECMWF IFS, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 [[model]]
@@ -142,6 +171,9 @@ fields = 12  # not measured: assumed like ecmwf0p25 so the estimate errs high
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "DWD ICON, CC BY 4.0, via grib.bosun.io, community server, best effort"
 group = "wind"
+gives = ["wind", "gust", "pressure", "rain"]
+cycle_h = 12
+post_h = 12
 community = true
 
 # Currents group. No official fallback in 1.0 (spec 3.2).
@@ -160,6 +192,9 @@ fields = 2
 area_limits = { max_sq_deg_72h = 20000.0 }  # has its own area x hours limit; numbers unknown, the server's 400 text is shown
 licence_text = "Generated using E.U. Copernicus Marine Service Information, via grib.bosun.io, community server, best effort"
 group = "currents"
+gives = ["current"]
+cycle_h = 24
+post_h = 24
 community = true
 
 [[model]]
@@ -176,6 +211,9 @@ fields = 2
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "NOAA RTOFS, via grib.bosun.io, community server, best effort"
 group = "currents"
+gives = ["current"]
+cycle_h = 24
+post_h = 24
 community = true
 
 [[model]]
@@ -192,4 +230,7 @@ fields = 2
 area_limits = { max_sq_deg_72h = 20000.0 }
 licence_text = "NOAA RTOFS, via grib.bosun.io, community server, best effort"
 group = "currents"
+gives = ["current"]
+cycle_h = 24
+post_h = 24
 community = true

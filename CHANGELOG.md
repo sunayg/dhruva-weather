@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+- Another plugin, such as one that plans a route, can now offer a Weather
+  download where it needs one. Nothing is downloaded until you press.
+- A download that puts nothing on the chart, or no wind, now ends as not
+  done, with "Saved, not on chart".
+- "Up to date" also puts the saved forecast back on the chart if it had gone.
 - Get forecast stays open until the forecast is on its way. With no internet
   it says so in the form and keeps what was chosen. If the form is still open
   after a download, another forecast can be got at once.

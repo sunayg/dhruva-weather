@@ -32,6 +32,18 @@ pub enum Group {
     Currents,
 }
 
+/// Something a download can have that the plugin shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quantity {
+    Wind,
+    Gust,
+    Pressure,
+    Rain,
+    Waves,
+    Current,
+}
+
 /// Size limits the server enforces.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct AreaLimits {
@@ -67,8 +79,25 @@ pub struct Model {
     /// What to show next to the model: provider, licence and "via grib.bosun.io".
     pub licence_text: String,
     pub group: Group,
+    /// What a download has.
+    pub gives: Vec<Quantity>,
+    /// Hours between runs, from 00 UTC.
+    pub cycle_h: u32,
+    /// Hours after a run starts until the server can be expected to have it.
+    pub post_h: u32,
     /// True for models from a community server ("best effort").
     pub community: bool,
+}
+
+impl Model {
+    /// The start of the newest run the server can be expected to have at
+    /// `now_ms`, UTC ms. A newer one may be there.
+    pub fn expected_run_ms(&self, now_ms: i64) -> i64 {
+        const HOUR_MS: i64 = 3_600_000;
+        let cycle = i64::from(self.cycle_h.max(1)) * HOUR_MS;
+        let posted = now_ms.saturating_sub(i64::from(self.post_h) * HOUR_MS);
+        posted.div_euclid(cycle).saturating_mul(cycle)
+    }
 }
 
 #[derive(Deserialize)]
@@ -104,5 +133,39 @@ impl Catalogue {
     /// One model by id.
     pub fn get(&self, id: &str) -> Option<&Model> {
         self.models.iter().find(|m| m.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR_MS: i64 = 3_600_000;
+
+    #[test]
+    fn every_model_says_what_it_gives() {
+        for m in Catalogue::builtin().models() {
+            let main = match m.group {
+                Group::Wind => Quantity::Wind,
+                Group::Currents => Quantity::Current,
+            };
+            assert!(m.gives.contains(&main), "{}", m.id);
+            assert!(m.cycle_h > 0, "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn the_expected_run_is_one_that_has_been_posted() {
+        let cat = Catalogue::builtin();
+        let day = 20_000 * 24 * HOUR_MS;
+        let gfs = cat.get("gfs").unwrap();
+        // 06:00 is posted by 12:00, not before.
+        assert_eq!(gfs.expected_run_ms(day + 12 * HOUR_MS), day + 6 * HOUR_MS);
+        assert_eq!(gfs.expected_run_ms(day + 12 * HOUR_MS - 1), day);
+        let smoc = cat.get("smoc0p083").unwrap();
+        assert_eq!(smoc.expected_run_ms(day + HOUR_MS), day - 24 * HOUR_MS);
+        // No overflow.
+        let _ = gfs.expected_run_ms(i64::MIN);
+        let _ = gfs.expected_run_ms(i64::MAX);
     }
 }
