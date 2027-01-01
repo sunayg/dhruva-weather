@@ -59,7 +59,7 @@ pub fn offers() -> Offers {
         wants: vec![
             EventKind::FieldsChanged,
             EventKind::ChartTime,
-            EventKind::ForecastAsked,
+            EventKind::SupplyAsked,
         ],
     }
 }

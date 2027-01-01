@@ -11,7 +11,7 @@ use crate::grids::MAX_FIELD_BYTES;
 use crate::offers;
 use crate::panel::{self, WIND_ORDER};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldQuantity as Asked;
-use dhruva_plugin_sdk::dhruva::plugin::forecasts::{Offer, Want};
+use dhruva_plugin_sdk::dhruva::plugin::supply::{Offer, Want};
 use sources::{Area, Model, ParamSet, Quantity, Server, decoded_size, estimate_bytes};
 use std::collections::BTreeSet;
 

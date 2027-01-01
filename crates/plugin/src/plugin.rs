@@ -17,9 +17,9 @@ use crate::store::{self, Store, StoreError};
 use crate::view::{Field, Look, View, needs_show, show_list};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldMeta;
 use dhruva_plugin_sdk::dhruva::plugin::fields::{FieldLook, FieldShow};
-use dhruva_plugin_sdk::dhruva::plugin::forecast_events::ForecastEvent;
-use dhruva_plugin_sdk::dhruva::plugin::forecasts;
 use dhruva_plugin_sdk::dhruva::plugin::storage as raw;
+use dhruva_plugin_sdk::dhruva::plugin::supply;
+use dhruva_plugin_sdk::dhruva::plugin::supply_events::SupplyEvent;
 use dhruva_plugin_sdk::prelude::*;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -903,7 +903,7 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
 
 /// Answers another plugin's ask at once, from what is already known. Nothing
 /// of the panel or the settings changes.
-fn answer_ask(number: u64, want: &forecasts::Want) {
+fn answer_ask(number: u64, want: &supply::Want) {
     let network = STATE.with(|s| s.borrow().network);
     let last = load_last();
     let held = STATE.with(|s| {
@@ -918,10 +918,10 @@ fn answer_ask(number: u64, want: &forecasts::Want) {
         network,
         held,
     );
-    if let Err(e) = forecasts::answer(number, &offers) {
+    if let Err(e) = supply::answer(number, &offers) {
         warn(format!("Cannot offer a forecast: {e:?}"));
         // Still an answer, so the asker is not left waiting.
-        let _ = forecasts::answer(number, &[]);
+        let _ = supply::answer(number, &[]);
     }
 }
 
@@ -1000,13 +1000,13 @@ impl TimeGuest for Weather {
     }
 }
 
-impl ForecastGuest for Weather {
+impl SupplyGuest for Weather {
     // Weather only supplies: the other events are for a plugin that asks.
-    fn on_forecast_event(e: ForecastEvent) {
-        if let ForecastEvent::Asked((number, want)) = e {
+    fn on_supply_event(e: SupplyEvent) {
+        if let SupplyEvent::Asked((number, want)) = e {
             answer_ask(number, &want);
         }
     }
 }
 
-dhruva_plugin_sdk::export_plugin_with_time_and_forecasts!(Weather);
+dhruva_plugin_sdk::export_plugin_with_time_and_supply!(Weather);

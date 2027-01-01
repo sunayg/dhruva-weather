@@ -12,13 +12,13 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Pinned to one dhruva-nav commit. Move the rev when the plugin API moves.
-dhruva-plugin-sdk = { git = "https://github.com/sunayg/dhruva-nav", rev = "e140b12cb2096e91ffdbd347c934ff9c8971af0c" }
+dhruva-plugin-sdk = { git = "https://github.com/sunayg/dhruva-nav", rev = "edbf3dd767d296a706bf004f24219dc8a457d859" }
 grib = { path = "../grib" }
 sources = { path = "../sources" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-dhruva-plugin-testkit = { git = "https://github.com/sunayg/dhruva-nav", rev = "e140b12cb2096e91ffdbd347c934ff9c8971af0c" }
+dhruva-plugin-testkit = { git = "https://github.com/sunayg/dhruva-nav", rev = "edbf3dd767d296a706bf004f24219dc8a457d859" }
 toml = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

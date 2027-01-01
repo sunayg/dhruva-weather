@@ -4,7 +4,7 @@
 
 use dhruva_plugin_testkit::protocol::{EventKind, Value};
 use dhruva_plugin_testkit::{
-    Bbox, FieldQuantity, ForecastOffer, ForecastWant, Kit, KitBuilder, Permission,
+    Bbox, FieldQuantity, Kit, KitBuilder, Permission, SupplyOffer, SupplyWant,
 };
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,10 +28,10 @@ fn plugin() -> KitBuilder {
 }
 
 /// From now (the plugin reads the real clock) for `days`.
-fn want(days: i64) -> ForecastWant {
+fn want(days: i64) -> SupplyWant {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let now = i64::try_from(now.as_millis()).unwrap();
-    ForecastWant {
+    SupplyWant {
         area: Bbox {
             south_deg: 44.0,
             north_deg: 46.0,
@@ -44,8 +44,8 @@ fn want(days: i64) -> ForecastWant {
     }
 }
 
-fn ask(kit: &mut Kit, days: i64) -> Vec<ForecastOffer> {
-    kit.ask_forecast(want(days))
+fn ask(kit: &mut Kit, days: i64) -> Vec<SupplyOffer> {
+    kit.ask_supply(want(days))
         .expect("the ask is handled")
         .expect("an answer, also an empty one")
 }
@@ -53,7 +53,7 @@ fn ask(kit: &mut Kit, days: i64) -> Vec<ForecastOffer> {
 #[test]
 fn an_ask_is_answered_without_network_and_changes_nothing() {
     let mut kit = plugin().permissions(ALL).start().expect("starts");
-    assert!(kit.offers().wants.contains(&EventKind::ForecastAsked));
+    assert!(kit.offers().wants.contains(&EventKind::SupplyAsked));
     let panels = |kit: &Kit| ["main", "get", "what", "here"].map(|p| format!("{:?}", kit.panel(p)));
     let before = panels(&kit);
     let offers = ask(&mut kit, 1);
@@ -68,7 +68,7 @@ fn an_ask_is_answered_without_network_and_changes_nothing() {
     let mut far = want(1);
     far.from_ms += 30 * DAY_MS;
     far.to_ms += 31 * DAY_MS;
-    assert_eq!(kit.ask_forecast(far).unwrap().map(|o| o.len()), Some(0));
+    assert_eq!(kit.ask_supply(far).unwrap().map(|o| o.len()), Some(0));
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn without_the_network_permission_the_answer_is_empty() {
 }
 
 /// The job of an offer, run as the engine runs it.
-fn get(kit: &mut Kit, job: u64, o: &ForecastOffer) -> Result<String, String> {
+fn get(kit: &mut Kit, job: u64, o: &SupplyOffer) -> Result<String, String> {
     let args: Vec<(&str, Value)> = o
         .args
         .iter()
@@ -94,7 +94,7 @@ fn get(kit: &mut Kit, job: u64, o: &ForecastOffer) -> Result<String, String> {
     }
 }
 
-fn ecmwf(offers: &[ForecastOffer]) -> ForecastOffer {
+fn ecmwf(offers: &[SupplyOffer]) -> SupplyOffer {
     offers
         .iter()
         .find(|o| o.title == "ECMWF 2 days")

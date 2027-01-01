@@ -112,7 +112,7 @@ fn offers_jobs_and_settings() {
         [
             EventKind::FieldsChanged,
             EventKind::ChartTime,
-            EventKind::ForecastAsked
+            EventKind::SupplyAsked
         ]
     );
 
@@ -171,7 +171,7 @@ fn wasm_exports_dhruva_plugin_0_1_0() {
     let has = |line: &str| wit.lines().any(|l| l.trim() == line);
     assert!(has("export dhruva:plugin/guest@0.2.0;"), "{wit}");
     assert!(has("export dhruva:plugin/time-guest@0.2.0;"), "{wit}");
-    assert!(has("export dhruva:plugin/forecast-guest@0.2.0;"), "{wit}");
+    assert!(has("export dhruva:plugin/supply-guest@0.2.0;"), "{wit}");
     assert!(has("import dhruva:plugin/types@0.2.0;"), "{wit}");
     assert!(has("import dhruva:plugin/ui@0.2.0;"), "{wit}");
     // Nothing from another version of the package.
