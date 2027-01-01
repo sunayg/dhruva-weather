@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- **Open file** no longer calls a very large file damaged, such as world-wide
+  wind for many days. It says "Too much in this file" and to try a smaller
+  area or fewer days. If part of it opens, it says the rest was left out for
+  that reason. A download says the same.
 - Another plugin, such as one that plans a route, can now offer a Weather
   download where it needs one. Nothing is downloaded until you press.
 - A download that puts nothing on the chart, or no wind, now ends as not

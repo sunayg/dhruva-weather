@@ -209,6 +209,57 @@ fn file_with_bad_messages_loads_good_and_names_bad() {
     assert!(got.contains(&"PressureMslPa".to_string()), "{got:?}");
 }
 
+/// 10 m wind over the world at 0.25 degrees, as constant fields.
+fn world_wind(steps: u32) -> Vec<Msg> {
+    let world = |m: Msg| m.grid(1440, 721, -90.0, 0.0, 90.0, 359.75).constant(5.0);
+    (0..steps)
+        .flat_map(|t| {
+            [
+                world(Msg::u(3 * t, Vec::new())),
+                world(Msg::v(3 * t, Vec::new())),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn a_very_large_file_is_called_too_large() {
+    // 13 steps are over the reader's values, 11 over one field's bytes.
+    for steps in [13, 11] {
+        let mut kit = plugin()
+            .picked_file("world.grb2", file(&world_wind(steps)))
+            .start()
+            .expect("the plugin starts");
+        let r = line(kit.job(1, "open-file", &[]));
+        assert_eq!(r, Err("Too much in this file".to_string()), "{steps}");
+        assert_eq!(
+            said(&kit),
+            ["Too much in this file. Try a smaller area or fewer days"],
+            "{steps}"
+        );
+        assert!(kit.published_fields().is_empty());
+    }
+}
+
+#[test]
+fn what_fits_of_a_very_large_file_opens_and_says_what_happened() {
+    let mut msgs = vec![Msg::new(0, 3, 1, 0, vec![1.0; 6]).at_level(101, 0)];
+    msgs.extend(world_wind(13));
+    let mut kit = plugin()
+        .picked_file("world.grb2", file(&msgs))
+        .start()
+        .expect("the plugin starts");
+    let r = line(kit.job(1, "open-file", &[]));
+    assert_eq!(r, Ok("Opened: pressure".to_string()));
+    assert_eq!(
+        said(&kit),
+        [
+            "Opened: pressure",
+            "Some left out: too much in this file. Try a smaller area or fewer days"
+        ]
+    );
+}
+
 #[test]
 fn antimeridian_file_publishes_two_parts() {
     // 170..190 east in 5 degree steps: five columns, 180 is the third.
@@ -391,7 +442,7 @@ fn wind_file(columns: u32, rows: u32, hours: u32) -> Vec<u8> {
 }
 
 #[test]
-fn a_field_too_big_to_keep_is_named_and_the_plugin_stays_up() {
+fn a_field_too_big_to_keep_is_too_much_and_the_plugin_stays_up() {
     // The reviewer's probe: wind on 1400 x 700 points, 11 steps, 86 MB of
     // values. It used to run the plugin out of memory.
     let dir = Scratch::new("toobig");
@@ -402,9 +453,11 @@ fn a_field_too_big_to_keep_is_named_and_the_plugin_stays_up() {
         .expect("the plugin starts");
     let why = line(kit.job(1, "open-file", &[])).unwrap_err();
     assert!(!why.is_empty(), "the job fails with a reason");
-    // The panel names what could not be kept.
-    let said = said(&kit);
-    assert!(said.contains(&"Unreadable: Wind".to_string()), "{said:?}");
+    // Too big to keep is not damage, and nothing is called unreadable.
+    assert_eq!(
+        said(&kit),
+        ["Too much in this file. Try a smaller area or fewer days"]
+    );
     assert!(kit.published_fields().is_empty());
     assert!(
         files_under(&dir.0).is_empty(),

@@ -11,7 +11,9 @@
 //! widgets already show (the area widget says "Not set" itself, a slider
 //! shows its value).
 
-use crate::datasets::{Asked, DatasetIndex, Listing, MB, Saved, SavedRequest, keep_check};
+use crate::datasets::{
+    self, Asked, DatasetIndex, LeftOut, Listing, MB, Saved, SavedRequest, keep_check,
+};
 use crate::download::{self, GFS_MODEL};
 use crate::offers;
 use crate::settings::Settings;
@@ -886,17 +888,25 @@ fn list(j: &Json, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// "Not shown: …" and "Unreadable: …", for a file or a download that has them.
+/// "Not shown: …", what was left out for its size and "Unreadable: …", for a
+/// file or a download that has them.
 fn extra_lines(j: &Json) -> Vec<(Tone, String)> {
     let mut out = Vec::new();
     let not_shown = plain_names(&list(j, "not_shown"));
     if !not_shown.is_empty() {
         out.push((Tone::Info, format!("Not shown: {}", not_shown.join(", "))));
     }
-    let bad: Vec<String> = j["bad"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|b| s(b, "name")).collect())
-        .unwrap_or_default();
+    let why = |b: &Json| datasets::left_out(b["reason"].as_str().unwrap_or_default());
+    let all = || j["bad"].as_array().into_iter().flatten();
+    // A limit takes halves of pairs with it: those are not damage.
+    let too_much = all().any(|b| why(b) == LeftOut::ForSize);
+    if too_much {
+        out.push((Tone::Warn, datasets::LEFT_OUT.to_string()));
+    }
+    let bad: Vec<String> = all()
+        .filter(|b| !too_much || why(b) == LeftOut::Other)
+        .filter_map(|b| s(b, "name"))
+        .collect();
     if !bad.is_empty() {
         out.push((Tone::Warn, format!("Unreadable: {}", unreadable(&bad))));
     }

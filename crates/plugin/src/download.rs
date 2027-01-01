@@ -25,8 +25,9 @@
 //! person may see is a short phrase.
 
 use crate::datasets::{
-    self, Bad, DatasetIndex, DatasetWriter, Fnv, GRIB_UNPACK_LIMIT, Listing, MAX_FILE_BYTES, MB,
-    NewDataset, Offer, SavedRequest, SavedState, part_number, part_path, put_on_chart,
+    self, Bad, DatasetIndex, DatasetWriter, Fnv, GRIB_UNPACK_LIMIT, LeftOut, Listing,
+    MAX_FILE_BYTES, MB, NewDataset, Offer, SavedRequest, SavedState, part_number, part_path,
+    put_on_chart,
 };
 use crate::grids;
 use crate::offers;
@@ -658,6 +659,7 @@ pub fn is_plain_failure(why: &str) -> bool {
     why == NO_INTERNET
         || why == datasets::FILE_DAMAGED
         || why == datasets::NO_WEATHER
+        || why == datasets::TOO_MUCH
         || is_no_answer(why)
         || why.ends_with(SIGN_IN)
         || why.ends_with(BUSY_SERVER)
@@ -1438,8 +1440,16 @@ fn finish<S: Store, F: FieldSink>(
         }
         let _ = store.remove(&datasets::file_path(id));
         let _ = store.remove(&datasets::request_path(id));
-        let mut r = fail(&task.damaged(), false);
-        r.bad = bad;
+        let too_much = bad
+            .iter()
+            .any(|b| datasets::left_out(&b.reason) == LeftOut::ForSize);
+        let mut r = if too_much {
+            fail(datasets::TOO_MUCH, false)
+        } else {
+            let mut r = fail(&task.damaged(), false);
+            r.bad = bad;
+            r
+        };
         r.not_shown = not_shown;
         return r;
     }
@@ -1849,6 +1859,33 @@ mod tests {
         let progress = rig.job.progress.borrow();
         let last_steps = progress.iter().rfind(|t| t.ends_with("steps")).unwrap();
         assert_eq!(last_steps.as_str(), "41 of 41 steps");
+    }
+
+    #[test]
+    fn a_reply_too_large_to_open_is_not_called_damaged() {
+        let rig = Rig::new();
+        let a = args("gfs");
+        // 13 steps of wind over the world, in place of the small box.
+        let world = |m: Msg| m.grid(1440, 721, -90.0, 0.0, 90.0, 359.75).constant(5.0);
+        let big: Vec<Msg> = (0..13)
+            .flat_map(|t| {
+                [
+                    world(Msg::u(3 * t, Vec::new())),
+                    world(Msg::v(3 * t, Vec::new())),
+                ]
+            })
+            .collect();
+        let mut net = nomads_net(&rig.store, rig.log.clone(), &a, RUN);
+        for f in fetches(&a, RUN) {
+            net.routes
+                .insert(f.url, VecDeque::from([Reply::Ok(200, file(&big))]));
+        }
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Failed, "{r:?}");
+        assert_eq!(reason(&r), datasets::TOO_MUCH, "{r:?}");
+        assert!(r.bad.is_empty(), "{:?}", r.bad);
+        // Nothing is left to resume: it would be the same again.
+        assert!(rig.names().is_empty(), "{:?}", rig.names());
     }
 
     #[test]
