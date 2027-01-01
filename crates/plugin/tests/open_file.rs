@@ -10,7 +10,7 @@ use dhruva_plugin_testkit::protocol::Value;
 use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission, PublishedField};
 use std::path::{Path, PathBuf};
 
-#[path = "../../grib/tests/common/mod.rs"]
+#[path = "common/grib.rs"]
 mod common;
 use common::{Msg, file};
 

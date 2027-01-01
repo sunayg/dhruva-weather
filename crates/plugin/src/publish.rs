@@ -3,7 +3,7 @@
 //! take, and what to do when the field store says it is full.
 //!
 //! Nothing here decodes a GRIB file. A field is read from `grids.bin` as
-//! stored (see `grids.rs`) and handed to the field store as it is.
+//! stored (see `grib::grids`) and handed to the field store as it is.
 
 use crate::datasets::{self, Bad, DatasetIndex, FieldEntry};
 use crate::grids::{self, PubField, Quantity};

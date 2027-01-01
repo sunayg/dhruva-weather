@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! datasets/<id>/file.grib    the file as it was (a download, or the opened file)
-//! datasets/<id>/grids.bin    its fields, ready to publish (see grids.rs)
+//! datasets/<id>/grids.bin    its fields, ready to publish (see `grib::grids`)
 //! datasets/<id>/index.json   what is in them (written last: a folder without
 //!                            one is an unfinished dataset)
 //! ```

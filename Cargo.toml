@@ -1,8 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/grib", "crates/sources", "crates/plugin"]
-# Needs a nightly compiler; CI runs it (see .github/workflows/ci.yml).
-exclude = ["crates/grib/fuzz"]
+members = ["crates/sources", "crates/plugin"]
 
 [workspace.package]
 edition = "2024"

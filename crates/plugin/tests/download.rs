@@ -16,7 +16,7 @@ use dhruva_plugin_testkit::{CallError, Kit, KitBuilder, Permission};
 use sources::{Area, Catalogue, ParamSet, Request, RunInfo, plan};
 use std::path::PathBuf;
 
-#[path = "../../grib/tests/common/mod.rs"]
+#[path = "common/grib.rs"]
 mod common;
 use common::{Msg, file};
 
