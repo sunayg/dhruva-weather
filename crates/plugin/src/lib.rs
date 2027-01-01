@@ -10,7 +10,6 @@ pub mod ask;
 pub mod chart;
 pub mod datasets;
 pub mod download;
-pub mod grids;
 pub mod offers;
 pub mod panel;
 pub mod publish;
@@ -18,12 +17,14 @@ pub mod settings;
 pub mod store;
 pub mod view;
 
+pub use grib::grids;
+
 #[cfg(test)]
 mod testing;
 
-/// A small GRIB encoder from the reader's tests, for building step files.
+/// A small GRIB encoder, for building step files in tests.
 #[cfg(test)]
-#[path = "../../grib/tests/common/mod.rs"]
+#[path = "../tests/common/grib.rs"]
 mod grib_common;
 
 #[cfg(target_arch = "wasm32")]

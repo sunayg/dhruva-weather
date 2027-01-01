@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! datasets/<id>/file.grib    the file as it was (a download, or the opened file)
-//! datasets/<id>/grids.bin    its fields, ready to publish (see grids.rs)
+//! datasets/<id>/grids.bin    its fields, ready to publish (see `grib::grids`)
 //! datasets/<id>/index.json   what is in them (written last: a folder without
 //!                            one is an unfinished dataset)
 //! ```
@@ -140,6 +140,11 @@ pub struct SavedRequest {
 
 /// An opened file that cannot be read.
 pub const FILE_DAMAGED: &str = "This file is damaged";
+/// Nothing of a file can be opened because of a size limit: its advice is
+/// what will open.
+pub const TOO_MUCH: &str = "Too much in this file. Try a smaller area or fewer days";
+/// Part of a file was opened; the rest is over a size limit.
+pub const LEFT_OUT: &str = "Some left out: too much in this file. Try a smaller area or fewer days";
 /// An opened file with nothing we show.
 pub const NO_WEATHER: &str = "No weather in this file that Dhruva can show";
 
@@ -147,6 +152,42 @@ pub const NO_WEATHER: &str = "No weather in this file that Dhruva can show";
 pub const READ_FAILED: &str = "Cannot read file";
 pub const SAVE_FAILED: &str = "Cannot save";
 pub const CHART_REMOVE_FAILED: &str = "Cannot remove from chart";
+
+/// Why the reader (or `grids`) left something out, as far as it matters here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftOut {
+    /// It is over a size limit.
+    ForSize,
+    /// A U or a V with no partner. When a limit was also reached, the limit
+    /// took the partner.
+    HalfPair,
+    Other,
+}
+
+/// The reader says why only in words. Every match on them is here, with a
+/// test that provokes the reader's own words.
+pub fn left_out(reason: &str) -> LeftOut {
+    const SIZE: [&str; 7] = [
+        // the values in all of the file
+        "too large to show at once",
+        // the points of one grid
+        "points, which is too big",
+        "output grid would have",
+        // the bytes after unpacking
+        "once unpacked",
+        // one field's points, steps and bytes
+        "too many points",
+        "time steps; the most",
+        "too big to keep",
+    ];
+    if SIZE.iter().any(|words| reason.contains(words)) {
+        LeftOut::ForSize
+    } else if reason.starts_with("has no matching ") {
+        LeftOut::HalfPair
+    } else {
+        LeftOut::Other
+    }
+}
 
 /// `index.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -909,21 +950,14 @@ pub fn open_file<S: Store, F: FieldSink>(
         let mut bad: Vec<Bad> = skipped
             .iter()
             .map(|e| {
-                if e.reason.starts_with("the file cannot be opened") {
-                    let reason = if e.reason.contains("once unpacked") {
-                        format!("over {} MB unpacked", GRIB_UNPACK_LIMIT >> 20)
-                    } else {
-                        e.reason.clone()
-                    };
-                    Bad {
-                        name: name.clone(),
-                        reason,
-                    }
+                let name = if e.reason.starts_with("the file cannot be opened") {
+                    name.clone()
                 } else {
-                    Bad {
-                        name: format!("message {}", e.index + 1),
-                        reason: e.reason.clone(),
-                    }
+                    format!("message {}", e.index + 1)
+                };
+                Bad {
+                    name,
+                    reason: e.reason.clone(),
                 }
             })
             .collect();
@@ -958,8 +992,11 @@ pub fn open_file<S: Store, F: FieldSink>(
                     reason: "no GRIB messages were found in it".to_string(),
                 });
             }
-            let why = if bad.iter().any(|b| b.reason.ends_with("unpacked")) {
-                "File too big to open"
+            // A limit explains the rest: what it cut short looks damaged.
+            let too_much = bad.iter().any(|b| left_out(&b.reason) == LeftOut::ForSize);
+            let why = if too_much {
+                bad.clear();
+                TOO_MUCH
             } else if damaged {
                 FILE_DAMAGED
             } else {
@@ -1641,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zip_that_unpacks_past_the_limit_is_refused_by_name() {
+    fn a_zip_that_unpacks_past_the_limit_is_too_much() {
         use std::io::Write;
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         e.write_all(&vec![0u8; GRIB_UNPACK_LIMIT + 1]).unwrap();
@@ -1656,14 +1693,181 @@ mod tests {
             200.0,
         );
         assert_eq!(r.status, Status::Failed, "{r:?}");
-        assert_eq!(r.bad.len(), 1, "{r:?}");
-        assert_eq!(r.bad[0].name, "zeros.grb2.gz");
-        assert!(r.bad[0].reason.contains("64 MB"), "{:?}", r.bad);
+        assert_eq!(r.reason.as_deref(), Some(TOO_MUCH), "{r:?}");
+        assert!(r.bad.is_empty(), "{r:?}");
         assert!(
             store.names().is_empty(),
             "nothing is kept: {:?}",
             store.names()
         );
+    }
+
+    /// 10 m wind over the world at 0.25 degrees: 1,038,240 points, two
+    /// messages a step. Constant, so the file is a few kilobytes.
+    fn world_wind(steps: u32) -> Vec<crate::grib_common::Msg> {
+        use crate::grib_common::Msg;
+        let world = |m: Msg| m.grid(1440, 721, -90.0, 0.0, 90.0, 359.75).constant(5.0);
+        (0..steps)
+            .flat_map(|t| {
+                [
+                    world(Msg::u(3 * t, Vec::new())),
+                    world(Msg::v(3 * t, Vec::new())),
+                ]
+            })
+            .collect()
+    }
+
+    /// A message with a packing the reader does not take.
+    fn broken() -> crate::grib_common::Msg {
+        let mut m = crate::grib_common::Msg::new(0, 3, 1, 0, vec![1.0; 6]).at_level(101, 0);
+        m.packing = 41;
+        m
+    }
+
+    /// Opens `msgs` and checks that nothing of it was kept.
+    fn refused(msgs: &[crate::grib_common::Msg]) -> OpenResult {
+        let store = MemStore::default();
+        let mut sink = FakeSink::default();
+        let bytes = crate::grib_common::file(msgs);
+        let r = open(
+            &store,
+            &mut sink,
+            &src("big.grb2", bytes),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(r.status, Status::Failed);
+        assert!(store.names().is_empty(), "{:?}", store.names());
+        assert!(sink.fields.is_empty());
+        r
+    }
+
+    #[test]
+    fn more_values_than_the_reader_keeps_is_too_much_not_damage() {
+        // 13 steps: 27 million values.
+        let r = refused(&world_wind(13));
+        assert_eq!(r.reason.as_deref(), Some(TOO_MUCH), "{r:?}");
+        assert!(r.bad.is_empty(), "no message numbers: {:?}", r.bad);
+    }
+
+    #[test]
+    fn a_field_too_big_to_keep_is_too_much_not_damage() {
+        // 11 steps: under the reader's limit, but 91 MB of wind.
+        let r = refused(&world_wind(11));
+        assert_eq!(r.reason.as_deref(), Some(TOO_MUCH), "{r:?}");
+        assert!(r.bad.is_empty(), "{:?}", r.bad);
+    }
+
+    #[test]
+    fn a_file_both_damaged_and_too_large_is_too_much() {
+        let mut msgs = vec![broken()];
+        msgs.extend(world_wind(13));
+        let r = refused(&msgs);
+        assert_eq!(r.reason.as_deref(), Some(TOO_MUCH), "{r:?}");
+        assert!(r.bad.is_empty(), "{:?}", r.bad);
+        // The damage alone is still damage.
+        let r = refused(&[broken()]);
+        assert_eq!(r.reason.as_deref(), Some(FILE_DAMAGED), "{r:?}");
+        assert!(!r.bad.is_empty());
+    }
+
+    #[test]
+    fn what_fits_of_a_too_large_file_is_opened() {
+        use crate::grib_common::Msg;
+        let mut msgs = vec![Msg::new(0, 3, 1, 0, vec![1.0; 6]).at_level(101, 0)];
+        msgs.extend(world_wind(13));
+        let store = MemStore::default();
+        let r = open(
+            &store,
+            &mut FakeSink::default(),
+            &src("big.grb2", crate::grib_common::file(&msgs)),
+            &BTreeSet::new(),
+            200.0,
+        );
+        assert_eq!(r.status, Status::Opened, "{r:?}");
+        assert_eq!(r.on_chart.len(), 1, "{r:?}");
+        // The wind is there to say why it is not on the chart.
+        assert!(
+            r.bad
+                .iter()
+                .any(|b| left_out(&b.reason) == LeftOut::ForSize),
+            "{:?}",
+            r.bad
+        );
+    }
+
+    /// The reader says why only in words: these are its own words, so a
+    /// changed text fails here.
+    #[test]
+    fn the_readers_reasons_are_told_apart() {
+        use crate::grib_common::{Msg, file};
+        let reasons = |msgs: &[Msg]| -> Vec<String> {
+            let r = grib::read_file(&file(msgs));
+            r.skipped.into_iter().map(|e| e.reason).collect()
+        };
+        let made = |msgs: &[Msg]| -> Vec<String> {
+            let (_, skipped) = grids::from_grib(&grib::read_file(&file(msgs)).fields);
+            skipped.into_iter().map(|s| s.reason).collect()
+        };
+        let one = |reasons: Vec<String>, want: LeftOut| {
+            assert!(!reasons.is_empty(), "nothing was said for {want:?}");
+            for r in reasons {
+                assert_eq!(left_out(&r), want, "{r}");
+            }
+        };
+
+        // The values of the whole file; the U left without its V.
+        let said = reasons(&world_wind(12));
+        for want in [LeftOut::ForSize, LeftOut::HalfPair] {
+            assert!(said.iter().any(|r| left_out(r) == want), "{said:?}");
+        }
+        assert!(said.iter().all(|r| left_out(r) != LeftOut::Other));
+        // One grid over the reader's points.
+        let huge = Msg::u(0, Vec::new())
+            .grid(10_000, 5_001, -50.0, 0.0, 50.0, 99.99)
+            .constant(1.0);
+        one(reasons(&[huge]), LeftOut::ForSize);
+        // Unpacked.
+        let r = grib::read_file_with_limit(&file(&world_wind(1)), 10);
+        one(
+            r.skipped.into_iter().map(|e| e.reason).collect(),
+            LeftOut::ForSize,
+        );
+        // The bytes of one field.
+        one(made(&world_wind(6)), LeftOut::ForSize);
+        // The points of one field.
+        let wide = Msg::new(0, 3, 1, 0, Vec::new())
+            .at_level(101, 0)
+            .grid(2_001, 2_000, -50.0, 0.0, 50.0, 100.0)
+            .constant(1.0);
+        one(made(&[wide]), LeftOut::ForSize);
+        // The time steps of one field.
+        let long: Vec<Msg> = (0..242)
+            .map(|h| Msg::new(0, 3, 1, h, vec![1.0; 6]).at_level(101, 0))
+            .collect();
+        one(made(&long), LeftOut::ForSize);
+        // A Gaussian grid whose regular form is too big: two rows, one
+        // very long and one of a single point.
+        let long_row = 25_000_001;
+        let grid = grib::GridDef::Gaussian {
+            ni: 0,
+            nj: 2,
+            lat1: 35.264_389_682_754_654,
+            lon1: 0.0,
+            lat2: -35.264_389_682_754_654,
+            lon2: 359.0,
+            di: 0.0,
+            n: 1,
+            scan: 0,
+            pl: Some(vec![long_row, 1]),
+        };
+        let values = vec![0.0; long_row as usize + 1];
+        one(
+            vec![grib::gaussian_to_latlon(&grid, &values).unwrap_err()],
+            LeftOut::ForSize,
+        );
+        // Damage is none of these.
+        one(reasons(&[broken()]), LeftOut::Other);
     }
 
     #[test]

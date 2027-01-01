@@ -3,7 +3,7 @@
 //! design, the presses and the ids.
 
 use super::*;
-use crate::datasets::{DatasetIndex, Listing, SavedRequest};
+use crate::datasets::{self, DatasetIndex, Listing, SavedRequest};
 use std::collections::HashSet;
 
 const NOW: i64 = 1_800_000_000_000; // a Thursday, UTC
@@ -539,6 +539,71 @@ fn an_opened_file_names_what_is_shown_not_shown_and_unreadable() {
     assert_eq!(text_of(&t, "msg-0"), "Opened: wind, pressure, waves");
     assert_eq!(text_of(&t, "msg-1"), "Not shown: air temperature, humidity");
     assert_eq!(text_of(&t, "msg-2"), "Unreadable: messages 14, 15");
+}
+
+#[test]
+fn a_file_too_large_to_open_says_so_and_what_will_open() {
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"failed","reason":datasets::TOO_MUCH,"bad":[]}),
+    );
+    let t = tree(&st);
+    assert_eq!(
+        text_of(&t, "msg-0"),
+        "Too much in this file. Try a smaller area or fewer days"
+    );
+    assert!(!has(&t, "msg-1"));
+    assert_eq!(
+        job_line(
+            "open-file",
+            Ok(&json(serde_json::json!(
+            {"status":"failed","reason":datasets::TOO_MUCH})))
+        ),
+        Err("Too much in this file".to_string())
+    );
+    // The person still has the forecast they had.
+    assert!(download::is_plain_failure(datasets::TOO_MUCH));
+}
+
+#[test]
+fn what_was_left_out_for_size_is_not_called_unreadable() {
+    let size = "is part of a file too large to show at once (more than 24 million values in all)";
+    let half = "has no matching V component at 2026-12-21 00:00 UTC on the same grid";
+    let mut st = PanelState::default();
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[{"label":"Pressure"}],
+            "bad":[{"name":"message 23","reason":half},{"name":"message 24","reason":size},
+                   {"name":"Wind","reason":"is too big to keep (91 MB; the most is 48 MB)"}]}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-0"), "Opened: pressure");
+    assert_eq!(
+        text_of(&t, "msg-1"),
+        "Some left out: too much in this file. Try a smaller area or fewer days"
+    );
+    assert!(!has(&t, "msg-2"));
+    // What is damaged as well is still named.
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[{"label":"Pressure"}],
+            "bad":[{"name":"message 2","reason":"uses PNG packing (5.41), not supported"},
+                   {"name":"message 24","reason":size}]}),
+    );
+    let t = tree(&st);
+    assert_eq!(text_of(&t, "msg-2"), "Unreadable: messages 2");
+    // A half of a pair with no limit reached is damage.
+    ended(
+        &mut st,
+        "open-file",
+        serde_json::json!({"status":"opened","on_chart":[{"label":"Pressure"}],
+            "bad":[{"name":"message 3","reason":half}]}),
+    );
+    assert_eq!(text_of(&tree(&st), "msg-1"), "Unreadable: messages 3");
 }
 
 #[test]
