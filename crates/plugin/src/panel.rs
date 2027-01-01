@@ -107,7 +107,6 @@ pub mod text {
     pub const UP_TO_DATE: &str = "Up to date";
     pub const NO_OTHER_SOURCE: &str = "No other source";
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
-    pub const SOME_NOT_SHOWN: &str = "Some not shown";
     pub const NO_AGE: &str = "age not known";
     pub const CANT_START: &str = "Can't start";
     pub const STOPPED: &str = "Stopped";
@@ -1127,15 +1126,22 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
         let why = s(j, "reason").unwrap_or_else(|| "Failed".to_string());
         Err(download::chip_reason(&why))
     };
-    // Another plugin may wait for the forecast: the job is an error unless
-    // all of it is in the field store.
-    let some = |key: &str| j[key].as_array().is_some_and(|a| !a.is_empty());
+    // Another plugin may wait for the forecast: the job is an error when
+    // nothing of it is in the field store, or it has wind and that is not. A
+    // minor field that is not there is no error.
     let unpublished = || {
-        let none = j["on_chart"].as_array().is_some_and(Vec::is_empty);
-        if none {
+        let has = |key: &str, name: fn(&Json) -> &Json| {
+            j[key]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| name(x) == "Wind"))
+        };
+        let nothing = j["on_chart"].as_array().is_some_and(Vec::is_empty);
+        let wind_lost = !has("on_chart", |u| &u["label"])
+            && (has("not_on_chart", |u| &u["unit"]["label"])
+                || has("waiting", |u| &u["label"])
+                || has("bad", |b| &b["name"]));
+        if nothing || wind_lost {
             Err(text::SAVED_NOT_ON_CHART.to_string())
-        } else if some("not_on_chart") || some("waiting") {
-            Err(text::SOME_NOT_SHOWN.to_string())
         } else {
             Ok(())
         }

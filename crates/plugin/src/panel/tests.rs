@@ -1276,46 +1276,73 @@ fn a_finished_download_says_what_is_ready() {
     );
 }
 
-/// Another plugin may wait for the forecast: a job whose forecast is not all
-/// in the field store is not done.
+/// Another plugin may wait for the forecast: a job that left nothing, or no
+/// wind, in the field store is not done. A lost minor field is no error.
 #[test]
-fn a_download_that_is_not_all_published_is_an_error() {
-    let lost = serde_json::json!([{"unit":{"label":"Wave height"},"reason":"x"}]);
-    let waiting = serde_json::json!([{"label":"Wave height"}]);
+fn a_download_without_its_wind_in_the_store_is_an_error() {
+    let unit = |label: &str| serde_json::json!({ "label": label });
+    let lost = |label: &str| serde_json::json!({"unit":{"label":label},"reason":"x"});
+    let none = Vec::<serde_json::Value>::new;
     for status in ["done", "up-to-date"] {
-        for (on_chart, not_on_chart, waiting, why) in [
+        let ready = if status == "done" {
+            "GFS ready"
+        } else {
+            "Up to date"
+        };
+        let not_there = Err("Saved, not on chart".to_string());
+        for (on_chart, not_on_chart, waiting, bad, want) in [
+            // Minor fields refused, waiting or skipped.
             (
                 vec!["Wind"],
-                lost.clone(),
-                serde_json::json!([]),
-                "Some not shown",
+                vec!["Rain", "Gusts"],
+                none(),
+                none(),
+                Ok(ready.to_string()),
             ),
             (
                 vec!["Wind"],
-                serde_json::json!([]),
-                waiting.clone(),
-                "Some not shown",
+                vec![],
+                vec![unit("Pressure")],
+                none(),
+                Ok(ready.to_string()),
+            ),
+            // The wind.
+            (
+                vec!["Pressure"],
+                vec!["Wind"],
+                none(),
+                none(),
+                not_there.clone(),
             ),
             (
+                vec!["Pressure"],
                 vec![],
-                serde_json::json!([]),
-                waiting.clone(),
-                "Saved, not on chart",
+                vec![unit("Wind")],
+                none(),
+                not_there.clone(),
             ),
             (
+                vec!["Pressure"],
                 vec![],
-                serde_json::json!([]),
-                serde_json::json!([]),
-                "Saved, not on chart",
+                none(),
+                vec![serde_json::json!({"name":"Wind","reason":"too big"})],
+                not_there.clone(),
             ),
+            // Nothing at all.
+            (
+                vec![],
+                vec![],
+                vec![unit("Current")],
+                none(),
+                not_there.clone(),
+            ),
+            (vec![], vec![], none(), none(), not_there.clone()),
         ] {
-            let on_chart: Vec<_> = on_chart
-                .iter()
-                .map(|l| serde_json::json!({"label": l}))
-                .collect();
-            let j = serde_json::json!({"status":status,"name":"GFS","on_chart":on_chart,
-                "not_on_chart":not_on_chart,"waiting":waiting});
-            assert_eq!(line("download", j.clone()), Err(why.to_string()), "{j}");
+            let j = serde_json::json!({"status":status,"name":"GFS",
+                "on_chart": on_chart.into_iter().map(unit).collect::<Vec<_>>(),
+                "not_on_chart": not_on_chart.into_iter().map(lost).collect::<Vec<_>>(),
+                "waiting": waiting, "bad": bad});
+            assert_eq!(line("download", j.clone()), want, "{j}");
         }
     }
 }
