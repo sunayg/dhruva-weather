@@ -54,7 +54,12 @@ pub fn offers() -> Offers {
             ),
         ],
         settings_schema: Some(settings::SCHEMA.to_string()),
-        // Told when another plugin or the user drops or replaces a field.
-        wants: vec![EventKind::FieldsChanged, EventKind::ChartTime],
+        // Told when another plugin or the user drops or replaces a field, and
+        // asked when another plugin wants a forecast.
+        wants: vec![
+            EventKind::FieldsChanged,
+            EventKind::ChartTime,
+            EventKind::ForecastAsked,
+        ],
     }
 }

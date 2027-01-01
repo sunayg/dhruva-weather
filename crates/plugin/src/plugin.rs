@@ -5,6 +5,7 @@
 //! Here the host's calls are made to fit their small traits.
 
 use crate::area;
+use crate::ask;
 use crate::chart::{self, Outcome};
 use crate::datasets::{self, DatasetIndex, OpenCtx, OpenResult, PickedSource};
 use crate::download::{self, Deps, DownloadCtx, GapPacer};
@@ -16,6 +17,8 @@ use crate::store::{self, Store, StoreError};
 use crate::view::{Field, Look, View, needs_show, show_list};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldMeta;
 use dhruva_plugin_sdk::dhruva::plugin::fields::{FieldLook, FieldShow};
+use dhruva_plugin_sdk::dhruva::plugin::forecast_events::ForecastEvent;
+use dhruva_plugin_sdk::dhruva::plugin::forecasts;
 use dhruva_plugin_sdk::dhruva::plugin::storage as raw;
 use dhruva_plugin_sdk::prelude::*;
 use std::cell::RefCell;
@@ -171,6 +174,9 @@ struct State {
     /// The saved forecasts, as last read.
     saved: Vec<DatasetIndex>,
     /// The Which panel is asking about a delete.
+    delete_asking: bool,
+    /// The person lets the plugin use the network.
+    network: bool,
     /// A job is in this call: presses come to it while it waits.
     in_job: bool,
     /// The job that is ending brought a new forecast.
@@ -179,7 +185,6 @@ struct State {
     picked: bool,
     /// What `fields.show` was last given.
     last_shown: Option<Vec<crate::view::FieldShow>>,
-    delete_asking: bool,
     /// The models with no data left, as last shown.
     ended: Vec<String>,
     /// When the progress bar was last sent (on `Mono`), at most ten a second.
@@ -458,12 +463,16 @@ fn save_last(a: &download::DownloadArgs) {
     }
 }
 
+fn load_last() -> Option<Last> {
+    store::read_all(&HostStore, LAST_FILE)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
 /// The panel as it was: the last request, and a download to resume. Parts
 /// without a request (0.1) cannot be resumed and are dropped.
 fn restore_panel() {
-    let last: Option<Last> = store::read_all(&HostStore, LAST_FILE)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let last = load_last();
     let partial = match datasets::list_datasets(&HostStore) {
         Ok(l) => l.partial,
         Err(e) => return warn(format!("Cannot list the saved forecasts: {e}")),
@@ -890,10 +899,29 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
         .ok_or_else(|| format!("{} (argument \"dataset\")", offers::FORECAST_NEEDED))
 }
 
+/// Answers another plugin's ask at once, from what is already known. Nothing
+/// of the panel or the settings changes.
+fn answer_ask(number: u64, want: &forecasts::Want) {
+    let network = STATE.with(|s| s.borrow().network);
+    let last = load_last();
+    let offers = ask::offers(
+        want,
+        wall_ms(),
+        last.as_ref().map(|l| l.model.as_str()),
+        network,
+    );
+    if let Err(e) = forecasts::answer(number, &offers) {
+        warn(format!("Cannot offer a forecast: {e:?}"));
+        // Still an answer, so the asker is not left waiting.
+        let _ = forecasts::answer(number, &[]);
+    }
+}
+
 struct Weather;
 
 impl Guest for Weather {
-    fn init(_ctx: InitContext) -> Result<Offers, String> {
+    fn init(ctx: InitContext) -> Result<Offers, String> {
+        STATE.with(|s| s.borrow_mut().network = ctx.permissions.contains(&Permission::Network));
         publish_saved();
         // Best effort: a refusal is only logged.
         refresh_saved();
@@ -964,4 +992,13 @@ impl TimeGuest for Weather {
     }
 }
 
-dhruva_plugin_sdk::export_plugin_with_time!(Weather);
+impl ForecastGuest for Weather {
+    // Weather only supplies: the other events are for a plugin that asks.
+    fn on_forecast_event(e: ForecastEvent) {
+        if let ForecastEvent::Asked((number, want)) = e {
+            answer_ask(number, &want);
+        }
+    }
+}
+
+dhruva_plugin_sdk::export_plugin_with_time_and_forecasts!(Weather);
