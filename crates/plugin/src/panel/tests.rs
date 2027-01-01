@@ -1268,12 +1268,83 @@ fn a_finished_download_says_what_is_ready() {
             serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
                 "on_chart":[],"not_on_chart":[{"unit":{"label":"Wind"},"reason":"x"}]})
         ),
-        Ok("Saved, not on chart".to_string())
+        Err("Saved, not on chart".to_string())
     );
     assert_eq!(
         line("download", serde_json::json!({"status":"up-to-date"})),
         Ok("Up to date".to_string())
     );
+}
+
+/// Another plugin may wait for the forecast: a job that left nothing, or no
+/// wind, in the field store is not done. A lost minor field is no error.
+#[test]
+fn a_download_without_its_wind_in_the_store_is_an_error() {
+    let unit = |label: &str| serde_json::json!({ "label": label });
+    let lost = |label: &str| serde_json::json!({"unit":{"label":label},"reason":"x"});
+    let none = Vec::<serde_json::Value>::new;
+    for status in ["done", "up-to-date"] {
+        let ready = if status == "done" {
+            "GFS ready"
+        } else {
+            "Up to date"
+        };
+        let not_there = Err("Saved, not on chart".to_string());
+        for (on_chart, not_on_chart, waiting, bad, want) in [
+            // Minor fields refused, waiting or skipped.
+            (
+                vec!["Wind"],
+                vec!["Rain", "Gusts"],
+                none(),
+                none(),
+                Ok(ready.to_string()),
+            ),
+            (
+                vec!["Wind"],
+                vec![],
+                vec![unit("Pressure")],
+                none(),
+                Ok(ready.to_string()),
+            ),
+            // The wind.
+            (
+                vec!["Pressure"],
+                vec!["Wind"],
+                none(),
+                none(),
+                not_there.clone(),
+            ),
+            (
+                vec!["Pressure"],
+                vec![],
+                vec![unit("Wind")],
+                none(),
+                not_there.clone(),
+            ),
+            (
+                vec!["Pressure"],
+                vec![],
+                none(),
+                vec![serde_json::json!({"name":"Wind","reason":"too big"})],
+                not_there.clone(),
+            ),
+            // Nothing at all.
+            (
+                vec![],
+                vec![],
+                vec![unit("Current")],
+                none(),
+                not_there.clone(),
+            ),
+            (vec![], vec![], none(), none(), not_there.clone()),
+        ] {
+            let j = serde_json::json!({"status":status,"name":"GFS",
+                "on_chart": on_chart.into_iter().map(unit).collect::<Vec<_>>(),
+                "not_on_chart": not_on_chart.into_iter().map(lost).collect::<Vec<_>>(),
+                "waiting": waiting, "bad": bad});
+            assert_eq!(line("download", j.clone()), want, "{j}");
+        }
+    }
 }
 
 #[test]
@@ -1823,4 +1894,30 @@ fn the_buttons_that_start_a_download_close_the_form_once_it_is_on_its_way() {
     assert!(!hinted(&tree(&st), ids::OPEN_FILE));
     st.ask = Some(300.0);
     assert!(hinted(&tree(&st), ids::ASK_YES));
+}
+
+#[test]
+fn resume_after_a_job_the_panel_did_not_start_asks_for_that_job_again() {
+    let args = |model: &str| vec![("model".to_string(), Value::Text(model.to_string()))];
+    let mut st = PanelState::default();
+    st.started(1, "download", args("gfs"));
+    ended(&mut st, "download", serde_json::json!({"status":"done"}));
+    // Another plugin's press: the app starts the job, not the panel.
+    st.runs(2, args("ecmwf0p25"));
+    st.job_ended(
+        2,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"failed","reason":"No internet",
+            "steps_kept":1,"of":3,"run":"2026122100"}),
+        )),
+        download::catalogue(),
+    );
+    let resume = st.report().resume.clone().expect("can resume");
+    assert!(
+        resume
+            .iter()
+            .any(|(n, v)| n == "model" && matches!(v, Value::Text(t) if t == "ecmwf0p25")),
+        "{resume:?}"
+    );
 }

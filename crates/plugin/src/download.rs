@@ -30,7 +30,7 @@ use crate::datasets::{
 };
 use crate::grids;
 use crate::offers;
-use crate::publish::{Clock, FieldSink, Publisher, UnitInfo, Unplaced};
+use crate::publish::{self, Clock, FieldSink, Publisher, UnitInfo, Unplaced};
 use crate::store::{self, Appender, Store, StoreError};
 use dhruva_plugin_sdk::prelude::{HostError, Value};
 use serde::Serialize;
@@ -990,15 +990,15 @@ pub fn server_name(model: &str) -> String {
 }
 
 /// The newest run saved for this model and request.
-fn newest_saved_run(listing: &Listing, model: &str, hash: &str) -> Option<i64> {
+fn newest_saved<'a>(listing: &'a Listing, model: &str, hash: &str) -> Option<&'a DatasetIndex> {
     let prefix = format!("{model}-");
     let suffix = format!("-{hash}");
     listing
         .datasets
         .iter()
         .filter(|s| s.index.id.starts_with(&prefix) && s.index.id.ends_with(&suffix))
-        .map(|s| s.index.run_ms)
-        .max()
+        .map(|s| &s.index)
+        .max_by_key(|i| i.run_ms)
 }
 
 fn attempt<S: Store, F: FieldSink>(
@@ -1022,7 +1022,7 @@ fn attempt<S: Store, F: FieldSink>(
     // Nothing to do when this run, or a newer one, is already saved.
     let hash = request_hash(task.model, &task.req);
     let saved_newer = may_skip_old
-        && newest_saved_run(listing, &task.model.id, &hash).is_some_and(|ms| ms >= run.run_ms);
+        && newest_saved(listing, &task.model.id, &hash).is_some_and(|i| i.run_ms >= run.run_ms);
     let complete = match datasets::saved_state(d.store, &id) {
         SavedState::Complete(_) => true,
         SavedState::Absent | SavedState::Damaged(_) => false,
@@ -1032,9 +1032,19 @@ fn attempt<S: Store, F: FieldSink>(
     };
     if complete || saved_newer {
         let mut r = task.base(Status::UpToDate);
-        r.dataset = Some(id);
+        r.dataset = Some(id.clone());
         r.run = Some(run_text(run));
         r.reason = Some("Up to date".to_string());
+        // The one that is up to date: this run, or a newer one of the same
+        // request. It may have left the field store since it was saved.
+        let saved = match datasets::saved_state(d.store, &id) {
+            SavedState::Complete(index) => Some(*index),
+            _ => newest_saved(listing, &task.model.id, &hash).cloned(),
+        };
+        if let Some(index) = saved {
+            r.dataset = Some(index.id.clone());
+            publish_again(d, ctx, &index, &mut r);
+        }
         return Attempt::Finished(r);
     }
 
@@ -1160,6 +1170,63 @@ fn attempt<S: Store, F: FieldSink>(
     }
     d.job.progress(None, "Putting the forecast together");
     Attempt::Finished(finish(d, ctx, task, &id, run, &fetches, base))
+}
+
+/// Puts a saved forecast into the field store, unless all of it is there,
+/// and says in `r` what is there now.
+fn publish_again<S: Store, F: FieldSink>(
+    d: &mut Deps<S, F>,
+    ctx: &DownloadCtx,
+    index: &DatasetIndex,
+    r: &mut DownloadResult,
+) {
+    let there = d.sink.list().is_ok_and(|fields| {
+        let mine = fields.iter().filter(|(_, m)| m.dataset == index.id);
+        mine.count() >= index.fields.len()
+    });
+    if there {
+        let units = publish::plan_units(std::slice::from_ref(index));
+        r.on_chart = units.iter().map(publish::Unit::info).collect();
+        return;
+    }
+    let put = put_on_chart(
+        d.store,
+        d.sink,
+        d.clock,
+        index,
+        ctx.on_chart,
+        ctx.keep_mb,
+        d.backlog,
+    );
+    r.on_chart = put.on_chart;
+    r.not_on_chart = put.not_on_chart;
+    r.waiting = put.waiting;
+    wait_for_store(d, &index.id, r);
+}
+
+/// How often, and how far apart, a busy field store is asked again.
+const STORE_TRIES: u32 = 20;
+const STORE_WAIT_MS: u64 = 500;
+
+/// Puts on the chart what the engine was too busy for, before the job ends:
+/// who waits for the forecast reads it when the job is done.
+fn wait_for_store<S: Store, F: FieldSink>(
+    d: &mut Deps<S, F>,
+    dataset: &str,
+    r: &mut DownloadResult,
+) {
+    for _ in 0..STORE_TRIES {
+        if r.waiting.is_empty() || d.job.is_cancelled() {
+            return;
+        }
+        d.pacer.rest(STORE_WAIT_MS);
+        let report = d.backlog.step(d.store, d.sink, d.clock, u64::MAX);
+        let mine = |u: &UnitInfo| u.dataset == dataset;
+        r.on_chart.extend(report.published.into_iter().filter(mine));
+        r.not_on_chart
+            .extend(report.not_on_chart.into_iter().filter(|u| mine(&u.unit)));
+        r.waiting = d.backlog.waiting_of(dataset);
+    }
 }
 
 fn stopped(task: &Task, base: &DownloadResult, kept: u32, of: u32) -> DownloadResult {
@@ -1424,6 +1491,10 @@ fn finish<S: Store, F: FieldSink>(
     r.over_keep_limit = put.over_keep_limit;
     r.used_mb = put.used_mb;
     r.offer = put.offer;
+    wait_for_store(d, id, &mut r);
+    if r.waiting.is_empty() && r.not_on_chart.is_empty() {
+        r.reason = None;
+    }
 
     // The older one goes only when the new one is saved and shown whole.
     let whole = !r.on_chart.is_empty()
@@ -2602,7 +2673,8 @@ mod tests {
             rig.requests(),
             ["GET https://grib.bosun.io/models".to_string()]
         );
-        assert!(rig.sink.borrow().calls.is_empty());
+        // Looked at, and left as it is: all of it is there.
+        assert_eq!(rig.sink.borrow().calls, ["list"]);
 
         // A newer run is fetched.
         let newer = MODELS.replace("2026122100", "2026122112");
@@ -2620,6 +2692,54 @@ mod tests {
             datasets::list_datasets(&rig.store).unwrap().datasets.len(),
             1
         );
+    }
+
+    #[test]
+    fn up_to_date_puts_the_saved_forecast_back_in_the_store() {
+        let rig = Rig::new();
+        let a = bosun_args();
+        let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+        let first = rig.run(&mut net, &a, 10.0);
+        let id = first.dataset.clone().unwrap();
+        let fields = rig.sink.borrow().fields.len();
+        // The store made room for something else.
+        rig.sink.borrow_mut().fields.clear();
+        *rig.backlog.borrow_mut() = Publisher::default();
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::UpToDate, "{r:?}");
+        assert_eq!(r.dataset, Some(id));
+        assert_eq!(rig.sink.borrow().fields.len(), fields);
+        assert_eq!(r.on_chart.len(), first.on_chart.len());
+        assert!(r.not_on_chart.is_empty() && r.waiting.is_empty());
+
+        // No room for it: said, so the job can fail.
+        let mut sink = FakeSink::with_budget(1);
+        sink.fields.clear();
+        *rig.sink.borrow_mut() = sink;
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::UpToDate, "{r:?}");
+        assert!(r.on_chart.is_empty() && !r.not_on_chart.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn a_busy_store_is_waited_for() {
+        let rig = Rig::new();
+        rig.sink.borrow_mut().busy = 3;
+        let a = bosun_args();
+        let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+        let r = rig.run(&mut net, &a, 10.0);
+        assert_eq!(r.status, Status::Done, "{r:?}");
+        assert!(r.waiting.is_empty(), "{r:?}");
+        assert!(r.not_on_chart.is_empty() && !r.on_chart.is_empty());
+        assert_eq!(rig.sink.borrow().fields.len(), r.on_chart.len());
+        assert_eq!(r.reason, None);
+
+        // Busy for good: the job ends all the same.
+        let rig = Rig::new();
+        rig.sink.borrow_mut().busy = u32::MAX;
+        let mut net = bosun_net(&rig.store, rig.log.clone(), &a, MODELS);
+        let r = rig.run(&mut net, &a, 10.0);
+        assert!(!r.waiting.is_empty(), "{r:?}");
     }
 
     #[test]
@@ -2898,6 +3018,7 @@ mod tests {
         let rig = Rig::new();
         let old = with_old_forecast(&rig);
         rig.sink.borrow_mut().busy_after = Some(1);
+        rig.sink.borrow_mut().busy_then = u32::MAX;
         let r = get_new(&rig, &args("gfs"));
         assert!(!r.waiting.is_empty(), "{r:?}");
         assert!(saved_ids(&rig).contains(&old));

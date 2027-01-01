@@ -347,6 +347,45 @@ impl Default for PanelState {
     }
 }
 
+/// The download job's arguments. The panel's Download and an offer to another
+/// plugin both use this.
+pub(crate) fn download_args(
+    m: &Model,
+    area: Option<Region>,
+    days: u32,
+    step_h: u32,
+    params: ParamSet,
+    confirmed: bool,
+) -> Vec<Arg> {
+    let mut a: Vec<Arg> = vec![
+        ("model".to_string(), Value::Text(m.id.clone())),
+        ("days".to_string(), Value::Int(i64::from(days))),
+    ];
+    // Always the box itself, never "around the route": the job reads the
+    // route again when it runs, so a Resume could download another area.
+    if let Some(r) = area {
+        for (n, v) in [
+            ("west", r.west),
+            ("south", r.south),
+            ("east", r.east),
+            ("north", r.north),
+        ] {
+            a.push((n.to_string(), Value::Float(v)));
+        }
+    }
+    a.push(("step_h".to_string(), Value::Int(i64::from(step_h))));
+    if m.server == Server::Nomads {
+        a.push((
+            "params".to_string(),
+            Value::Text(download::params_text(&params)),
+        ));
+    }
+    if confirmed {
+        a.push(("confirmed".to_string(), Value::Bool(true)));
+    }
+    a
+}
+
 /// Wind models first, then currents, each in the catalogue's order.
 pub fn ordered_models(cat: &Catalogue) -> Vec<&Model> {
     let mut v: Vec<&Model> = cat.models().iter().collect();
@@ -359,7 +398,7 @@ fn max_days(m: &Model) -> u32 {
 }
 
 /// The lengths offered, cut to what the model has.
-fn day_options(m: &Model) -> Vec<u32> {
+pub(crate) fn day_options(m: &Model) -> Vec<u32> {
     let max = max_days(m);
     let mut v: Vec<u32> = [2, 3, 5, 7, 10].into_iter().filter(|d| *d <= max).collect();
     if max < 10 && v.last() != Some(&max) {
@@ -369,7 +408,7 @@ fn day_options(m: &Model) -> Vec<u32> {
 }
 
 /// The step every request is made with: 3 h, or the model's own (AIFS, 6 h).
-fn step_of(m: &Model) -> u32 {
+pub(crate) fn step_of(m: &Model) -> u32 {
     if m.steps_h.contains(&3) {
         3
     } else {
@@ -517,33 +556,14 @@ impl PanelState {
     /// The arguments of the download job for what is chosen now.
     fn download_args(&self, cat: &Catalogue, confirmed: bool) -> Vec<Arg> {
         let m = self.model(cat);
-        let mut a: Vec<Arg> = vec![
-            ("model".to_string(), Value::Text(m.id.clone())),
-            ("days".to_string(), Value::Int(i64::from(self.days))),
-        ];
-        // Always the box itself, never "around the route": the job reads the
-        // route again when it runs, so a Resume could download another area.
-        if let Some(r) = self.area() {
-            for (n, v) in [
-                ("west", r.west),
-                ("south", r.south),
-                ("east", r.east),
-                ("north", r.north),
-            ] {
-                a.push((n.to_string(), Value::Float(v)));
-            }
-        }
-        a.push(("step_h".to_string(), Value::Int(i64::from(step_of(m)))));
-        if m.server == Server::Nomads {
-            a.push((
-                "params".to_string(),
-                Value::Text(download::params_text(&self.params())),
-            ));
-        }
-        if confirmed {
-            a.push(("confirmed".to_string(), Value::Bool(true)));
-        }
-        a
+        download_args(
+            m,
+            self.area(),
+            self.days,
+            step_of(m),
+            self.params(),
+            confirmed,
+        )
     }
 
     /// What is asked of NOAA besides wind.
@@ -741,6 +761,15 @@ impl PanelState {
         self.ask = None;
         self.close_models();
         if name == "download" {
+            self.started = Some(args);
+            self.begun = false;
+        }
+    }
+
+    /// A download job runs with these arguments, also one the panel did not
+    /// start (another plugin's press): Resume asks for what this one did.
+    pub fn runs(&mut self, job: u64, args: Vec<Arg>) {
+        if !self.running.as_ref().is_some_and(|r| r.job == job) {
             self.started = Some(args);
             self.begun = false;
         }
@@ -1097,13 +1126,29 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
         let why = s(j, "reason").unwrap_or_else(|| "Failed".to_string());
         Err(download::chip_reason(&why))
     };
+    // Another plugin may wait for the forecast: the job is an error when
+    // nothing of it is in the field store, or it has wind and that is not. A
+    // minor field that is not there is no error.
+    let unpublished = || {
+        let has = |key: &str, name: fn(&Json) -> &Json| {
+            j[key]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| name(x) == "Wind"))
+        };
+        let nothing = j["on_chart"].as_array().is_some_and(Vec::is_empty);
+        let wind_lost = !has("on_chart", |u| &u["label"])
+            && (has("not_on_chart", |u| &u["unit"]["label"])
+                || has("waiting", |u| &u["label"])
+                || has("bad", |b| &b["name"]));
+        if nothing || wind_lost {
+            Err(text::SAVED_NOT_ON_CHART.to_string())
+        } else {
+            Ok(())
+        }
+    };
     match (name, j["status"].as_str()) {
         ("download", Some("done")) => {
-            if on_chart_names(&j).is_empty()
-                && j["not_on_chart"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                return Ok(text::SAVED_NOT_ON_CHART.to_string());
-            }
+            unpublished()?;
             let what = s(&j, "name").map(|n| short_name(&n));
             let run = s(&j, "run").and_then(|t| run_text(&t));
             Ok(match (what, run) {
@@ -1112,7 +1157,7 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
                 _ => "Forecast ready".to_string(),
             })
         }
-        ("download", Some("up-to-date")) => Ok(text::UP_TO_DATE.to_string()),
+        ("download", Some("up-to-date")) => unpublished().map(|()| text::UP_TO_DATE.to_string()),
         ("download", Some("stopped")) => {
             let kept = j["steps_kept"].as_u64().unwrap_or(0);
             Ok(match (kept, j["of"].as_u64()) {
@@ -1267,7 +1312,7 @@ pub fn saved_notes(st: &PanelState) -> Vec<Node> {
 }
 
 /// The wind models in the order listed; the first three show without More.
-const WIND_ORDER: [&str; 8] = [
+pub(crate) const WIND_ORDER: [&str; 8] = [
     "gfs",
     "ecmwf0p25",
     "dwdicon0p25",
