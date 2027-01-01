@@ -5,17 +5,23 @@
 //! read or changed. Each offer is a download the panel could start itself,
 //! with the panel's length, step and size estimate.
 
+use crate::datasets::DatasetIndex;
 use crate::download::{self, GFS_MODEL};
+use crate::grids::MAX_FIELD_BYTES;
 use crate::offers;
 use crate::panel::{self, WIND_ORDER};
 use dhruva_plugin_sdk::dhruva::plugin::fields::FieldQuantity as Asked;
 use dhruva_plugin_sdk::dhruva::plugin::forecasts::{Offer, Want};
-use sources::{Area, Model, ParamSet, Quantity, Server, estimate_bytes};
+use sources::{Area, Model, ParamSet, Quantity, Server, decoded_size, estimate_bytes};
+use std::collections::BTreeSet;
 
 /// The most offers the engine takes in one answer.
 const MAX_OFFERS: usize = 8;
 
 const HOUR_MS: i64 = 3_600_000;
+/// What the field store takes from one plugin on Android, in bytes: half of
+/// its 128 MiB (Linux takes twice this). A plugin cannot read its budget.
+const FIELD_BUDGET: u64 = 64 << 20;
 
 /// What one of the quantities asked for is to us.
 struct Asking {
@@ -52,9 +58,8 @@ fn asking(q: Asked) -> Asking {
 struct Candidate {
     model: &'static Model,
     days: u32,
-    step_h: u32,
+    fit: Fit,
     ends_ms: i64,
-    size_bytes: u64,
     /// The words for what is wanted and not given.
     missing: Vec<&'static str>,
     /// How much of what is wanted it gives.
@@ -62,41 +67,102 @@ struct Candidate {
     wind: bool,
 }
 
-/// The step and size of `days` of a model over `area`: the panel's step, or
-/// the next coarser one if that is too big to keep. `None`: the planner
-/// refuses it, or it is too big at every step.
-fn fit(model: &Model, area: Area, days: u32, now_ms: i64) -> Option<(u32, u64)> {
+/// What one length of a model is downloaded with.
+#[derive(Clone, Copy)]
+struct Fit {
+    step_h: u32,
+    params: ParamSet,
+    /// The size of the download.
+    size_bytes: u64,
+}
+
+/// What NOAA is asked for besides the wind, when all of it is too big: only
+/// what is wanted.
+fn wanted_params(want: &Want) -> ParamSet {
+    let wants = |g| want.quantities.iter().any(|q| asking(*q).gives == Some(g));
+    ParamSet {
+        gust: wants(Quantity::Gust),
+        pressure: wants(Quantity::Pressure),
+        waves: wants(Quantity::Waves),
+        rain: wants(Quantity::Rain),
+    }
+}
+
+/// How `days` of a model over `area` can be downloaded and then used: the
+/// panel's step and parameters; else, from NOAA, only what is wanted; else
+/// that at a coarser step. `None`: the planner refuses it, or it is too big
+/// to open or for the `room` in the field store.
+fn fit(
+    model: &Model,
+    area: Area,
+    days: u32,
+    now_ms: i64,
+    wanted: ParamSet,
+    room: u64,
+) -> Option<Fit> {
     let usual = panel::step_of(model);
-    // A community server sends every step whatever is asked: a coarser one
-    // makes only NOAA's download smaller.
-    let coarser = model.server == Server::Nomads;
-    let steps = model.steps_h.iter().copied();
-    std::iter::once(usual)
-        .chain(steps.filter(|s| coarser && *s > usual))
-        .find_map(|step_h| {
-            let req = download::make_request(model, area, days, step_h, ParamSet::default());
-            let fits =
-                download::plan_refusal(&req, now_ms).is_none() && !download::too_big(&req, now_ms);
-            fits.then(|| (step_h, estimate_bytes(&req, download::catalogue())))
+    let mut tries = vec![(usual, ParamSet::default())];
+    // A community server sends all of every step whatever is asked.
+    if model.server == Server::Nomads {
+        tries.push((usual, wanted));
+        let coarser = model.steps_h.iter().filter(|s| **s > usual);
+        tries.extend(coarser.map(|s| (*s, wanted)));
+    }
+    tries.into_iter().find_map(|(step_h, params)| {
+        let req = download::make_request(model, area, days, step_h, params);
+        if download::plan_refusal(&req, now_ms).is_some() || download::too_big(&req, now_ms) {
+            return None;
+        }
+        let decoded = decoded_size(&req, download::catalogue());
+        (decoded.total <= room && decoded.largest_field <= MAX_FIELD_BYTES).then(|| Fit {
+            step_h,
+            params,
+            size_bytes: estimate_bytes(&req, download::catalogue()),
         })
+    })
+}
+
+/// The bytes the field store holds of what is on the chart: those fields are
+/// never dropped to make room for a new forecast.
+pub fn held_bytes(
+    saved: &[DatasetIndex],
+    source: Option<&str>,
+    on_chart: &BTreeSet<String>,
+) -> u64 {
+    saved
+        .iter()
+        .filter(|d| Some(d.source.as_str()) == source && on_chart.contains(&d.id))
+        .flat_map(|d| &d.fields)
+        .map(|f| {
+            let parts: u64 = if f.quantity.is_vector() { 2 } else { 1 };
+            4 * parts * u64::from(f.columns) * u64::from(f.rows) * u64::from(f.steps)
+        })
+        .sum()
 }
 
 /// The shortest length the panel offers that reaches `to_ms`, else the
 /// longest that can be downloaded for this area.
-fn candidate(model: &'static Model, area: Area, want: &Want, now_ms: i64) -> Option<Candidate> {
+fn candidate(
+    model: &'static Model,
+    area: Area,
+    want: &Want,
+    now_ms: i64,
+    room: u64,
+) -> Option<Candidate> {
+    let wanted = wanted_params(want);
     let run_ms = model.expected_run_ms(now_ms);
     let mut best = None;
     for days in panel::day_options(model) {
-        let Some((step_h, size_bytes)) = fit(model, area, days, now_ms) else {
+        let Some(fit) = fit(model, area, days, now_ms, wanted, room) else {
             continue;
         };
         let ends_ms = run_ms.saturating_add(i64::from(days) * 24 * HOUR_MS);
-        best = Some((days, step_h, size_bytes, ends_ms));
+        best = Some((days, fit, ends_ms));
         if ends_ms >= want.to_ms {
             break;
         }
     }
-    let (days, step_h, size_bytes, ends_ms) = best?;
+    let (days, fit, ends_ms) = best?;
     // One that ends before the trip starts is no use.
     if ends_ms <= want.from_ms {
         return None;
@@ -116,9 +182,8 @@ fn candidate(model: &'static Model, area: Area, want: &Want, now_ms: i64) -> Opt
     Some(Candidate {
         model,
         days,
-        step_h,
+        fit,
         ends_ms,
-        size_bytes,
         missing,
         has,
         wind,
@@ -129,7 +194,7 @@ fn offer(c: &Candidate, area: Area) -> Offer {
     let days = if c.days == 1 { "day" } else { "days" };
     // The words of the panel's model list.
     let detail = (c.model.resolution_deg * 60.0).round();
-    let mut about = format!("{detail} nm detail, every {} h", c.step_h);
+    let mut about = format!("{detail} nm detail, every {} h", c.fit.step_h);
     for word in &c.missing {
         about.push_str(&format!(", no {word}"));
     }
@@ -137,15 +202,15 @@ fn offer(c: &Candidate, area: Area) -> Offer {
         title: format!("{} {} {days}", c.model.short, c.days),
         about: about.chars().take(120).collect(),
         ends_ms: c.ends_ms,
-        size_bytes: c.size_bytes,
+        size_bytes: c.fit.size_bytes,
         job: offers::JOB_DOWNLOAD.to_string(),
         // Confirmed: the asker shows the size, and the press is the yes.
         args: panel::download_args(
             c.model,
             Some(area),
             c.days,
-            c.step_h,
-            ParamSet::default(),
+            c.fit.step_h,
+            c.fit.params,
             true,
         ),
     }
@@ -153,8 +218,15 @@ fn offer(c: &Candidate, area: Area) -> Offer {
 
 /// What `want` can be answered with, best first. Empty: nothing.
 ///
-/// `last_model` is the model of the last download.
-pub fn offers(want: &Want, now_ms: i64, last_model: Option<&str>, network: bool) -> Vec<Offer> {
+/// `last_model` is the model of the last download; `held` the bytes of the
+/// fields on the chart now ([`held_bytes`]).
+pub fn offers(
+    want: &Want,
+    now_ms: i64,
+    last_model: Option<&str>,
+    network: bool,
+    held: u64,
+) -> Vec<Offer> {
     if !network || want.to_ms <= now_ms {
         return Vec::new();
     }
@@ -164,10 +236,11 @@ pub fn offers(want: &Want, now_ms: i64, last_model: Option<&str>, network: bool)
         west: want.area.west_deg,
         east: want.area.east_deg,
     };
+    let room = FIELD_BUDGET.saturating_sub(held);
     let mut found: Vec<Candidate> = download::catalogue()
         .models()
         .iter()
-        .filter_map(|m| candidate(m, area, want, now_ms))
+        .filter_map(|m| candidate(m, area, want, now_ms, room))
         .filter(|c| c.has > 0)
         .collect();
 
@@ -249,7 +322,7 @@ mod tests {
     }
 
     fn ask(w: &Want) -> Vec<Offer> {
-        offers(w, NOW, None, true)
+        offers(w, NOW, None, true, 0)
     }
 
     fn titles(o: &[Offer]) -> Vec<&str> {
@@ -308,26 +381,27 @@ mod tests {
         assert!(o.iter().all(|x| x.ends_ms < w.to_ms));
         assert_eq!(o[0].title, "GFS 10 days");
         assert!(o.windows(2).all(|p| p[0].ends_ms >= p[1].ends_ms));
-        assert_eq!(o.len(), 8);
+        // The 6 nm ECMWF is too big for the field store at any length.
+        assert_eq!(o.len(), 7, "{:?}", titles(&o));
         assert!(titles(&o).contains(&"ECMWF 10 days"));
     }
 
     #[test]
     fn the_model_last_used_goes_first_if_it_does_the_whole_want() {
         let w = want(bermuda(), 3 * D, &[WIND]);
-        let o = offers(&w, NOW, Some("dwdicon0p25"), true);
+        let o = offers(&w, NOW, Some("dwdicon0p25"), true, 0);
         assert_eq!(
             titles(&o)[..3],
             ["ICON 5 days", "GFS 5 days", "ECMWF 5 days"]
         );
         // It ends before the trip does: not first.
         let w = want(bermuda(), 6 * D, &[WIND]);
-        let o = offers(&w, NOW, Some("arpege0p25"), true);
+        let o = offers(&w, NOW, Some("arpege0p25"), true, 0);
         assert_eq!(o[0].title, "GFS 7 days");
         assert_ne!(o[1].title, "ARPEGE 4 days");
         // It has not all that is wanted.
         let w = want(bermuda(), 3 * D, &[WIND, WAVES]);
-        let o = offers(&w, NOW, Some("dwdicon0p25"), true);
+        let o = offers(&w, NOW, Some("dwdicon0p25"), true, 0);
         assert_eq!(titles(&o), ["GFS 5 days", "ECMWF 5 days"]);
     }
 
@@ -390,33 +464,134 @@ mod tests {
         );
     }
 
+    /// What the field store will hold once the job of `o` has published.
+    fn decoded(o: &Offer) -> sources::Decoded {
+        let a = job_args(o);
+        let m = download::catalogue().get(&a.model).unwrap();
+        let params = if m.server == Server::Nomads {
+            a.params
+        } else {
+            ParamSet::default()
+        };
+        let req = download::make_request(m, a.area.unwrap(), a.days, a.step_h, params);
+        decoded_size(&req, download::catalogue())
+    }
+
+    fn usable(o: &Offer, held: u64) {
+        let d = decoded(o);
+        assert!(d.total + held <= FIELD_BUDGET, "{}: {d:?}", o.title);
+        assert!(
+            d.largest_field <= crate::grids::MAX_FIELD_BYTES,
+            "{}",
+            o.title
+        );
+        assert!(
+            o.size_bytes <= crate::datasets::MAX_FILE_BYTES,
+            "{}",
+            o.title
+        );
+    }
+
     #[test]
-    fn a_trip_too_big_takes_coarser_steps_or_is_not_offered() {
-        // 10 days of GFS over an ocean: too big at 3 h, not at 6 h.
-        let ocean = bbox(0.0, 50.0, -75.0, -5.0);
-        let o = ask(&want(ocean, 9 * D, &[WIND]));
-        let gfs = o.iter().find(|x| x.title.starts_with("GFS")).unwrap();
-        assert_eq!(job_args(gfs).step_h, 6, "{:?}", titles(&o));
-        assert!(gfs.about.contains("every 6 h"), "{}", gfs.about);
-        assert!(gfs.size_bytes <= crate::datasets::MAX_FILE_BYTES);
-        // A coarser step does not make a community server send less.
-        for x in &o {
-            let a = job_args(x);
-            if a.model == "ecmwf0p25" {
-                assert_eq!(a.step_h, 3);
+    fn nothing_is_offered_that_the_field_store_cannot_take() {
+        for (area, days) in [
+            (bbox(10.0, 50.0, -70.0, -10.0), 20),
+            (bbox(0.0, 50.0, -75.0, -5.0), 9),
+            (bbox(-40.0, 60.0, -170.0, 80.0), 9),
+            (bbox(-90.0, 90.0, -180.0, 180.0), 9),
+        ] {
+            for quantities in [&[WIND][..], &[WIND, WAVES], &[CURRENT]] {
+                for o in ask(&want(area, days * D, quantities)) {
+                    usable(&o, 0);
+                }
             }
         }
-        // Over 20,000 square degrees: a community server takes 2 days only.
-        let huge = bbox(-40.0, 60.0, -170.0, 80.0);
-        for x in ask(&want(huge, 9 * D, &[WIND])) {
-            let a = job_args(&x);
-            assert!(a.model == "gfs" || a.days == 2, "{}", x.title);
-            assert!(x.size_bytes <= crate::datasets::MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn noaa_leaves_out_what_was_not_asked_then_takes_coarser_steps() {
+        let gfs = |area, quantities: &[Asked]| {
+            let o = ask(&want(area, 9 * D, quantities));
+            let o = o.into_iter().find(|x| x.title.starts_with("GFS")).unwrap();
+            let a = job_args(&o);
+            (o, a)
+        };
+        let wind_only = ParamSet {
+            gust: false,
+            pressure: false,
+            waves: false,
+            rain: false,
+        };
+        // All of it does not fit; the wind alone does.
+        let area = bbox(0.0, 42.0, -50.0, -8.0);
+        let (o, a) = gfs(area, &[WIND]);
+        assert_eq!((o.title.as_str(), a.step_h), ("GFS 10 days", 3));
+        assert_eq!(a.params, wind_only);
+        // Waves are kept when asked for, and then the steps are coarser.
+        let (o, a) = gfs(bbox(-26.0, 26.0, -60.0, -8.0), &[WIND, WAVES]);
+        assert_eq!((o.title.as_str(), a.step_h), ("GFS 10 days", 6));
+        assert_eq!(
+            a.params,
+            ParamSet {
+                waves: true,
+                ..wind_only
+            }
+        );
+        assert_eq!(o.about, "15 nm detail, every 6 h");
+        // A small trip keeps the panel's defaults.
+        let (_, a) = gfs(bermuda(), &[WIND]);
+        assert_eq!(a.params, ParamSet::default());
+        // Nor is a shorter length lost when the longer does not fit.
+        let (o, _) = gfs(bbox(-40.0, 40.0, -70.0, 10.0), &[WIND, WAVES]);
+        assert!(o.ends_ms < NOW + 9 * D);
+        usable(&o, 0);
+    }
+
+    #[test]
+    fn what_is_on_the_chart_takes_room_from_what_can_be_offered() {
+        let w = want(bbox(20.0, 44.0, -50.0, -20.0), 9 * D, &[WIND]);
+        let held = 40 << 20;
+        let o = offers(&w, NOW, None, true, held);
+        assert!(!o.is_empty());
+        for x in &o {
+            usable(x, held);
         }
-        // The whole world is too big for all but the coarsest, if any.
-        for x in ask(&want(bbox(-90.0, 90.0, -180.0, 180.0), 9 * D, &[WIND])) {
-            assert!(x.size_bytes <= crate::datasets::MAX_FILE_BYTES);
-        }
+        assert!(offers(&w, NOW, None, true, FIELD_BUDGET).is_empty());
+    }
+
+    /// The count of values a community model's download publishes, against a
+    /// recorded reply.
+    #[test]
+    fn a_community_download_is_counted_as_it_is_published() {
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/bosun_ecmwf0p25_ccsds_small.grb2"
+        ))
+        .unwrap();
+        let read = grib::read_file_with_limit(&bytes, 1 << 20);
+        let (fields, _) = crate::grids::from_grib(&read.fields);
+        let per_point: usize = fields
+            .iter()
+            .map(|f| f.per_grid() / (f.columns * f.rows) as usize)
+            .sum();
+        assert_eq!(per_point, 8);
+        let real: usize = fields.iter().map(|f| 4 * f.values.len()).sum();
+        let req = download::make_request(
+            download::catalogue().get("ecmwf0p25").unwrap(),
+            Area {
+                south: 44.0,
+                north: 46.0,
+                west: -6.0,
+                east: -4.0,
+            },
+            1,
+            3,
+            ParamSet::default(),
+        );
+        // The estimate counts 9 steps; the sample has fewer.
+        let d = decoded_size(&req, download::catalogue());
+        let steps = fields[0].steps() as u64;
+        assert!(d.total * steps / 9 >= real as u64, "{d:?} {real}");
     }
 
     #[test]
@@ -433,7 +608,7 @@ mod tests {
 
     #[test]
     fn no_network_permission_gives_nothing() {
-        assert!(offers(&want(bermuda(), D, &[WIND]), NOW, None, false).is_empty());
+        assert!(offers(&want(bermuda(), D, &[WIND]), NOW, None, false, 0).is_empty());
     }
 
     #[test]
@@ -457,8 +632,8 @@ mod tests {
         // The ends of the years the engine allows.
         let mut w = want(bermuda(), D, &[WIND]);
         (w.from_ms, w.to_ms) = (0, i64::MAX);
-        let _ = offers(&w, i64::MAX, None, true);
-        let _ = offers(&w, i64::MIN, None, true);
-        let _ = offers(&w, 0, Some("no such model"), true);
+        let _ = offers(&w, i64::MAX, None, true, 0);
+        let _ = offers(&w, i64::MIN, None, true, 0);
+        let _ = offers(&w, 0, Some("no such model"), true, u64::MAX);
     }
 }

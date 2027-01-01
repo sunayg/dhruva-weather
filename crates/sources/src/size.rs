@@ -2,7 +2,7 @@
 
 //! Download size estimates.
 
-use crate::catalogue::{Catalogue, Model, Server};
+use crate::catalogue::{Catalogue, Group, Model, Server};
 use crate::plan::{ParamSet, Request, forecast_hours};
 
 /// Calibration point (research note W1): a 10° × 10° box at 0.25° (41 × 41 points)
@@ -52,6 +52,62 @@ pub(crate) fn step_count(model: &Model, hours: u32, step_h: u32) -> usize {
         // Refused by `plan`: count with the hours cut to the model's longest forecast,
         // so no input makes this slow or overflow.
         Err(_) => (hours.min(model.max_hours) / step_h.max(1)) as usize + 1,
+    }
+}
+
+/// The size of a download's fields once decoded: 4 bytes for each value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    /// All fields together.
+    pub total: u64,
+    /// The biggest one field: the wind, or the current.
+    pub largest_field: u64,
+}
+
+/// Values a community server's wind model gives for each point and step, of
+/// those the plugin shows: wind (2), gust, pressure, rain, wave height,
+/// direction and period. Measured for ecmwf0p25; others are taken to send
+/// as much. A currents model has the two of the current.
+const COMMUNITY_VALUES: u64 = 8;
+
+/// What the field store will hold of `req`, erring high. Zero for a model not
+/// in the catalogue.
+pub fn decoded_size(req: &Request, cat: &Catalogue) -> Decoded {
+    let Some(model) = cat.get(&req.model) else {
+        return Decoded::default();
+    };
+    let area = req.area.with_margin(model.resolution_deg);
+    let (width, height) = (area.width_deg(), area.height_deg());
+    let mut points = grid_points(width, height, model.resolution_deg);
+    // Across 180° it is two parts, which both have the column there.
+    if area.crosses_180() {
+        points += grid_points(0.0, height, model.resolution_deg);
+    }
+    let p = &req.params;
+    let (values, step_h) = match (model.server, model.group) {
+        (Server::Nomads, _) => (
+            2 + u64::from(p.gust)
+                + u64::from(p.pressure)
+                + u64::from(p.rain)
+                + if p.waves { 3 } else { 0 },
+            req.step_h,
+        ),
+        // A community server sends all its steps, whatever is asked for.
+        (Server::Bosun, group) => (
+            if group == Group::Currents {
+                2
+            } else {
+                COMMUNITY_VALUES
+            },
+            model.steps_h.iter().copied().min().unwrap_or(req.step_h),
+        ),
+    };
+    let steps = step_count(model, req.hours, step_h) as f64;
+    // A float to whole number cast stops at the ends: nothing overflows.
+    let one = (4.0 * points * steps) as u64;
+    Decoded {
+        total: one.saturating_mul(values),
+        largest_field: one.saturating_mul(2),
     }
 }
 

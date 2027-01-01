@@ -906,11 +906,17 @@ fn delete_dataset(args: &[Arg]) -> Result<Value, String> {
 fn answer_ask(number: u64, want: &forecasts::Want) {
     let network = STATE.with(|s| s.borrow().network);
     let last = load_last();
+    let held = STATE.with(|s| {
+        let st = s.borrow();
+        let on_chart = st.publisher.shown_datasets();
+        ask::held_bytes(&st.saved, st.view.source.as_deref(), &on_chart)
+    });
     let offers = ask::offers(
         want,
         wall_ms(),
         last.as_ref().map(|l| l.model.as_str()),
         network,
+        held,
     );
     if let Err(e) = forecasts::answer(number, &offers) {
         warn(format!("Cannot offer a forecast: {e:?}"));
