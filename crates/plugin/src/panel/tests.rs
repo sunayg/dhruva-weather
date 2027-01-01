@@ -1268,12 +1268,56 @@ fn a_finished_download_says_what_is_ready() {
             serde_json::json!({"status":"done","name":"GFS 0.25° (NOAA)","run":"2026122106",
                 "on_chart":[],"not_on_chart":[{"unit":{"label":"Wind"},"reason":"x"}]})
         ),
-        Ok("Saved, not on chart".to_string())
+        Err("Saved, not on chart".to_string())
     );
     assert_eq!(
         line("download", serde_json::json!({"status":"up-to-date"})),
         Ok("Up to date".to_string())
     );
+}
+
+/// Another plugin may wait for the forecast: a job whose forecast is not all
+/// in the field store is not done.
+#[test]
+fn a_download_that_is_not_all_published_is_an_error() {
+    let lost = serde_json::json!([{"unit":{"label":"Wave height"},"reason":"x"}]);
+    let waiting = serde_json::json!([{"label":"Wave height"}]);
+    for status in ["done", "up-to-date"] {
+        for (on_chart, not_on_chart, waiting, why) in [
+            (
+                vec!["Wind"],
+                lost.clone(),
+                serde_json::json!([]),
+                "Some not shown",
+            ),
+            (
+                vec!["Wind"],
+                serde_json::json!([]),
+                waiting.clone(),
+                "Some not shown",
+            ),
+            (
+                vec![],
+                serde_json::json!([]),
+                waiting.clone(),
+                "Saved, not on chart",
+            ),
+            (
+                vec![],
+                serde_json::json!([]),
+                serde_json::json!([]),
+                "Saved, not on chart",
+            ),
+        ] {
+            let on_chart: Vec<_> = on_chart
+                .iter()
+                .map(|l| serde_json::json!({"label": l}))
+                .collect();
+            let j = serde_json::json!({"status":status,"name":"GFS","on_chart":on_chart,
+                "not_on_chart":not_on_chart,"waiting":waiting});
+            assert_eq!(line("download", j.clone()), Err(why.to_string()), "{j}");
+        }
+    }
 }
 
 #[test]
@@ -1823,4 +1867,30 @@ fn the_buttons_that_start_a_download_close_the_form_once_it_is_on_its_way() {
     assert!(!hinted(&tree(&st), ids::OPEN_FILE));
     st.ask = Some(300.0);
     assert!(hinted(&tree(&st), ids::ASK_YES));
+}
+
+#[test]
+fn resume_after_a_job_the_panel_did_not_start_asks_for_that_job_again() {
+    let args = |model: &str| vec![("model".to_string(), Value::Text(model.to_string()))];
+    let mut st = PanelState::default();
+    st.started(1, "download", args("gfs"));
+    ended(&mut st, "download", serde_json::json!({"status":"done"}));
+    // Another plugin's press: the app starts the job, not the panel.
+    st.runs(2, args("ecmwf0p25"));
+    st.job_ended(
+        2,
+        "download",
+        Ok(&json(
+            serde_json::json!({"status":"failed","reason":"No internet",
+            "steps_kept":1,"of":3,"run":"2026122100"}),
+        )),
+        download::catalogue(),
+    );
+    let resume = st.report().resume.clone().expect("can resume");
+    assert!(
+        resume
+            .iter()
+            .any(|(n, v)| n == "model" && matches!(v, Value::Text(t) if t == "ecmwf0p25")),
+        "{resume:?}"
+    );
 }

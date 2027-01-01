@@ -1067,7 +1067,7 @@ pub fn put_on_chart<S: Store, F: FieldSink>(
     if report.full {
         r.reason = Some("Saved, not on chart".to_string());
     } else if !r.not_on_chart.is_empty() {
-        r.reason = Some("Some not shown".to_string());
+        r.reason = Some(crate::panel::text::SOME_NOT_SHOWN.to_string());
     } else if !r.waiting.is_empty() {
         r.reason = Some("Still loading the rest".to_string());
     }

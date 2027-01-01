@@ -107,6 +107,7 @@ pub mod text {
     pub const UP_TO_DATE: &str = "Up to date";
     pub const NO_OTHER_SOURCE: &str = "No other source";
     pub const SAVED_NOT_ON_CHART: &str = "Saved, not on chart";
+    pub const SOME_NOT_SHOWN: &str = "Some not shown";
     pub const NO_AGE: &str = "age not known";
     pub const CANT_START: &str = "Can't start";
     pub const STOPPED: &str = "Stopped";
@@ -766,6 +767,15 @@ impl PanelState {
         }
     }
 
+    /// A download job runs with these arguments, also one the panel did not
+    /// start (another plugin's press): Resume asks for what this one did.
+    pub fn runs(&mut self, job: u64, args: Vec<Arg>) {
+        if !self.running.as_ref().is_some_and(|r| r.job == job) {
+            self.started = Some(args);
+            self.begun = false;
+        }
+    }
+
     /// A call that is not a job found the job still shown as running. Calls
     /// come one at a time, so that job is gone (it was cancelled before it
     /// ran, and never ended): show it stopped. True if it was shown.
@@ -1117,13 +1127,22 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
         let why = s(j, "reason").unwrap_or_else(|| "Failed".to_string());
         Err(download::chip_reason(&why))
     };
+    // Another plugin may wait for the forecast: the job is an error unless
+    // all of it is in the field store.
+    let some = |key: &str| j[key].as_array().is_some_and(|a| !a.is_empty());
+    let unpublished = || {
+        let none = j["on_chart"].as_array().is_some_and(Vec::is_empty);
+        if none {
+            Err(text::SAVED_NOT_ON_CHART.to_string())
+        } else if some("not_on_chart") || some("waiting") {
+            Err(text::SOME_NOT_SHOWN.to_string())
+        } else {
+            Ok(())
+        }
+    };
     match (name, j["status"].as_str()) {
         ("download", Some("done")) => {
-            if on_chart_names(&j).is_empty()
-                && j["not_on_chart"].as_array().is_some_and(|a| !a.is_empty())
-            {
-                return Ok(text::SAVED_NOT_ON_CHART.to_string());
-            }
+            unpublished()?;
             let what = s(&j, "name").map(|n| short_name(&n));
             let run = s(&j, "run").and_then(|t| run_text(&t));
             Ok(match (what, run) {
@@ -1132,7 +1151,7 @@ pub fn job_line(name: &str, result: Result<&str, &str>) -> Result<String, String
                 _ => "Forecast ready".to_string(),
             })
         }
-        ("download", Some("up-to-date")) => Ok(text::UP_TO_DATE.to_string()),
+        ("download", Some("up-to-date")) => unpublished().map(|()| text::UP_TO_DATE.to_string()),
         ("download", Some("stopped")) => {
             let kept = j["steps_kept"].as_u64().unwrap_or(0);
             Ok(match (kept, j["of"].as_u64()) {

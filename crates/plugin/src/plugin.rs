@@ -709,10 +709,11 @@ fn job_ended(job: u64, name: &str, result: &Result<Value, String>) {
     show_panel();
 }
 
-/// The dataset a finished download or an opened file made.
+/// The dataset a finished download or an opened file made, or the saved one
+/// a download found up to date.
 fn new_dataset(answer: &str) -> Option<String> {
     let j: serde_json::Value = serde_json::from_str(answer).ok()?;
-    matches!(j["status"].as_str(), Some("done" | "opened"))
+    matches!(j["status"].as_str(), Some("done" | "up-to-date" | "opened"))
         .then(|| j["dataset"].as_str().map(str::to_string))?
 }
 
@@ -834,6 +835,7 @@ fn panel_press(panel: &str, node: &str, action: UiAction) {
 
 fn download_job(job: u64, args: &[Arg]) -> Result<Value, String> {
     let mut a = download::parse_args(args)?;
+    STATE.with(|s| s.borrow_mut().panel.runs(job, args.to_vec()));
     if a.around_route {
         match route_box() {
             Ok(b) => a.area = Some(b),

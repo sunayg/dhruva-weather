@@ -159,6 +159,8 @@ pub struct FakeSink {
     pub next: u32,
     /// Publish this many fields, then answer `busy` once.
     pub busy_after: Option<u32>,
+    /// And then to this many more.
+    pub busy_then: u32,
     /// Make room as the engine does: drop the dataset used least recently
     /// (not the one being published, not a pinned one) until the field fits.
     pub evict: bool,
@@ -187,6 +189,7 @@ impl Default for FakeSink {
             fail_list: false,
             next: 0,
             busy_after: None,
+            busy_then: 0,
             evict: false,
             pinned: BTreeSet::new(),
             notices: Vec::new(),
@@ -309,6 +312,7 @@ impl FieldSink for FakeSink {
         match self.busy_after {
             Some(0) => {
                 self.busy_after = None;
+                self.busy = self.busy_then;
                 return Err(SinkError::Busy);
             }
             Some(n) => self.busy_after = Some(n - 1),

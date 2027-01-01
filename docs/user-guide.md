@@ -74,6 +74,13 @@ the progress, with **Cancel**. When it ends it says the result ("GFS
 A file with more than the plugin shows lists the rest as "Not shown:
 air temperature, humidity, other (3)".
 
+## From another plugin
+
+Another plugin, such as one that plans a route, may need a forecast. It can
+then list what Weather can get: the model, how many days, and the size. It
+is downloaded only when you press there, as a download of your own: the same
+progress chip and Cancel, and it shows on the chart.
+
 ## On the chart
 
 With a forecast saved, two buttons sit on the chart.
