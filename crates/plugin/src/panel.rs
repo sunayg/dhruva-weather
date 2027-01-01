@@ -347,6 +347,45 @@ impl Default for PanelState {
     }
 }
 
+/// The download job's arguments. The panel's Download and an offer to another
+/// plugin both use this.
+pub(crate) fn download_args(
+    m: &Model,
+    area: Option<Region>,
+    days: u32,
+    step_h: u32,
+    params: ParamSet,
+    confirmed: bool,
+) -> Vec<Arg> {
+    let mut a: Vec<Arg> = vec![
+        ("model".to_string(), Value::Text(m.id.clone())),
+        ("days".to_string(), Value::Int(i64::from(days))),
+    ];
+    // Always the box itself, never "around the route": the job reads the
+    // route again when it runs, so a Resume could download another area.
+    if let Some(r) = area {
+        for (n, v) in [
+            ("west", r.west),
+            ("south", r.south),
+            ("east", r.east),
+            ("north", r.north),
+        ] {
+            a.push((n.to_string(), Value::Float(v)));
+        }
+    }
+    a.push(("step_h".to_string(), Value::Int(i64::from(step_h))));
+    if m.server == Server::Nomads {
+        a.push((
+            "params".to_string(),
+            Value::Text(download::params_text(&params)),
+        ));
+    }
+    if confirmed {
+        a.push(("confirmed".to_string(), Value::Bool(true)));
+    }
+    a
+}
+
 /// Wind models first, then currents, each in the catalogue's order.
 pub fn ordered_models(cat: &Catalogue) -> Vec<&Model> {
     let mut v: Vec<&Model> = cat.models().iter().collect();
@@ -359,7 +398,7 @@ fn max_days(m: &Model) -> u32 {
 }
 
 /// The lengths offered, cut to what the model has.
-fn day_options(m: &Model) -> Vec<u32> {
+pub(crate) fn day_options(m: &Model) -> Vec<u32> {
     let max = max_days(m);
     let mut v: Vec<u32> = [2, 3, 5, 7, 10].into_iter().filter(|d| *d <= max).collect();
     if max < 10 && v.last() != Some(&max) {
@@ -369,7 +408,7 @@ fn day_options(m: &Model) -> Vec<u32> {
 }
 
 /// The step every request is made with: 3 h, or the model's own (AIFS, 6 h).
-fn step_of(m: &Model) -> u32 {
+pub(crate) fn step_of(m: &Model) -> u32 {
     if m.steps_h.contains(&3) {
         3
     } else {
@@ -517,33 +556,14 @@ impl PanelState {
     /// The arguments of the download job for what is chosen now.
     fn download_args(&self, cat: &Catalogue, confirmed: bool) -> Vec<Arg> {
         let m = self.model(cat);
-        let mut a: Vec<Arg> = vec![
-            ("model".to_string(), Value::Text(m.id.clone())),
-            ("days".to_string(), Value::Int(i64::from(self.days))),
-        ];
-        // Always the box itself, never "around the route": the job reads the
-        // route again when it runs, so a Resume could download another area.
-        if let Some(r) = self.area() {
-            for (n, v) in [
-                ("west", r.west),
-                ("south", r.south),
-                ("east", r.east),
-                ("north", r.north),
-            ] {
-                a.push((n.to_string(), Value::Float(v)));
-            }
-        }
-        a.push(("step_h".to_string(), Value::Int(i64::from(step_of(m)))));
-        if m.server == Server::Nomads {
-            a.push((
-                "params".to_string(),
-                Value::Text(download::params_text(&self.params())),
-            ));
-        }
-        if confirmed {
-            a.push(("confirmed".to_string(), Value::Bool(true)));
-        }
-        a
+        download_args(
+            m,
+            self.area(),
+            self.days,
+            step_of(m),
+            self.params(),
+            confirmed,
+        )
     }
 
     /// What is asked of NOAA besides wind.
@@ -1267,7 +1287,7 @@ pub fn saved_notes(st: &PanelState) -> Vec<Node> {
 }
 
 /// The wind models in the order listed; the first three show without More.
-const WIND_ORDER: [&str; 8] = [
+pub(crate) const WIND_ORDER: [&str; 8] = [
     "gfs",
     "ecmwf0p25",
     "dwdicon0p25",

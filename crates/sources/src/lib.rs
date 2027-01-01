@@ -10,7 +10,7 @@ mod plan;
 mod reply;
 mod size;
 
-pub use catalogue::{AreaLimits, Catalogue, Group, Model, Server};
+pub use catalogue::{AreaLimits, Catalogue, Group, Model, Quantity, Server};
 pub use plan::{Area, Fetch, ParamSet, PlanError, Request, RunInfo, nomads_cycle, plan};
 pub use reply::{ReplyError, check_reply, is_web_page, latest_run};
 pub use size::estimate_bytes;
